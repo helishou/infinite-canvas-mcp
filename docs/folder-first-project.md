@@ -1,4 +1,4 @@
-# Folder-first creative project (format 1, M0–M4 pilot)
+# Folder-first creative project (formats 1 and 2)
 
 This is an opt-in offline authoring format with optional explicit local Backend execution. It does not replace the database authority of existing dramas. The offline CLI invokes no Backend, queue, worker, inference or archive upload. Existing project checkout remains unchanged. M3 provides an independent local visual **Folder project** entry, with the folder as its only creative authority; M4 connects one explicitly authorized Clip to the existing Backend video executor and records portable takes; M5 adds a conservative, independent legacy-copy pilot with verification and rollback to the untouched original.
 
@@ -53,6 +53,8 @@ A look can declare `portrait`, `fullbody`, `main`, `description`. Image paths ar
 {"id":"scene-stable","shots":[{"id":"shot-stable","duration":5,"characters":[{"assetId":"hero","presentation":"visible"}],"scene":{"assetId":"room"},"visual":"Hero stands by the window."}],"clips":[{"id":"clip-stable","shotIds":["shot-stable"]}]}
 ```
 
+`formatVersion:2` is required only where a Clip has an explicit `pictureOrder` list of `{assetId,purpose,shotIds}` selectors, in actual Picture order. Migration emits this only for a uniquely proven non-default permutation of the same formal references (asset identity, original binding, role and exact archive bytes), e.g. scene, character, prop, another character. Older readers reject v2 rather than silently misnumber images. The list orders current resolved shots and does not pin inherited looks or duplicate media. A changed or ambiguous membership/purpose requires review of the order before generation; an exact scene replacement updates its environment selectors in the same file transaction. Format 1 retains the existing category ordering.
+
 Each authored shot belongs to one Clip in its scene; duration is seconds, per-Clip total <= 15s. Each scene and Clip ID is stable within an episode. Declare `presentation:"offscreen"` for voices without visual references. Use `props:[{"assetId":"prop-id"}]` for visible props. Keep actual dialogue/prose in the authored files. Scene, Clip, or episode cast rules can include `{"cast":{"hero":{"lookId":"night"}}}` (episode rules are under `defaults`). Shot asset uses optionally have `lookId`. Priority: shot > Clip > scene > episode > asset default. An explicit unknown look is rejected rather than substituted.
 
 `prompts/clip-stable.md`:
@@ -94,7 +96,7 @@ The repository's 26-Clip fixture includes 23 default followers, one pinned look,
 
 ## M3 local visual authoring
 
-Open **Folder project** on the homepage, enter the complete absolute path of an existing format-1 project on the computer where Backend runs, and click Open. For a new empty project give an unused directory (existing parent) and title; it uses the same initializer as the CLI. Existing database dramas are still opened using their existing entries. The two types do not mirror or synchronize to one another.
+Open **Folder project** on the homepage, enter the complete absolute path of an existing supported format-1 or format-2 project on the computer where Backend runs, and click Open. For a new empty project give an unused directory (existing parent) and title; it uses the same initializer as the CLI. Existing database dramas are still opened using their existing entries. The two types do not mirror or synchronize to one another.
 
 The file workbench reads the exact source, displays stable episode/Clip/shot structure, previews ordered resolved references and plays a locally carried selected video. It edits existing project, story Markdown, asset manifests, episode manifests, scene JSON, prompt and selection files. New episode/asset structures can still be authored with a text editor/CLI and then reloaded; no full visual storyboard builder or automatic multi-Clip scheduling for folder projects is implied. Media is served only from a declared local image/video/audio file within the opened root; the route requires the local authenticated backend and does not expose arbitrary downloads or accept remote/untrusted forwarded requests. The managed desktop Backend proxy verifies the original loopback peer, Host, Origin and Backend credential; LAN listening can remain enabled. Deployment configurations requiring network tokens retain the separate filesystem restriction. File links are not permitted.
 

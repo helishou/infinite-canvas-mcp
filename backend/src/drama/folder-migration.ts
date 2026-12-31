@@ -30,17 +30,33 @@ function subjectAssetId(episodeId:string,sub:Row){
     const identity=e.ownerKind&&e.ownerId&&e.id?[e.ownerKind,e.ownerId,e.id]:["episode",episodeId,String(sub.id)];
     return "asset-"+folderExecutionHash([sub.kind,...identity]).slice(0,32);
 }
-function exactReferences(row:FolderClipReferences,original:Row,subjects:Map<string,Row>,assets:Record<string,FolderAsset>){
-    const expected=(original.references??[]).map((r:Row)=>{
+function referenceIdentity(r:FolderClipReferences["references"][number],assets:Record<string,FolderAsset>){
+    const look=assets[r.assetId]?.looks[r.lookId];
+    const bindings=look?.legacyBindings as Record<string,string>|undefined;
+    return [r.assetId,bindings?.[r.purpose],r.sha256,r.role];
+}
+function expectedReferences(row:FolderClipReferences,original:Row,subjects:Map<string,Row>){
+    return (original.references??[]).map((r:Row)=>{
         const sub=subjects.get(String(r.subjectId));
         return [sub?subjectAssetId(row.episodeId,sub):null,r.pictureBindingId,r.sha256,r.role];
     });
-    const actual=row.references.map(r=>{
-        const look=assets[r.assetId]?.looks[r.lookId];
-        const bindings=look?.legacyBindings as Record<string,string>|undefined;
-        return [r.assetId,bindings?.[r.purpose],r.sha256,r.role];
-    });
-    return !row.issues.length&&folderExecutionHash(actual)===folderExecutionHash(expected);
+}
+function exactReferences(row:FolderClipReferences,original:Row,subjects:Map<string,Row>,assets:Record<string,FolderAsset>){
+    return !row.issues.length&&folderExecutionHash(row.references.map(r=>referenceIdentity(r,assets)))===folderExecutionHash(expectedReferences(row,original,subjects));
+}
+/** Recover only a unique permutation of already resolved, byte-identical formal
+ * slots. No speculative alias, role conversion, or duplicate collapse. */
+function exactOrder(row:FolderClipReferences,original:Row,subjects:Map<string,Row>,assets:Record<string,FolderAsset>){
+    const expected=expectedReferences(row,original,subjects);
+    if(row.issues.length||expected.length!==row.references.length)return null;
+    const used=new Set<number>(),selected=[];
+    for(const identity of expected){
+        const matches=row.references.map((r,i)=>({r,i})).filter(({r})=>folderExecutionHash(referenceIdentity(r,assets))===folderExecutionHash(identity));
+        if(matches.length!==1||used.has(matches[0].i))return null;
+        used.add(matches[0].i);const r=matches[0].r;
+        selected.push({assetId:r.assetId,purpose:r.purpose,shotIds:r.shotIds});
+    }
+    return selected.length?selected:null;
 }
 
 function writeNew(root:string,file:string,value:string){
@@ -181,7 +197,7 @@ export class FolderMigrationService {
                     // Complex legacy keyframes, audio, motion and custom purposes
                     // remain in the backup; do not invent a lossy active mapping.
                     const refs=clip.references??[];
-                    if(refs.some(r=>r.mediaType!=="image"||r.usage!=="reference"||!r.subjectId||!r.pictureBindingId||!r.sha256))issues.push({...at,message:"Reference type or identity not representable by folder format 1"});
+                    if(refs.some(r=>r.mediaType!=="image"||r.usage!=="reference"||!r.subjectId||!r.pictureBindingId||!r.sha256))issues.push({...at,message:"Reference type or identity not representable by current folder format"});
                     const bySubject=new Map<string,typeof refs>();
                     for(const r of refs){const list=bySubject.get(String(r.subjectId))??[];list.push(r);bySubject.set(String(r.subjectId),list);}
                     const folderShots:FolderShot[]=[];
@@ -311,12 +327,33 @@ export class FolderMigrationService {
                 return [ep,{...manifest,script:files[base+"/script.md"],sceneRecords,prompts:Object.fromEntries(Object.values(sceneRecords).flatMap((sc:any)=>sc.clips.map((c:any)=>[c.id,files[base+"/prompts/"+c.id+".md"]]))),selections:JSON.parse(files[base+"/selections.json"])}];
             })),inputHashes};
             if(!issues.length)try{
+                const originals=new Map(projectEpisodes.map(episodeId=>{
+                    const legacy=JSON.parse(files[".canvas/migration/"+episodeId+"/checkout.json"]);
+                    const source=JSON.parse(files[".canvas/migration/"+episodeId+"/production.json"]).draft.director?.source;
+                    return [episodeId,{clips:new Map<string,Row>(legacy.clips.map((c:Row)=>[stable(c.targetId),c])),subjects:new Map(rows(source?.subject_registry).map(s=>[String(s.id),s]))}] as const;
+                }));
+                const changedScenes=new Set<string>();
                 for(const row of resolveFolderReferences(prospective)){
-                    const legacy=JSON.parse(files[".canvas/migration/"+row.episodeId+"/checkout.json"]);
-                    const original=legacy.clips.find((c:Row)=>stable(c.targetId)===row.clipId);
-                    const source=JSON.parse(files[".canvas/migration/"+row.episodeId+"/production.json"]).draft.director?.source;
-                    const subjects=new Map(rows(source?.subject_registry).map(s=>[String(s.id),s]));
-                    if(!original||!exactReferences(row,original,subjects,prospective.assets))issues.push({episodeId:row.episodeId,clipId:row.clipId,message:"Actual Picture identity, order or role cannot be preserved by this folder mapping"});
+                    const evidence=originals.get(row.episodeId)!,original=evidence.clips.get(row.clipId);
+                    if(original&&exactReferences(row,original,evidence.subjects,prospective.assets))continue;
+                    const order=original&&exactOrder(row,original,evidence.subjects,prospective.assets);
+                    if(!order){issues.push({episodeId:row.episodeId,clipId:row.clipId,message:"Actual Picture identity, order or role cannot be preserved by this folder mapping"});continue;}
+                    const scene=prospective.episodes[row.episodeId].sceneRecords[row.sceneId];
+                    scene.clips.find((c:Row)=>c.id===row.clipId).pictureOrder=order;
+                    changedScenes.add("episodes/"+row.episodeId+"/scenes/"+row.sceneId+".json");
+                }
+                if(changedScenes.size){
+                    prospective.project.formatVersion=2;
+                    files["project.json"]=json(prospective.project);
+                    for(const episodeId of projectEpisodes)for(const sceneId of prospective.episodes[episodeId].scenes){
+                        const key="episodes/"+episodeId+"/scenes/"+sceneId+".json";
+                        if(changedScenes.has(key))files[key]=json(prospective.episodes[episodeId].sceneRecords[sceneId]);
+                    }
+                }
+                // Re-run the same production resolver with the persisted explicit order.
+                if(!issues.length)for(const row of resolveFolderReferences(prospective)){
+                    const evidence=originals.get(row.episodeId)!,original=evidence.clips.get(row.clipId);
+                    if(!original||!exactReferences(row,original,evidence.subjects,prospective.assets))issues.push({episodeId:row.episodeId,clipId:row.clipId,message:"Actual Picture identity, order or role cannot be preserved by this folder mapping"});
                     folderClipInput(prospective,row.episodeId,row.clipId);
                 }
             }catch(error){issues.push({message:"Prospective reference validation failed: "+String(error)});}

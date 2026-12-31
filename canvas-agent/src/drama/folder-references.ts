@@ -120,7 +120,22 @@ export function resolveFolderReferences(project:FolderProject):FolderClipReferen
                         }
                     }
                 }
-                result.push({episodeId,sceneId,clipId:clip.id,references:[...references.values()],uses,issues});
+                let ordered=[...references.values()];
+                if(clip.pictureOrder){
+                    const selected:FolderPicture[]=[],used=new Set<FolderPicture>();
+                    for(const slot of clip.pictureOrder){
+                        const matches=ordered.filter(r=>r.assetId===slot.assetId&&r.purpose===slot.purpose&&
+                            canonicalProduction([...r.shotIds].sort())===canonicalProduction([...slot.shotIds].sort()));
+                        if(matches.length!==1||used.has(matches[0])){
+                            issues.push({code:"PICTURE_ORDER_CONFLICT",assetId:slot.assetId,shotId:slot.shotIds[0],message:"Explicit Picture order no longer identifies exactly one live slot; review the Clip order"});continue;
+                        }
+                        selected.push(matches[0]);used.add(matches[0]);
+                    }
+                    if(used.size!==ordered.length)issues.push({code:"PICTURE_ORDER_CONFLICT",assetId:"",shotId:clip.shotIds[0],message:"Explicit Picture order does not cover every current reference; review the Clip order"});
+                    // Never return a partially reordered list as a valid submission.
+                    if(!issues.some(i=>i.code==="PICTURE_ORDER_CONFLICT"))ordered=selected.map((r,i)=>({...r,picture:i+1}));
+                }
+                result.push({episodeId,sceneId,clipId:clip.id,references:ordered,uses,issues});
             }
         }
     }
@@ -270,7 +285,7 @@ export function previewFolderLook(project:FolderProject,input:FolderLookRequest)
         }
         const newLookUses=next.uses.some(use=>use.assetId===asset.id&&use.presentation==="visible"&&use.lookId===input.lookId &&
             (episode?use.authority==="episode":use.authority==="asset"));
-        const issues=next.issues.filter(issue=>issue.assetId===asset.id);
+        const issues=next.issues.filter(issue=>issue.assetId===asset.id||issue.code==="PICTURE_ORDER_CONFLICT");
         if(newLookUses&&issues.length)blockers.push({...key,issues});
     }
     const changes=explicit===input.lookId?[]:[{path:sourceFile,beforeSha256:sourceHash,after:JSON.stringify(afterSource,null,2)+"\n"}];
@@ -310,7 +325,8 @@ export function previewFolderScene(project:FolderProject,request:FolderSceneRequ
         changedShotIds.push(shot.id);
         return {...shot,scene};
     });
-    const afterSource={...originalSource,shots};
+    const afterSource={...originalSource,shots,clips:originalSource.clips.map(clip=>!targets.has(clip.id)||!clip.pictureOrder?clip:{...clip,
+        pictureOrder:clip.pictureOrder.map(slot=>slot.purpose==="environment"?{...slot,assetId:asset.id}:slot)})};
     const next={...project,episodes:{...project.episodes,[episode.id]:{...episode,sceneRecords:{...episode.sceneRecords,[existing.id]:afterSource}}}};
     const before=resolveFolderReferences(project),after=resolveFolderReferences(next);
     const affected:FolderLookPreview["affected"]=[],blockers:FolderLookPreview["blockers"]=[];
@@ -318,7 +334,7 @@ export function previewFolderScene(project:FolderProject,request:FolderSceneRequ
         const old=before[i],current=after[i];
         if(old.episodeId!==episode.id||old.sceneId!==existing.id||!targets.has(old.clipId))continue;
         const key={episodeId:old.episodeId,sceneId:old.sceneId,clipId:old.clipId};
-        const issues=current.issues.filter(issue=>issue.assetId===asset.id);
+        const issues=current.issues.filter(issue=>issue.assetId===asset.id||issue.code==="PICTURE_ORDER_CONFLICT");
         if(issues.length)blockers.push({...key,issues});
         if(signature(old.references)===signature(current.references)&&!existing.clips.find(c=>c.id===old.clipId)?.shotIds.some(id=>changedShotIds.includes(id)))continue;
         const promptReviewReasons=["Environment reference changed; verify authored scene descriptions against the new picture."];

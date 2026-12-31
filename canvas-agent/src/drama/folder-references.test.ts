@@ -4,7 +4,7 @@ import { mkdtempSync,mkdirSync,writeFileSync,readFileSync,rmSync } from "node:fs
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { initFolderProject,readFolderProject } from "./folder-project.js";
-import { compileFolderPrompt,folderReferenceUsage,previewFolderLook,resolveFolderReferences,validateFolderReferences } from "./folder-references.js";
+import { compileFolderPrompt,folderReferenceUsage,previewFolderLook,previewFolderScene,resolveFolderReferences,validateFolderReferences } from "./folder-references.js";
 import { applyFolderEditPlan } from "./folder-transactions.js";
 
 const json=(x:unknown)=>JSON.stringify(x,null,2)+"\n";
@@ -162,4 +162,31 @@ test("look change reports now-invalid qualified prompt, with no silent prompt re
     assert.equal(changed.episodes["episode-stable"].prompts.clip1,prompt);
     assert.throws(()=>compileFolderPrompt(changed,"episode-stable","clip1"),/Unmapped/);
     assert.equal(validateFolderReferences(changed).find(clip=>clip.clipId==="clip1")?.issues[0].code,"PROMPT_REFERENCE_INVALID");
+});
+
+
+test("explicit v2 Picture order keeps a mixed prop/character sequence without freezing inherited look and blocks missing or ambiguous slots",t=>{
+    const {root,base,put,shots,clips}=fixture(t);
+    put("project.json",{formatVersion:2,id:"demo",title:"剧",episodes:["episode-stable"]});
+    shots[0].characters.push({assetId:"luchen",presentation:"visible"});
+    const order=[{assetId:"bedroom",purpose:"environment",shotIds:[shots[0].id]},{assetId:"muli",purpose:"identity",shotIds:[shots[0].id]},
+        {assetId:"scroll",purpose:"prop",shotIds:[shots[0].id]},{assetId:"luchen",purpose:"identity",shotIds:[shots[0].id]},{assetId:"luchen",purpose:"body",shotIds:[shots[0].id]}];
+    const first={...clips[0],pictureOrder:order};
+    const save=(next:any)=>put(base+"/scenes/scene1.json",{id:"scene1",shots,clips:[next,...clips.slice(1)]});
+    save(first);
+    put(base+"/prompts/clip1.md","{{prop:scroll}} and {{character:luchen.identity}}; <Picture 3> <d><Picture 4></d>");
+    const p=readFolderProject(root),before=compileFolderPrompt(p,"episode-stable","clip1");
+    assert.equal(before.compiledPrompt,"<Picture 3> and <Picture 4>; <Picture 3> <d><Picture 4></d>");
+    assert.deepEqual(before.references.map(r=>[r.picture,r.assetId,r.purpose]),[[1,"bedroom","environment"],[2,"muli","identity"],[3,"scroll","prop"],[4,"luchen","identity"],[5,"luchen","body"]]);
+    const change=previewFolderLook(p,{assetId:"muli",lookId:"night"});assert.ok(change.plan);applyFolderEditPlan(root,change.plan);
+    const after=resolveFolderReferences(readFolderProject(root))[0];assert.equal(after.references[1].lookId,"night");assert.equal(after.references[2].assetId,"scroll");assert.equal(after.references[3].assetId,"luchen");
+    put("assets/scenes/new-room/asset.json",{id:"new-room",name:"New room",kind:"scene",defaultLook:"main",looks:{main:{main:"ref.png"}}});put("assets/scenes/new-room/ref.png","new room bytes");
+    const sceneChange=previewFolderScene(readFolderProject(root),{episodeId:"episode-stable",sceneId:"scene1",assetId:"new-room",targetIds:["clip1"]});
+    assert.ok(sceneChange.plan);applyFolderEditPlan(root,sceneChange.plan);const changed=resolveFolderReferences(readFolderProject(root))[0];assert.equal(changed.references[0].assetId,"new-room");assert.equal(changed.references[2].assetId,"scroll");
+    // Structural edits cannot silently use a partial or shifted Picture order.
+    save({...first,pictureOrder:order.slice(0,4)});
+    assert.throws(()=>compileFolderPrompt(readFolderProject(root),"episode-stable","clip1"),/does not cover every current reference/);
+    save({...first,pictureOrder:[...order,order[0]]});assert.throws(()=>readFolderProject(root),/Duplicate Picture order selector/);
+    save({...first,pictureOrder:[{...order[0],shotIds:[shots[1].id]},...order.slice(1)]});assert.throws(()=>readFolderProject(root),/outside its Clip/);
+    save(first);put("project.json",{formatVersion:1,id:"demo",title:"剧",episodes:["episode-stable"]});assert.throws(()=>readFolderProject(root),/requires formatVersion 2/);
 });

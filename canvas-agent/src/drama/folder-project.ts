@@ -16,7 +16,7 @@ const lookSchema = z.object({
     portrait:relativeFile.optional(),fullbody:relativeFile.optional(),main:relativeFile.optional(),
     description:z.string().optional(),
 }).passthrough();
-export const folderProjectSchema = z.object({formatVersion:z.literal(1),id:identifier,title,episodes:z.array(identifier)}).passthrough();
+export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier)}).passthrough();
 export const folderAssetSchema = z.object({
     id:identifier,name:title,kind:z.enum(["character","scene","prop"]),defaultLook:identifier,
     looks:z.record(identifier,lookSchema),
@@ -26,7 +26,11 @@ export const folderShotSchema = z.object({
     characters:z.array(assetRef.extend({presentation:z.enum(["visible","offscreen"])})),
     scene:assetRef.optional(),props:z.array(assetRef).optional(),
 }).passthrough();
-export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),cast:castSchema.optional()}).passthrough();
+// A logical slot orders resolved references without freezing an inherited look.
+// The asset, purpose and contributing stable shots must identify exactly one
+// live Picture. Version 2 prevents older readers silently ignoring the order.
+const pictureOrderSlot=z.object({assetId:identifier,purpose:z.enum(["identity","body","environment","prop"]),shotIds:z.array(identifier).min(1)}).strict();
+export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
 export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();
@@ -209,6 +213,17 @@ export function readFolderProject(root:string,options?:{textOverrides?:Readonly<
             for(const clip of scene.clips){
                 clipIds.push(clip.id);unique(clipIds,file);
                 verifyCast(clip.cast,file);unique(clip.shotIds,file);
+                if(clip.pictureOrder){
+                    if(project.formatVersion!==2)fail("PICTURE_ORDER_VERSION",file,"Explicit Picture order requires formatVersion 2");
+                    const selectors=new Set<string>();
+                    for(const slot of clip.pictureOrder){
+                        verifyAsset(slot.assetId,file);unique(slot.shotIds,file);
+                        if(slot.shotIds.some(id=>!clip.shotIds.includes(id)))fail("PICTURE_ORDER_SCOPE",file,"Picture order refers to a shot outside its Clip");
+                        const selector=JSON.stringify([slot.assetId,slot.purpose,[...slot.shotIds].sort()]);
+                        if(selectors.has(selector))fail("PICTURE_ORDER_DUPLICATE",file,"Duplicate Picture order selector");
+                        selectors.add(selector);
+                    }
+                }
                 let duration=0;
                 for(const shotId of clip.shotIds){
                     const shot=own(shots,shotId);

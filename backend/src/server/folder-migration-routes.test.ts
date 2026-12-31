@@ -28,6 +28,8 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
         ["image:hero","hero.png","image/png",Buffer.from("image-bytes")],
         ["image:hero-night","hero-night.png","image/png",Buffer.from("night-image-bytes")],
         ["image:scene","scene.png","image/png",Buffer.from("scene-bytes")],
+        ["image:prop","prop.png","image/png",Buffer.from("prop-bytes")],
+        ["image:visitor","visitor.png","image/png",Buffer.from("visitor-bytes")],
         ["video:current","current.mp4","video/mp4",Buffer.from("current video")],
         ["video:older","older.mp4","video/mp4",Buffer.from("older video")],
         ["video:final","final.mp4","video/mp4",Buffer.from("final video")]
@@ -39,14 +41,18 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const pinned={...subject.pictureBindings[0],id:"pinned",selection:{mode:"selected_result",resultId:"portrait:character-image:image:hero-night"},defaultFor:[]};
     subject.pictureBindings.push(pinned as any);
     const room={id:"room-sub",kind:"scene",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"scene",id:"room"},pictureBindings:[{id:"room-pic",assetId:"asset-room",sourceNode:{projectId:"canvas",nodeId:"room"},selection:{mode:"node_selection"},provides:["environment"],defaultFor:["environment"],retain:[],exclude:[],applicableState:{}}]};
+    const visitor={...subject,id:"visitor",entityRef:{...subject.entityRef,id:"visitor"},pictureBindings:[{...subject.pictureBindings[0],id:"visitor-pic",assetId:"asset-visitor"}]};
+    const prop={id:"prop-sub",kind:"prop",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"prop",id:"prop"},pictureBindings:[{...room.pictureBindings[0],id:"prop-pic",assetId:"asset-prop",provides:["prop"],defaultFor:["prop"]}]};
     const source={version:2,prompt_assembly:{version:2},fps_num:24,fps_den:1,background_music_enabled:false,ledger:{contract_version:2,facts:[],timelines:[{id:"main",start_frame:0}],initial:[],events:[],requirements:[],coverage:[]},
-        script_scenes:[{id:"scene",scene_id:"room",scene_name:"Room",text:"Original"}],asset_plan:[{id:"asset-hero",kind:"character"}],character_registry:[{id:"hero",name:"Hero"}],scene_registry:[{id:"room",name:"Room"}],subject_registry:[subject,room],
+        script_scenes:[{id:"scene",scene_id:"room",scene_name:"Room",text:"Original"}],asset_plan:[{id:"asset-hero",kind:"character"}],character_registry:[{id:"hero",name:"Hero"}],scene_registry:[{id:"room",name:"Room"}],subject_registry:[subject,room,visitor,prop],
         shots:[{id:"shot",source_scene_id:"scene",scene_id:"room",timeline_id:"main",story_order:0,duration_frames:96,visual:"Actor enters.",camera:{framing:"MS"},subject_usages:[{subjectId:"hero",presentation:"visible",pictureBindingIds:["portrait"],referencePurpose:["identity"],continuityFactIds:[],stateRequirements:[]}],keyframes:[],utterance_refs:[]}],
         segments:[{id:"target",timeline_id:"main",shot_ids:["shot"],mode:"Ref2VA"}],utterances:[]};
     const first=source.shots[0],roomUsage={subjectId:"room-sub",presentation:"state_context",pictureBindingIds:[],referencePurpose:["environment"],continuityFactIds:[],stateRequirements:[]};
     source.shots=Array.from({length:26},(_,i)=>({...structuredClone(first),id:i===0?"shot":"shot-"+(i+1),story_order:i,subject_usages:[
         roomUsage,...(i===25?[]:[{...first.subject_usages[0],presentation:i===24?"offscreen_voice":"visible",pictureBindingIds:i===23?["pinned"]:i===24?[]:["portrait"]}])
     ]}));
+    // Exact observed production shape: scene, hero, prop, visitor (not category grouped).
+    source.shots[0].subject_usages.push({...first.subject_usages[0],subjectId:"prop-sub",pictureBindingIds:["prop-pic"],referencePurpose:["prop"]},{...first.subject_usages[0],subjectId:"visitor",pictureBindingIds:["visitor-pic"]});
     Object.assign(source.shots[0],{dialogues:[{speaker:"Hero",text:"你好"}],utterance_refs:[{utteranceId:"hello",role:"speaker",textStart:0,textEnd:2,localStartFrame:0,localEndFrame:24}]});
     (source.utterances as any[]).push({id:"hello",speakerSubjectId:"hero",text:"你好",start:{shotId:"shot",localFrame:0},end:{shotId:"shot",localFrame:24}});
     source.segments=source.shots.map((shot,i)=>({id:i===0?"target":"target-"+(i+1),timeline_id:"main",shot_ids:[shot.id],mode:"Ref2VA"}));
@@ -54,6 +60,7 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const segments=source.segments.map((segment,i)=>{
         const refs=[{id:"scene-"+i,assetId:"asset-room",subjectId:"room-sub",pictureBindingId:"room-pic",picturePurpose:["environment"],storageKey:"image:scene",role:"scene"}];
         if(i<24)refs.push({id:"reference-"+i,assetId:"asset-hero",subjectId:"hero",pictureBindingId:i===23?"pinned":"portrait",picturePurpose:["identity"],storageKey:i===23?"image:hero-night":"image:hero",role:"character_identity"});
+        if(i===0)refs.push({id:"prop-0",assetId:"asset-prop",subjectId:"prop-sub",pictureBindingId:"prop-pic",picturePurpose:["prop"],storageKey:"image:prop",role:"prop"},{id:"visitor-0",assetId:"asset-visitor",subjectId:"visitor",pictureBindingId:"visitor-pic",picturePurpose:["identity"],storageKey:"image:visitor",role:"character_identity"});
         return {id:i===0?"physical":"physical-"+(i+1),duration:4,taskMode:"ref2va",productionClipProjection:{targetId:segment.id},
             prompt:i<24?"The actor <Picture 2> enters.":"Room <Picture 1>.",...(i===0?{resultStorageKey:"video:current",status:"success",inputOutdated:true,results:[{storageKey:"video:current"}]}:{}),
             referenceBindings:refs.map(r=>({...r,usage:"reference",mediaType:"image",enabled:true,label:r.subjectId,tags:[],mediaBinding:"fixed_archive"}))};
@@ -126,6 +133,10 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const originalRefs=resolveFolderReferences(folder);
     assert.equal(originalRefs.length,26);assert.equal(originalRefs[0].references[0].sha256,files["image:scene"].sha256);
     assert.equal(originalRefs[0].references[1].sha256,files["image:hero"].sha256);
+    assert.equal(folder.project.formatVersion,2);
+    assert.deepEqual(originalRefs[0].references.map(r=>[r.picture,r.kind,r.sha256]),[[1,"scene",files["image:scene"].sha256],[2,"character",files["image:hero"].sha256],[3,"prop",files["image:prop"].sha256],[4,"character",files["image:visitor"].sha256]]);
+    assert.equal(ep.sceneRecords.scene.clips[0].pictureOrder?.length,4);
+    assert.ok(!ep.sceneRecords.scene.clips[1].pictureOrder);
     const hero=Object.values(folder.assets).find(a=>a.legacySubjectId==="hero")!,nextLook=originalRefs[23].references[1].lookId;
     assert.equal(originalRefs[24].references.length,1);assert.equal(originalRefs[25].references.length,1);
     const look=previewFolderLook(folder,{assetId:hero.id,lookId:nextLook,episodeId:"ep"});
@@ -135,6 +146,7 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const afterLook=readFolderProject(destination),rebound=resolveFolderReferences(afterLook);
     assert.equal(rebound.filter((r,i)=>i<23&&r.references[1].sha256===files["image:hero-night"].sha256).length,23);
     assert.equal(rebound[23].references[1].sha256,originalRefs[23].references[1].sha256);
+    assert.deepEqual(rebound[0].references.map(r=>[r.picture,r.sha256]),[[1,files["image:scene"].sha256],[2,files["image:hero-night"].sha256],[3,files["image:prop"].sha256],[4,files["image:visitor"].sha256]]);
     assert.deepEqual(rebound.slice(24),originalRefs.slice(24));
     assert.equal(afterLook.episodes.ep.prompts.target,ep.prompts.target);
     assert.deepEqual(afterLook.episodes.ep.selections,ep.selections);
