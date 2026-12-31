@@ -8,7 +8,8 @@ import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js"
 import { segmentExecutionIndex } from "./segment-execution.js";
 import { entityStorageMap, imageStorageKey } from "./reference-storage.js";
 import { resolveExactSharedIdentity, isSharedKind } from "./shared-identity.js";
-import { diffSharedAssetMetadata } from "./shared-asset-metadata.js";
+import { diagnoseSharedAssetMetadata } from "./shared-asset-metadata.js";
+import { characterPortraitAuthority } from "./character-portrait-authority.js";
 import { selectedClipProvenance } from "./selected-clip-provenance.js";
 import type { EpisodeProductionService } from "./production.js";
 
@@ -56,10 +57,12 @@ export function readEpisodeReferenceAudit(service:EpisodeProductionService,id:st
             resolvedClips:0,historicalClips:historical.length,untrackedCanvasClips:untracked.length,sceneConsistentClips:0,characterConsistentClips:0,
             propConsistentClips:0,archivedReferenceClips:0,promptConsistentClips:0,selectedClips:0,outdatedSelectedClips:0,
             unverifiedSelectedClips:0,rejectedSelectedClips:0,issueCount:0,errorCount:0,warningCount:0};
-        const issues:Issue[]=[],details:Row[]=[];
+        const issues:Issue[]=[],details:Row[]=[],sharedAssetDiagnostics:Row[]=[];
+        const reportedShared=new Set<string>();
         const result=()=>({ok:issues.every(i=>i.severity!=="error"),clips:summary.resolvedClips,summary:{...summary,issueCount:issues.length,errorCount:issues.filter(i=>i.severity==="error").length,warningCount:issues.filter(i=>i.severity==="warning").length},
             owner,episodeId:current.episodeId,revision:current.revision,canvasId:info.canvasId||null,canvasRevision:project?Number(project.revision):null,
-            issues, ...(detail?{details,historical,untracked}:{}),mediaSubmitted:false as const});
+            issues, sharedAssetDiagnostics:sharedAssetDiagnostics.filter(row=>!targets.length||reportedShared.has(row.assetId)),
+            ...(detail?{details,historical,untracked}:{}),mediaSubmitted:false as const});
         if(!director||!source||!project) {
             issues.push({clipId:"",area:"scope",severity:"error",code:"NO_PRODUCTION_OR_CANVAS",message:"缺少正式制作稿或画布"});
             return {...result(),code:"NO_PRODUCTION_OR_CANVAS"};
@@ -69,9 +72,24 @@ export function readEpisodeReferenceAudit(service:EpisodeProductionService,id:st
         const shots=rows(source.shots),shotById=new Map(shots.map(s=>[str(s.id),s])),plans=rows(source.asset_plan),
             subjectById=new Map(rows(source.subject_registry).map(s=>[str(s.id),s]));
         const storage=entityStorageMap(nodes,source);
+        const pictureBindingsByAsset=new Map<string,Row[]>();
+        for(const subject of subjectById.values())for(const binding of rows(subject.pictureBindings)){
+            const aid=str(binding.assetId);
+            if(aid){const list=pictureBindingsByAsset.get(aid)||[];list.push(binding);pictureBindingsByAsset.set(aid,list);}
+        }
         const sharedProjects=new Map<string,ReturnType<typeof db.getCanvasProject>>();
         const sharedProof=new Map<string,ReturnType<typeof resolveExactSharedIdentity>>();
         const planIssues=new Map<string,Omit<Issue,"clipId"|"area">[]>();
+        const archive=new Map<string,{sha256:string|null;mimeType:string|null}>();
+        const evidence=(r:Row)=>{
+            const key=str(r.storageKey);
+            if(!key)return {sha256:null,mimeType:null};
+            if(!archive.has(key)) {
+                const m=db.getMediaFile(key);
+                archive.set(key,{sha256:selectedVideoArchiveDigest(m),mimeType:m?.mimeType||null});
+            }
+            return archive.get(key)!;
+        };
         // Use canonical shared addresses from the same read-only proof as the
         // editor; a stale draft cache or coincidentally equal media is not proof.
         for(const plan of plans.filter(p=>p.sharedSource)) {
@@ -84,32 +102,47 @@ export function readEpisodeReferenceAudit(service:EpisodeProductionService,id:st
             if(proof.status!=="resolved") {
                 storage.set(aid,"");
                 pending.push({severity:"error",code:proof.code,assetId:aid,message:"共享来源未经过唯一身份核验"});
+                sharedAssetDiagnostics.push({assetId:aid,kind,identity:{status:proof.status,code:proof.code,requested:ref},archive:{comparison:"identity_unverified"}});
             } else {
                 const address=proof.canonical;
                 if(!sharedProjects.has(address.sourceProjectId))sharedProjects.set(address.sourceProjectId,db.getCanvasProject(address.sourceProjectId));
                 const matches=rows(sharedProjects.get(address.sourceProjectId)?.nodes).filter(n=>n.id===address.sourceNodeId&&n.type===kind);
                 const node=matches.length===1?matches[0]:undefined;
-                storage.set(aid,node?imageStorageKey(node.metadata||{},kind):"");
-                if(!node)pending.push({severity:"error",code:"SHARED_NODE_MISSING",assetId:aid,message:"正式共享节点不存在或归属不唯一"});
-                else {
-                    const diff=diffSharedAssetMetadata(plan,node,plan.sharedMetadataSnapshot);
-                    const fields=[...Object.keys(diff.push),...Object.keys(diff.pull)];
-                    if(fields.length||diff.conflict)pending.push({severity:"warning",code:"SHARED_METADATA_DRIFT",assetId:aid,message:"共享名称/说明/提示词存在差异"+(diff.conflict?"（需要复核）":"")});
+                const identity={status:"resolved",requested:ref,canonical:address,matchedBy:proof.matchedBy,identityRevision:proof.identityRevision,sourceRevision:proof.sourceRevision};
+                const key=node?imageStorageKey(node.metadata||{},kind):"";
+                storage.set(aid,key);
+                if(!node){
+                    pending.push({severity:"error",code:"SHARED_NODE_MISSING",assetId:aid,message:"正式共享节点不存在或归属不唯一"});
+                    sharedAssetDiagnostics.push({assetId:aid,kind,identity,archive:{comparison:"source_missing"}});
+                } else {
+                    // Exact registered source is a prerequisite to comparing
+                    // bytes. An equal digest cannot establish identity.
+                    const canonical=evidence({storageKey:key}), cachedBinding=director.assets[aid];
+                    const cachedKey=str(cachedBinding?.storageKey),cached=evidence({storageKey:cachedKey});
+                    const canonicalVerified=Boolean(canonical.sha256&&canonical.mimeType?.startsWith("image/"));
+                    const cacheVerified=Boolean(cached.sha256&&cached.mimeType?.startsWith("image/")&&(!cachedBinding?.sha256||cachedBinding.sha256===cached.sha256));
+                    // A pinned picture/other purpose is not a stale primary
+                    // cover. Only compare a directly keyed, unpinned cache to
+                    // the current shared cover. Actual slots are audited below.
+                    const bindings=pictureBindingsByAsset.get(aid)||[];
+                    const selectionSpecific=bindings.some(b=>b.selection?.mode==="selected_result")||bindings.length>1;
+                    const comparison=!key?"source_empty":!canonicalVerified?"source_unverified":
+                        selectionSpecific?"selection_specific":!cachedKey?"projection_missing":!cacheVerified?"projection_unverified":
+                        canonical.sha256===cached.sha256?(key===cachedKey?"same_archive":"same_bytes"):"different_bytes";
+                    const protectedPortrait=kind==="character"&&characterPortraitAuthority(db,node,address).portraits.length>0;
+                    const metadata=diagnoseSharedAssetMetadata(plan,node,plan.sharedMetadataSnapshot,protectedPortrait);
+                    const fields=metadata.differences.map(({field,disposition,...values})=>({field,disposition,...(detail?values:{})}));
+                    sharedAssetDiagnostics.push({assetId:aid,kind,identity,archive:{comparison,canonical:{storageKey:key||null,sha256:canonical.sha256,verified:canonicalVerified},
+                        projection:{nodeId:cachedBinding?.nodeId||null,storageKey:cachedKey||null,sha256:cached.sha256,claimedSha256:cachedBinding?.sha256||null,verified:cacheVerified}},metadata:{fields,requiresReview:metadata.requiresReview}});
+                    if(metadata.requiresReview)pending.push({severity:"warning",code:"SHARED_METADATA_DRIFT",assetId:aid,message:"共享名称/说明/提示词存在差异："+fields.filter(f=>!["formatting_only","display_projection_only","protected"].includes(f.disposition)).map(f=>f.field+"="+f.disposition).join("；")});
+                    // These describe a redundant cache, not the actual ordered
+                    // reference slots; leave the latter's validation unchanged.
+                    if(comparison==="different_bytes")pending.push({severity:"warning",code:"SHARED_PROJECTION_MEDIA_DRIFT",assetId:aid,message:"分集缓存图与已核验的共享源图字节不同；引用仍以正式选择为准"});
+                    else if(comparison==="projection_unverified")pending.push({severity:"warning",code:"SHARED_PROJECTION_MEDIA_UNVERIFIED",assetId:aid,message:"分集缓存媒体摘要无法核验"});
                 }
             }
             planIssues.set(aid,pending);
         }
-        const reportedShared=new Set<string>();
-        const archive=new Map<string,{sha256:string|null;mimeType:string|null}>();
-        const evidence=(r:Row)=>{
-            const key=str(r.storageKey);
-            if(!key)return {sha256:null,mimeType:null};
-            if(!archive.has(key)) {
-                const m=db.getMediaFile(key);
-                archive.set(key,{sha256:selectedVideoArchiveDigest(m),mimeType:m?.mimeType||null});
-            }
-            return archive.get(key)!;
-        };
         // Resolve asset IDs or explicitly registered scene entity IDs. Never
         // identify a shot's environment by a narrative occurrence ID, name,
         // arbitrary suffix or by equal archive bytes.
@@ -158,7 +191,7 @@ export function readEpisodeReferenceAudit(service:EpisodeProductionService,id:st
             }
             for(const r of expected) {
                 const pending=planIssues.get(str(r.assetId))||[];
-                if(pending.length) {
+                if(planIssues.has(str(r.assetId))) {
                     const fresh=!reportedShared.has(str(r.assetId));reportedShared.add(str(r.assetId));
                     local.push(...pending.filter(p=>fresh||p.severity==="error").map(p=>({...p,clipId,area:areaOf(r)})));
                 }

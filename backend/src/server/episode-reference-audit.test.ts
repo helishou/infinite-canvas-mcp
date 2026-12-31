@@ -20,6 +20,7 @@ test("formal reference audit is one read-only route, distinguishes shot environm
     const files:Record<string,{sha256:string;path:string}>={};
     for(const [key,name,mimeType,bytes] of [
         ["image:room","room.png","image/png",Buffer.from("room-bytes")],
+        ["image:room-copy","room-copy.png","image/png",Buffer.from("room-bytes")],
         ["image:old-room","old-room.png","image/png",Buffer.from("old-room-bytes")],
         ["image:actor","actor.png","image/png",Buffer.from("actor-bytes")],
         ["video:old","old.mp4","video/mp4",Buffer.from("historical-video")]
@@ -28,7 +29,7 @@ test("formal reference audit is one read-only route, distinguishes shot environm
         db.upsertMediaFile({storageKey:key,filePath,mimeType,bytes:bytes.length,width:64,height:64,durationMs:mimeType.startsWith("video")?4000:null,createdAt:now,sha256});
         files[key]={sha256,path:filePath};
     }
-    const shared=(id:string,key:string)=>sourceOf(db.upsertAsset({id,kind:"scene",title:"Room",dramaId:"show",coverUrl:"",tags:[],folderId:null,note:null,source:"studio",metadata:{},data:{name:"Room",image:{storageKey:key,url:"/media/"+key,name:"Room",mimeType:"image/png",width:64,height:64,bytes:10}},createdAt:now,updatedAt:now}))!;
+    const shared=(id:string,key:string)=>sourceOf(db.upsertAsset({id,kind:"scene",title:"Room",dramaId:"show",coverUrl:"",tags:[],folderId:null,note:null,source:"studio",metadata:{},data:{name:"Room",description:"Shared room description",image:{storageKey:key,url:"/media/"+key,name:"Room",mimeType:"image/png",width:64,height:64,bytes:10}},createdAt:now,updatedAt:now}))!;
     const sharedRoom=shared("shared-room","image:room");
     const wrongShared=shared("shared-other","image:old-room");
     const subjects=[
@@ -40,7 +41,7 @@ test("formal reference audit is one read-only route, distinguishes shot environm
     const source={version:2,prompt_assembly:{version:2},fps_num:24,fps_den:1,background_music_enabled:false,
         ledger:{contract_version:2,facts:[],timelines:[{id:"main",start_frame:0}],initial:[],events:[],requirements:[],coverage:[]},
         script_scenes:[{id:"occurrence",scene_id:"old-room",scene_name:"A historical narrative heading",text:"Original"}],
-        asset_plan:[{id:"asset-room",kind:"scene",entity_id:"room",name:"Room",sharedSource:sharedRoom},{id:"asset-old-room",kind:"scene",entity_id:"old-room",name:"Old room"},
+        asset_plan:[{id:"asset-room",kind:"scene",entity_id:"room",name:"Room",description:"Shared room description",sharedSource:sharedRoom},{id:"asset-old-room",kind:"scene",entity_id:"old-room",name:"Old room"},
             {id:"asset-actor",kind:"character",entity_id:"actor-entity",name:"Actor"},{id:"asset-other",kind:"character",entity_id:"other-entity",name:"Other"}],
         scene_registry:[{id:"room",name:"Room"},{id:"old-room",name:"Old room"}],
         character_registry:[{id:"actor-entity",name:"Actor"},{id:"other-entity",name:"Other"}],
@@ -51,7 +52,7 @@ test("formal reference audit is one read-only route, distinguishes shot environm
         segments:Array.from({length:45},(_,i)=>({id:"formal-"+i,timeline_id:"main",shot_ids:["shot-"+i],mode:"Ref2VA"})),utterances:[]};
     const draft=emptyEpisodeProduction();draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},
         source,sourceHash:directorHash(source),artifacts:[],modules:{},unresolved:[],executionAuthorized:false,workflow:{},boundaries:[],
-        assets:{"asset-room":{version:"v1",status:"approved",storageKey:"image:room",nodeId:"room-node"},"asset-old-room":{version:"v1",status:"approved",storageKey:"image:old-room"},"asset-actor":{version:"v1",status:"approved",storageKey:"image:actor",nodeId:"actor-node"},"asset-other":{version:"v1",status:"approved",storageKey:"image:actor",nodeId:"other-node"}},
+        assets:{"asset-room":{version:"v1",status:"approved",storageKey:"image:room-copy",sha256:files["image:room-copy"].sha256,nodeId:"room-node"},"asset-old-room":{version:"v1",status:"approved",storageKey:"image:old-room"},"asset-actor":{version:"v1",status:"approved",storageKey:"image:actor",nodeId:"actor-node"},"asset-other":{version:"v1",status:"approved",storageKey:"image:actor",nodeId:"other-node"}},
         shotInputs:Object.fromEntries(source.shots.map((s,i)=>[s.id,{keyframePolicy:"none",assetIds:[],sceneAssetId:i===1?"asset-old-room":i===0?"room":"asset-room"}]))} as any;
     const binding=(id:string,assetId:string,subjectId:string,pictureBindingId:string,purpose:string,storageKey:string,role:string)=>({id,assetId,subjectId,pictureBindingId,picturePurpose:[purpose],storageKey,role,usage:"reference",mediaType:"image",enabled:true,label:id,tags:[],mediaBinding:"fixed_archive"});
     const room=binding("env","asset-room","environment","room-pic","environment","image:room","scene");
@@ -85,16 +86,45 @@ test("formal reference audit is one read-only route, distinguishes shot environm
     assert.ok(audit.issues.some((i:any)=>i.clipId==="formal-3"&&i.code==="CLIP_NOT_ON_CANVAS"));
     assert.ok(audit.issues.some((i:any)=>i.clipId==="formal-4"&&i.code==="DUPLICATE_ACTUAL_SLOT"));
     assert.equal(audit.summary.sceneConsistentClips,43);
+    const sharedReport=audit.sharedAssetDiagnostics.find((r:any)=>r.assetId==="asset-room");
+    assert.equal(sharedReport.identity.status,"resolved");assert.deepEqual(sharedReport.identity.canonical,sharedRoom);
+    assert.equal(sharedReport.archive.comparison,"same_bytes");assert.equal(sharedReport.archive.canonical.sha256,files["image:room"].sha256);
+    assert.equal(sharedReport.metadata.requiresReview,false);
+    assert.deepEqual(sharedReport.metadata.fields,[{field:"description",disposition:"display_projection_only"}]);
+    assert.ok(!audit.issues.some((i:any)=>i.code==="SHARED_METADATA_DRIFT"));
     const detail=await call("?targetIds=formal-0&detail=true");assert.equal(detail.status,200,JSON.stringify(detail.data));
     assert.equal(detail.data.audit.details.length,1);
     assert.equal(detail.data.audit.details[0].shots[0].sceneId,"old-room");assert.equal(detail.data.audit.details[0].shots[0].sceneAssetId,"room");
     assert.equal(detail.data.audit.details[0].actualReferences[0].sha256,files["image:room"].sha256);
     assert.deepEqual(state(),before);
     assert.ok((await call("?targetIds=physical-0")).status>=400);
+    // The same canonical identity can retain an outdated producer's cache;
+    // it is not a wrong actual reference. Real textual conflicts stay visible.
+    const storedRow=String(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get("ep")!.draft_json);
+    const changed=JSON.parse(storedRow);
+    const changedPlan=changed.director.source.asset_plan[0];
+    changedPlan.description="Independent draft description";
+    changedPlan.sharedMetadataSnapshot={title:"Room",description:"Original description"};
+    changed.director.sourceHash=directorHash(changed.director.source);
+    changed.director.assets["asset-room"].storageKey="image:old-room";
+    changed.director.assets["asset-room"].sha256=files["image:old-room"].sha256;
+    const storeDraft=(value:string)=>db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(value,"ep");
+    storeDraft(JSON.stringify(changed));
+    const changedBefore=state(),drift=(await call("?targetIds=formal-0&detail=true")).data.audit;
+    assert.equal(drift.sharedAssetDiagnostics[0].archive.comparison,"different_bytes");
+    assert.deepEqual(drift.sharedAssetDiagnostics[0].metadata.fields.find((r:any)=>r.field==="description"),{
+        field:"description",disposition:"both_changed",draft:"Independent draft description",shared:"Shared room description",baseline:"Original description",projected:""
+    });
+    assert.ok(drift.issues.some((i:any)=>i.code==="SHARED_METADATA_DRIFT"));
+    assert.ok(drift.issues.some((i:any)=>i.code==="SHARED_PROJECTION_MEDIA_DRIFT"));
+    assert.equal(drift.summary.sceneConsistentClips,1);assert.equal(drift.summary.archivedReferenceClips,1);
+    assert.deepEqual(state(),changedBefore);
+    storeDraft(storedRow);assert.deepEqual(state(),before);
     // A stored SHA claim is never accepted in place of checking changed bytes.
     fs.writeFileSync(files["image:room"].path,"tampered");
     const corrupt=await call("?targetIds=formal-0");assert.ok(corrupt.data.audit.issues.some((i:any)=>i.code==="REFERENCE_ARCHIVE_UNVERIFIED"));
     assert.equal(corrupt.data.audit.summary.archivedReferenceClips,0);
+    assert.equal(corrupt.data.audit.sharedAssetDiagnostics[0].archive.comparison,"source_unverified");
     assert.deepEqual(state(),before);
     // A valid archive cannot excuse a false shared-source address.
     const record=JSON.parse(String(db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get("ep")?.draft_json));
@@ -104,5 +134,6 @@ test("formal reference audit is one read-only route, distinguishes shot environm
     const wrongSource=await call("?targetIds=formal-0");
     assert.equal(wrongSource.status,200,JSON.stringify(wrongSource.data));
     assert.ok(wrongSource.data.audit.issues.some((i:any)=>i.code==="SHARED_SOURCE_CONFLICT"));
+    assert.equal(wrongSource.data.audit.sharedAssetDiagnostics[0].archive.comparison,"identity_unverified");
     console.log("reference audit fixture elapsed ms:",Math.round(elapsed),"summary bytes:",Buffer.byteLength(JSON.stringify(audit)));
 });

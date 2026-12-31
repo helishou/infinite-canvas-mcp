@@ -95,3 +95,57 @@ export function alignedMetadataSnapshot(plan: Record<string, any> | undefined, n
         prompt: diff.pull.prompt ?? (diff.push.prompt ?? (draft.prompt || shared.prompt)),
     };
 }
+
+/**
+ * Audit authority is deliberately separate from the historical push helper.
+ * Canonical typed character/scene/prop descriptions are what the shared
+ * projection actually exposes. A legacy generic field can lag behind them.
+ * A missing per-field baseline is not evidence that either side was edited.
+ */
+type MetadataDisposition = "formatting_only" | "display_projection_only" | "protected" | "draft_changed" | "shared_changed" | "both_changed" | "unproven" | "clear_review_required";
+type MetadataField = keyof SharedAssetMetadata;
+export type SharedMetadataFinding = {
+    field: MetadataField;
+    disposition: MetadataDisposition;
+    /** Returned separately from the compact summary by the caller when requested. */
+    draft: string;
+    shared: string;
+    baseline?: string;
+    projected?: string;
+};
+
+export function diagnoseSharedAssetMetadata(
+    plan: Record<string, any>,
+    node: Record<string, any>,
+    baseline?: Partial<SharedAssetMetadata> | null,
+    protectConfirmedPortrait = false,
+) {
+    const kind = node.type;
+    const metadata = node.metadata || {};
+    // Match the typed source fields used in shared owner propagation. The
+    // writer's historical generic fallback remains unchanged.
+    const typed = (suffix: string) => typeof metadata[kind + suffix] === "string" ? metadata[kind + suffix] as string : undefined;
+    const rawDraft = { title: plan.asset_name ?? plan.name, description: plan.description, prompt: plan.prompt };
+    const genericShared = { title: node.title ?? metadata.asset_name, description: metadata.description ?? metadata.asset_description, prompt: metadata.prompt ?? metadata.asset_prompt };
+    const rawShared = { ...genericShared, title: typed("Name") ?? genericShared.title, description: typed("Description") ?? genericShared.description };
+    const normalize = (v: unknown) => textOf(v).replace(/\r\n/g, "\n");
+    const differences: SharedMetadataFinding[] = [];
+    for (const field of ["title", "description", "prompt"] as const) {
+        const draft = normalize(rawDraft[field]), shared = normalize(rawShared[field]), projected = normalize(genericShared[field]);
+        const base = baseline && Object.hasOwn(baseline, field) && typeof baseline[field] === "string" ? normalize(baseline[field]) : undefined;
+        if (draft === shared) {
+            if (projected !== shared && rawShared[field] !== genericShared[field]) differences.push({field,disposition:"display_projection_only",draft,shared,projected});
+            else if (String(rawDraft[field] ?? "") !== String(rawShared[field] ?? "")) differences.push({field,disposition:"formatting_only",draft,shared});
+            continue;
+        }
+        let disposition: MetadataDisposition;
+        if (field !== "title" && (protectConfirmedPortrait || hasLockedCharacterPortrait(node))) disposition = "protected";
+        else if (base === undefined) disposition = "unproven";
+        else if (draft !== base && shared !== base) disposition = "both_changed";
+        else if (!draft || !shared) disposition = "clear_review_required";
+        else disposition = draft !== base ? "draft_changed" : "shared_changed";
+        differences.push({field,disposition,draft,shared,...(base===undefined?{}:{baseline:base}),...(projected===shared?{}:{projected})});
+    }
+    const requiresReview = differences.some(row => !["formatting_only","display_projection_only","protected"].includes(row.disposition));
+    return { differences, requiresReview };
+}
