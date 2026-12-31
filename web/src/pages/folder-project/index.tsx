@@ -170,8 +170,8 @@ export default function FolderProjectPage(){
                 <Tag color={Object.keys(drafts).length?"orange":"green"}>{label(Object.keys(drafts).length?"unsaved":"saved")} {Object.keys(drafts).length||""}</Tag>
                 <Select aria-label={label("episode")} value={episode||undefined} style={{minWidth:160}} options={snapshot.project.episodes.map(id=>({value:id,label:snapshot.episodes[id].title}))}
                     onChange={id=>{setEpisode(id);setClip("");setFile("episodes/"+id+"/script.md");}}/>
-                {ep&&<FolderBatchExecutionPanel key={JSON.stringify([snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} clips={clips.map((c,i)=>({id:c.id,title:(i+1)+" · "+c.sceneId+" · "+c.id}))} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
-                {ep&&<FolderDeliveryPanel key={JSON.stringify([snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
+                {ep&&<FolderBatchExecutionPanel key={JSON.stringify(["batch",snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} clips={clips.map((c,i)=>({id:c.id,title:(i+1)+" · "+c.sceneId+" · "+c.id}))} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
+                {ep&&<FolderDeliveryPanel key={JSON.stringify(["delivery",snapshot.sessionId,episode])} snapshot={snapshot} episodeId={episode} enabled={!busy&&!readError&&!Object.keys(drafts).length}/>}
             </div>
             <div className="grid gap-3 lg:grid-cols-[minmax(170px,220px)_minmax(0,1fr)]">
                 <aside className="max-h-[76vh] overflow-auto rounded-lg border border-border bg-card p-3">
@@ -221,8 +221,8 @@ export default function FolderProjectPage(){
                         {snapshot.continuity[episode].orphaned.map((r,i)=><p key={i} className="text-xs text-orange-500">{r.message}</p>)}
                         <p className="text-xs text-muted-foreground">{label("continuityHint")}</p>
                     </section>}
-                    {currentClip&&<FolderReferencePanel key={JSON.stringify([snapshot.sessionId,episode,currentClip.sceneId])} snapshot={snapshot} episodeId={episode} sceneId={currentClip.sceneId} enabled={!busy&&!readError&&!Object.keys(drafts).length} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
-                    {currentClip&&<FolderExecutionPanel key={JSON.stringify([snapshot.sessionId,episode,currentClip.id])} snapshot={snapshot} episodeId={episode} clipId={currentClip.id}
+                    {currentClip&&<FolderReferencePanel key={JSON.stringify(["references",snapshot.sessionId,episode,currentClip.sceneId])} snapshot={snapshot} episodeId={episode} sceneId={currentClip.sceneId} enabled={!busy&&!readError&&!Object.keys(drafts).length} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
+                    {currentClip&&<FolderExecutionPanel key={JSON.stringify(["execution",snapshot.sessionId,episode,currentClip.id])} snapshot={snapshot} episodeId={episode} clipId={currentClip.id}
                         hasDraft={Object.keys(drafts).length>0} selected={!!video} enabled={!busy&&!readError} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
                     <div className="rounded-lg border border-border bg-card p-3">
                         <h3 className="mb-2 flex items-center gap-2 font-semibold"><Image className="size-4"/>{label("refs")}</h3>

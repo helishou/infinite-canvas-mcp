@@ -55,6 +55,7 @@ try{
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
     const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
     page.on("pageerror",e=>errors.push(e.message));
+    page.on("console",message=>{if(message.type()==="error"&&message.text().includes("Encountered two children with the same key"))errors.push(message.text());});
     await page.addInitScript(({url,root})=>{sessionStorage.setItem("backend-connection",JSON.stringify({url,token:"fixture"}));localStorage.setItem("folder-project:recent",root);},{url:"http://127.0.0.1:"+port,root});
     const url=origin+"/tests/folder-project.html?theme="+(process.argv.includes("--dark")?"dark":"light");
     await page.goto(url);
@@ -182,7 +183,7 @@ try{
     await submit.click();
     const submission=await submitted;
     assert.equal(submission.status(),201,await submission.text());
-    const resume=batch.getByRole("button",{name:"继续原计划（不重复提交） (1)",exact:true});await resume.waitFor();
+    const resume=batch.getByRole("button",{name:"继续原计划（不重复提交） (1)",exact:true});try{await resume.waitFor();}catch(error){console.error(await batch.ariaSnapshot());throw error;}
     await page.waitForFunction(async port=>(await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent===2,port);
     await resume.and(page.locator(":not([disabled])")).waitFor();
     const replayed=page.waitForResponse(r=>new URL(r.url()).pathname.endsWith("/batch-run")&&r.request().method()==="POST");

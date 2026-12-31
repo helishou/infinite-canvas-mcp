@@ -41,7 +41,7 @@ export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled}:{sn
         <Modal open={open} title={label("batchExecution")} width={850} onCancel={()=>{if(!busy)setOpen(false);}} footer={[
             <Button key="close" disabled={busy} onClick={()=>setOpen(false)}>{label("batchClose")}</Button>,
             <Button key="reset" disabled={busy||!preview} onClick={reset}>{label("batchNewReview")}</Button>,
-            reviewed?<Button key="submit" type="primary" loading={busy} disabled={busy||!enabled||!ready} onClick={submit}>{label(result?"batchResume":"batchSubmit")} ({ready})</Button>
+            reviewed?<Button key="submit" type="primary" loading={busy} disabled={busy||!enabled||!ready} aria-label={`${label(result?"batchResume":"batchSubmit")} (${ready})`} onClick={submit}>{label(result?"batchResume":"batchSubmit")} ({ready})</Button>
                 :<Button key="preview" type="primary" loading={busy} disabled={busy||!enabled||!model||!ids.length||ids.length>64} onClick={inspect}>{label("preflight")}</Button>
         ]}>
             <p className="mb-2 text-sm text-muted-foreground">{label("batchHint")}</p>
