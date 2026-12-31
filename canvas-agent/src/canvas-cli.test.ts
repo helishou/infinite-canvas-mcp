@@ -230,3 +230,23 @@ test("folder conditional selection requires the reviewed Clip token and explicit
     await runCanvasCli(args);assert.equal(requests[3].body.selectIfUnchanged,undefined);
     await runCanvasCli(["folder","batch-preview",".","--episode","ep","--clips","c1,c2","--model","fixed","--select-if-unchanged"]);assert.equal(requests[5].body.selectIfUnchanged,true);
 });
+
+test("unattended folder CLI previews explicit stable scopes and starts only reviewed plan with explicit execution-only",async t=>{
+    const {runCanvasCli}=await import("./canvas-cli.js"),fs=await import("node:fs"),os=await import("node:os"),path=await import("node:path");
+    const {initFolderProject}=await import("./drama/folder-project.js");
+    const temp=fs.mkdtempSync(path.join(os.tmpdir(),"production-cli-")),root=path.join(temp,"show");t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));initFolderProject(root,{id:"show",title:"Fixture"});
+    const put=(p:string,v:unknown)=>{const file=path.join(root,p);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof v==="string"?v:JSON.stringify(v));};
+    put("project.json",{formatVersion:1,id:"show",title:"Fixture",episodes:["ep"]});put("episodes/ep/episode.json",{id:"ep",title:"E",scenes:["scene"]});put("episodes/ep/script.md","Story");put("episodes/ep/scenes/scene.json",{id:"scene",shots:[{id:"shot",duration:4,characters:[]}],clips:[{id:"clip",shotIds:["shot"]}]});put("episodes/ep/prompts/clip.md","Prompt");put("episodes/ep/selections.json",{});
+    const requests:any[]=[];const server=http.createServer(async(req,res)=>{let body="";for await(const chunk of req)body+=chunk;requests.push({url:req.url,body:JSON.parse(body||"null")});res.setHeader("content-type","application/json");res.end(JSON.stringify(req.url==="/folder-projects/open"?{sessionId:"fixture"}:{ok:true}));});
+    server.listen(0,"127.0.0.1");await once(server,"listening");const previous=process.env.INFINITE_CANVAS_BACKEND_URL,token=process.env.INFINITE_CANVAS_BACKEND_TOKEN;process.env.INFINITE_CANVAS_BACKEND_URL="http://127.0.0.1:"+(server.address() as any).port;process.env.INFINITE_CANVAS_BACKEND_TOKEN="test";
+    t.after(()=>{server.closeAllConnections();server.close();if(previous===undefined)delete process.env.INFINITE_CANVAS_BACKEND_URL;else process.env.INFINITE_CANVAS_BACKEND_URL=previous;if(token===undefined)delete process.env.INFINITE_CANVAS_BACKEND_TOKEN;else process.env.INFINITE_CANVAS_BACKEND_TOKEN=token;});
+    await runCanvasCli(["production","preview",root,"--episodes","ep","--model","fixed"]);assert.deepEqual(requests[1].body,{targets:[{episodeId:"ep",clipId:"clip"}],skipCurrentSelected:true,model:"fixed"});
+    const plan={version:1,fixture:"reviewed"},planFile=path.join(temp,"plan.json");fs.writeFileSync(planFile,JSON.stringify({plan}));
+    await assert.rejects(runCanvasCli(["production","start",root,"--plan",planFile]),/execution-only/);
+    assert.equal(requests.length,2);
+    await runCanvasCli(["production","start",root,"--plan",planFile,"--execution-only"]);assert.deepEqual(requests[3].body,plan);
+    await runCanvasCli(["production","status",root]);assert.match(requests[4].url,/production\/status$/);
+    await runCanvasCli(["production","pause",root,"--plan-id","a".repeat(64)]);assert.deepEqual(requests[5].body,{directory:root,planId:"a".repeat(64),action:"pause"});
+    await runCanvasCli(["production","preview",root,"--episode","ep","--clips","clip","--model","fixed"]);assert.deepEqual(requests[7].body,{targets:[{episodeId:"ep",clipId:"clip"}],skipCurrentSelected:true,model:"fixed"});
+    await assert.rejects(runCanvasCli(["production","preview",root,"--episode","ep","--clips","missing","--model","fixed"]),/existing stable clip IDs/);assert.equal(requests.length,8);
+});

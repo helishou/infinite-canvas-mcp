@@ -13,6 +13,7 @@ import type { H3ConfirmationAction } from "./canvas/h3-runner.js";
 import { isLocalConnection, registerConnectionRoutes } from "./server/connection-routes.js";
 import { effectiveClientAddress, isLanAuthBypassed } from "./server/lan-access-policy.js";
 import { FolderMigrationService } from "./drama/folder-migration.js";
+import {FolderProductionOrchestrator} from "./server/folder-orchestrator.js";
 import { FolderExecutionService } from "./server/folder-execution-service.js";
 import type { CanvasGenerationService } from "./canvas/generation-service.js";
 import { registerFolderProjectRoutes } from "./server/folder-project-routes.js";
@@ -269,7 +270,9 @@ export function startServer(
   registerConnectionRoutes(app, config, stores.settings);
   const folderExecution=deps.folderGeneration ? new FolderExecutionService(stores,deps.folderGeneration,deps.reclaimTask) : undefined;
   const stopFolderCapture=folderExecution?.startCaptureWorker();
-  registerFolderProjectRoutes(app, config, folderExecution, new FolderMigrationService(db));
+  const folderProduction=folderExecution&&!config.requireNetworkToken?new FolderProductionOrchestrator(stores,folderExecution):undefined;
+  const stopFolderProduction=folderProduction?.startWorker();
+  registerFolderProjectRoutes(app, config, folderExecution, new FolderMigrationService(db),undefined,folderProduction);
   registerLocalModelProxyRoutes(app);
   registerCameraLibraryRoutes(app);
   registerAchengSkillsRoutes(app);
@@ -295,6 +298,7 @@ export function startServer(
     app: app as Express, stores, events,
     drainHttpConnections() {
       // Responses completing after server.close() also need to release keep-alive.
+      stopFolderProduction?.();
       stopFolderCapture?.();
       drainingConnections = true;
       for (const response of eventStreams) response.end();

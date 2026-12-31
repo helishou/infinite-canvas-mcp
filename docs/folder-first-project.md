@@ -226,3 +226,22 @@ Ordinary media streaming uses the last validated session's exact media path/dige
 The original Studio exposes Recovery History when folder open or refresh detects invalid sources. It is available before a complete project open; choose a verified snapshot, inspect differences, preview a single episode, then explicitly restore only the exact missing prompts. Pending ordinary or structural journals block official project reads until the original transaction is recovered; arbitrary external filesystems are not transactional.
 
 The folder review panel reads only folder project quality receipts and selected byte evidence. Manual visual/audio decisions are recorded separately in portable history, bound to the exact selected Take, current/frozen input identity, and tail predecessor basis. Changed input/selection marks old review stale without removing receipts. It is not automated ASR, model vision, or an authenticated engine attestation. `input-outdated` advisory reads cache exact file signatures (device, inode, size, nanosecond mtime/ctime) and compiled Clip bases. A 392-Clip fixture measured zero unchanged source reads/compiles, one after editing one Prompt, two after changing their shared image. Formal generation, adoption, migration, and delivery continue fresh byte verification.
+
+### M10.10 durable unattended production
+
+File projects can submit an explicitly reviewed, immutable multi-episode plan to the local Backend. The existing Studio production panel offers the same preview, start, progress, exceptions, pause, resume and cancel-remaining actions. Use stable episode IDs, not display numbers:
+
+```bash
+canvas production preview DIR --episodes EP1,EP2 --model MODEL [--size WxH] > reviewed.json
+canvas production preview DIR --episode EP --clips CLIP1,CLIP2 --model MODEL > retry-review.json
+canvas production start DIR --plan reviewed.json --execution-only
+canvas production status DIR
+canvas production status DIR --plan-id PLAN_ID
+canvas production pause DIR --plan-id PLAN_ID
+canvas production resume DIR --plan-id PLAN_ID
+canvas production cancel DIR --plan-id PLAN_ID
+```
+
+The Backend stores the exact reviewed creative inputs, route revision, selection version and deterministic attempt IDs. It admits tasks through the existing execution service, captures successful media, and adopts only if input and selection still match. A dependent clip only releases after the exact preceding selection is verified; already-current selections require matching input, archived bytes and original engine receipt. Supported native Tela tail-only dependencies use the decoded predecessor frame. Motion context and unsupported continuation are explicitly blocked. Independent clips can proceed when another chain fails or has an unknown result. Pause/cancel stop new admissions; already admitted tasks still settle and retain their receipts. Closing the browser or Agent has no effect on a running Backend; restarting the same local Backend resumes its original plan. The original folder and runtime database must remain available. No new attempt is automatically created for an uncertain submission. A fresh reviewed plan is a separate deliberate production decision, not a replay of the previous attempt. Re-review explicitly selected failed clips with --episode and --clips; unresolved original attempts remain blocked even after cancellation.
+
+A controlled 300-Clip/3-episode temporary SQLite test checks unique admissions, pause/restart identity, unknown receipts, failed downstream chains and independent progress. This is not real GPU throughput or visual-quality acceptance.

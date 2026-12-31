@@ -156,6 +156,20 @@ jobs:
           "INFINITE_CANVAS_MEDIA_DIR=$env:RUNNER_TEMP\folder-unit-media" >> $env:GITHUB_ENV
           "INFINITE_CANVAS_AGENT_CONFIG_DIR=$env:RUNNER_TEMP\folder-unit-agent" >> $env:GITHUB_ENV
           "CODEX_HOME=$env:RUNNER_TEMP\folder-unit-codex" >> $env:GITHUB_ENV
+      - name: Install and verify real media tools
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $bin = Join-Path $env:ChocolateyInstall "bin"
+          $env:PATH = "$bin;$env:PATH"
+          $bin >> $env:GITHUB_PATH
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @basketikun/canvas-agent run build
       - run: pnpm --filter @basketikun/media-engine run build
@@ -168,7 +182,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test local HTTP, execution, migration and CLI
         working-directory: backend
-        run: node --import tsx --test src/server/folder-execution-routes.test.ts src/server/folder-migration-routes.test.ts src/server/folder-project-routes.test.ts src/server/folder-media-pressure.test.ts src/server/folder-input-outdated-pressure.test.ts
+        run: node --import tsx --test src/server/folder-execution-routes.test.ts src/server/folder-migration-routes.test.ts src/server/folder-project-routes.test.ts src/server/folder-media-pressure.test.ts src/server/folder-input-outdated-pressure.test.ts src/server/folder-production-orchestrator.test.ts
       - name: Preserve all established routes plus Folder project
         working-directory: web
         run: node --import ../backend/node_modules/tsx/dist/loader.mjs --test src/pages/projects/directory-data.test.ts

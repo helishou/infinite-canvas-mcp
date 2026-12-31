@@ -329,7 +329,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const {mediaToolPath}=await import("../engine-contract/media-tools.js");
     const synth=path.join(tmp,"synthetic.mp4");
     const encoded=spawnSync(mediaToolPath("ffmpeg"),["-y","-v","error","-f","lavfi","-i","color=c=red:s=64x64:r=12:d=0.5","-f","lavfi","-i","color=c=blue:s=64x64:r=12:d=0.5","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0","-c:v","libx264","-pix_fmt","yuv420p",synth]);
-    assert.equal(encoded.status,0,encoded.stderr.toString());
+    assert.equal(encoded.status,0,encoded.error?.message??encoded.stderr?.toString()??"FFmpeg exited without diagnostics");
     outputVideo=fs.readFileSync(synth);
     const tailScene=JSON.parse(fs.readFileSync(path.join(root,sceneFile),"utf8"));
     tailScene.shots.push({id:"tailParentShot",duration:4,characters:[]},{id:"tailChildShot",duration:4,characters:[{assetId:"hero",presentation:"visible"}]});

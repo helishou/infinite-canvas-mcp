@@ -315,6 +315,14 @@ export function evaluateRetention(db: DatabaseSync, config: HistoryPolicyConfig)
         }
     }
 
+    // Durable unattended plans retain the exact original task even if a
+    // capture is blocked or a user cancels the remaining targets.
+    if (tableExists(db, "folder_production_targets")) {
+        for (const row of db.prepare("SELECT task_id FROM folder_production_targets WHERE task_id IS NOT NULL").all() as Array<{task_id:string}>) {
+            if(taskIds.has(row.task_id)){protectedTasks.add(row.task_id);addReason(row.task_id,"referenced-by-production-record");}
+        }
+    }
+
     // 4b. canvas_projects.data_json → 节点 metadata 中的 task ID
     const existingNodeIds = new Set<string>();
     for (const rawProject of iterateRawProjects(db)) {

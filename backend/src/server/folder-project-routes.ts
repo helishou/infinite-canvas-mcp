@@ -11,6 +11,8 @@ import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingResto
 import {listFolderQualityReviews,recordFolderQualityReview} from "@basketikun/canvas-agent/drama/folder-quality-review";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
+import {type FolderProductionOrchestrator} from "./folder-orchestrator.js";
+import {folderProductionPlanRequestSchema} from "@basketikun/canvas-agent/drama/folder-production-plan";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
 import { readFolderHistory, preserveFolderSelection, folderClipInput, folderExecutionHash, folderTailBasisMatches } from "@basketikun/canvas-agent/drama/folder-execution";
 import { FolderMigrationService } from "../drama/folder-migration.js";
@@ -32,7 +34,7 @@ class FolderSessionExpired extends Error {}
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
  * arbitrary file read/write endpoint. The explicit local open is the scope;
  * all subsequent paths must be consumed by the validated folder manifest. */
-export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF) {
+export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF,production?:FolderProductionOrchestrator) {
     const sessions=new Map<string,Session>();
     const base="/folder-projects";
     const catalogRoot=()=>path.join(DATA_DIR,"folder-projects");
@@ -267,6 +269,39 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         try{const s=sessionOf(req);directory(s.root);const manifest=folderProjectSchema.parse(JSON.parse(fs.readFileSync(resolveFolderPath(s.root,"project.json"),"utf8")));
             if(manifest.id!==s.projectId)throw Error("Project identity changed; reopen explicitly");res.json({ok:true,...recordFolderQualityReview(s.root,qualityDecision.parse(req.body))});}catch(error){handle(res,error);}
     });
+    if(production){
+        const productionId=z.string().regex(/^[a-f0-9]{64}$/);
+        // Status and cancellation must remain usable while an authoring file
+        // is broken. Root and manifest identity are still verified.
+        const productionIdentity=(root:string,expected?:string)=>{
+            root=directory(root);
+            const project=folderProjectSchema.parse(JSON.parse(fs.readFileSync(resolveFolderPath(root,"project.json"),"utf8")));
+            if(expected&&project.id!==expected)throw Error("Project identity changed; reopen explicitly");
+            return {root,project};
+        };
+        const controlSchema=z.object({planId:productionId,action:z.enum(["pause","resume","cancel"])}).strict();
+        app.post(base+"/production/status",(req,res)=>{
+            try{const input=z.object({directory:key,planId:productionId.optional()}).strict().parse(req.body);
+                res.json({ok:true,...production.status(productionIdentity(input.directory),input.planId)});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/production/control",(req,res)=>{
+            try{const input=controlSchema.extend({directory:key}).parse(req.body);
+                res.json({ok:true,...production.control(productionIdentity(input.directory),input.planId,input.action)});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/production/preview",async(req,res)=>{
+            try{res.json({ok:true,plan:await production.preview(load(sessionOf(req),true),folderProductionPlanRequestSchema.parse(req.body))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/production/start",async(req,res)=>{
+            try{res.status(201).json({ok:true,...await production.start(load(sessionOf(req),true),req.body)});}catch(error){handle(res,error);}
+        });
+        app.get(base+"/:sessionId/production/status",(req,res)=>{
+            try{const s=sessionOf(req),planId=req.query.planId===undefined?undefined:productionId.parse(req.query.planId);
+                res.json({ok:true,...production.status(productionIdentity(s.root,s.projectId),planId)});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/production/control",(req,res)=>{
+            try{const s=sessionOf(req),input=controlSchema.parse(req.body);res.json({ok:true,...production.control(productionIdentity(s.root,s.projectId),input.planId,input.action)});}catch(error){handle(res,error);}
+        });
+    }
     // Explicit production actions. The editor/poll/save paths never create a task.
     if(execution){
         app.get(base+"/:sessionId/models",(req,res)=>{

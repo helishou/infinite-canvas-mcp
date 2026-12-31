@@ -3204,6 +3204,63 @@ export class BackendDatabase {
             .run(state,reason??null,new Date().toISOString(),taskId);
     }
 
+    /** Reviewed production intent is durable local scheduling state, not a
+     * second execution queue. Each target's attempt ID is immutable. */
+    createFolderProductionRun(input:{planId:string;root:string;scope:string;projectId:string;plan:unknown;targets:{attemptId:string;state:string;reason?:string}[]}) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try{
+            const existing=this.db.prepare("SELECT plan_json,root,scope,project_id FROM folder_production_runs WHERE plan_id=?").get(input.planId);
+            if(existing){
+                if(existing.plan_json!==JSON.stringify(input.plan)||existing.root!==input.root||existing.scope!==input.scope||existing.project_id!==input.projectId)throw Error("Reviewed production plan identity already used");
+            }else{
+                const active=this.db.prepare("SELECT plan_id FROM folder_production_runs WHERE scope=? AND state IN ('running','paused')").get(input.scope);
+                if(active)throw Error("Original production run remains active or paused");
+                const now=new Date().toISOString();
+                this.db.prepare("INSERT INTO folder_production_runs VALUES(?,?,?,?,?,'running',?,?)").run(input.planId,input.root,input.scope,input.projectId,JSON.stringify(input.plan),now,now);
+                for(let i=0;i<input.targets.length;i++){
+                    const target=input.targets[i];
+                    this.db.prepare("INSERT INTO folder_production_targets(plan_id,ordinal,state,attempt_id,reason) VALUES(?,?,?,?,?)").run(input.planId,i,target.state,target.attemptId,target.reason??null);
+                }
+            }
+            this.db.exec("COMMIT");
+        }catch(error){this.db.exec("ROLLBACK");throw error;}
+    }
+    folderProductionRun(planId:string){
+        const row=this.db.prepare("SELECT * FROM folder_production_runs WHERE plan_id=?").get(planId);
+        if(!row)return null;
+        const targets=this.db.prepare("SELECT * FROM folder_production_targets WHERE plan_id=? ORDER BY ordinal").all(planId).map(r=>({
+            ordinal:Number(r.ordinal),state:String(r.state),attemptId:String(r.attempt_id),taskId:r.task_id?String(r.task_id):undefined,expectedHash:r.expected_hash?String(r.expected_hash):undefined,reason:r.reason?String(r.reason):undefined}));
+        return {planId:String(row.plan_id),root:String(row.root),scope:String(row.scope),projectId:String(row.project_id),state:String(row.state),plan:JSON.parse(String(row.plan_json)) as unknown,targets};
+    }
+    listFolderProductionRuns(scope?:string){
+        const rows=scope===undefined?this.db.prepare("SELECT plan_id FROM folder_production_runs r WHERE state IN ('running','paused') OR (state='cancelled' AND EXISTS(SELECT 1 FROM folder_production_targets t WHERE t.plan_id=r.plan_id AND t.state NOT IN ('completed','skipped','blocked','failed','cancelled'))) ORDER BY updated_at,plan_id").all():
+            this.db.prepare("SELECT plan_id FROM folder_production_runs WHERE scope=? ORDER BY created_at DESC,plan_id").all(scope);
+        return rows.map(r=>String(r.plan_id));
+    }
+    controlFolderProductionRun(planId:string,action:"pause"|"resume"|"cancel"){
+        const state=action==="pause"?"paused":action==="resume"?"running":"cancelled";
+        this.db.exec("BEGIN IMMEDIATE");
+        try{
+            if(action==="resume"){
+                const row=this.db.prepare("SELECT scope,state FROM folder_production_runs WHERE plan_id=?").get(planId);
+                if(row?.state==="paused"&&this.db.prepare("SELECT plan_id FROM folder_production_runs WHERE scope=? AND plan_id<>? AND state IN ('running','paused')").get(String(row.scope),planId))throw Error("Another run is active");
+            }
+            this.db.prepare("UPDATE folder_production_runs SET state=?,updated_at=? WHERE plan_id=? AND state IN ('running','paused')").run(state,new Date().toISOString(),planId);
+            if(action==="cancel")this.db.prepare("UPDATE folder_production_targets SET state='cancelled',reason='Remaining production cancelled' WHERE plan_id=? AND state IN ('pending','waiting-tailframe')").run(planId);
+            this.db.exec("COMMIT");
+        }catch(error){this.db.exec("ROLLBACK");throw error;}
+    }
+    updateFolderProductionTarget(planId:string,ordinal:number,expectedState:string,patch:{state:string;expectedHash?:string;taskId?:string;reason?:string},requireRunning=false){
+        const result=this.db.prepare(`UPDATE folder_production_targets SET state=?,expected_hash=COALESCE(?,expected_hash),task_id=COALESCE(?,task_id),reason=?
+            WHERE plan_id=? AND ordinal=? AND state=? AND (?=0 OR EXISTS(SELECT 1 FROM folder_production_runs WHERE plan_id=? AND state='running'))`)
+            .run(patch.state,patch.expectedHash??null,patch.taskId??null,patch.reason??null,planId,ordinal,expectedState,requireRunning?1:0,planId);
+        return Number(result.changes)===1;
+    }
+    finishFolderProductionRun(planId:string){
+        this.db.prepare(`UPDATE folder_production_runs SET state='finished',updated_at=? WHERE plan_id=? AND state='running'
+            AND NOT EXISTS(SELECT 1 FROM folder_production_targets WHERE plan_id=? AND state NOT IN ('completed','skipped','blocked','failed','cancelled'))`)
+            .run(new Date().toISOString(),planId,planId);
+    }
     // ── tasks ─────────────────────────────────────────────────────────────
 
     createTask(idOrKind: string, inputOrKindOrInput?: string | Record<string, unknown>, paramsOrInput?: Record<string, unknown>, paramsOrParams?: Record<string, unknown>): RuntimeTask {

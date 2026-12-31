@@ -167,6 +167,8 @@ test("complete existing v56 database gets a verified snapshot before installing 
         current.reserveFolderAdmission("admitted",scope,"b",hash);
         current.createTask("admitted","canvas-video",{},{});
         assert.equal(current.folderAdmission("admitted")?.state,"admitted");
+        current.createFolderProductionRun({planId:"fixture-run",root:"/fixture",scope,projectId:"project",plan:{fixture:true},targets:[{attemptId:"c",state:"pending"}]});
+        assert.equal(current.folderProductionRun("fixture-run")?.targets.length,1);
         assert.throws(()=>current.closeFolderAdmission("admitted",scope,"b",hash),/cannot prove non-admission/);
     }finally{current.close();}
     const reopened=new BackendDatabase(file);
@@ -174,6 +176,7 @@ test("complete existing v56 database gets a verified snapshot before installing 
         assert.equal(reopened.folderAdmission("closed")?.state,"closed");
         assert.equal(reopened.folderAdmission("admitted")?.state,"admitted");
         assert.equal(reopened.folderCaptureIntent("admitted")?.state,"pending");
+        assert.equal(reopened.folderProductionRun("fixture-run")?.targets[0].attemptId,"c");
         assert.equal(fs.readdirSync(dir).filter(n=>n.startsWith("runtime.sqlite.pre-folder-admission-")).length,1);
     }finally{reopened.close();}
 });

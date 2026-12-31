@@ -1044,6 +1044,27 @@ CREATE TABLE IF NOT EXISTS folder_capture_intents (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_folder_capture_intents_pending ON folder_capture_intents(state,updated_at,task_id);
+CREATE TABLE IF NOT EXISTS folder_production_runs (
+    plan_id TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('running','paused','cancelled','finished')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS folder_production_targets (
+    plan_id TEXT NOT NULL REFERENCES folder_production_runs(plan_id),
+    ordinal INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    task_id TEXT,
+    expected_hash TEXT,
+    reason TEXT,
+    PRIMARY KEY(plan_id,ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_folder_production_runs_state ON folder_production_runs(state,updated_at);
 CREATE TRIGGER IF NOT EXISTS folder_admission_closed_guard BEFORE INSERT ON tasks
 WHEN EXISTS(SELECT 1 FROM folder_execution_admissions WHERE task_id=NEW.id AND state='closed')
 BEGIN SELECT RAISE(ABORT,'folder attempt closed before admission'); END;

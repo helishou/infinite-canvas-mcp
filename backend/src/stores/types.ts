@@ -124,6 +124,12 @@ export type Stores = {
     assets: AssetStore;
     media: MediaStore;
     tasks: TaskStore & { listParkedVideoReviewIds(afterId: string, limit: number): string[];
+        createFolderProductionRun: import("../db.js").BackendDatabase["createFolderProductionRun"];
+        folderProductionRun: import("../db.js").BackendDatabase["folderProductionRun"];
+        listFolderProductionRuns: import("../db.js").BackendDatabase["listFolderProductionRuns"];
+        controlFolderProductionRun: import("../db.js").BackendDatabase["controlFolderProductionRun"];
+        updateFolderProductionTarget: import("../db.js").BackendDatabase["updateFolderProductionTarget"];
+        finishFolderProductionRun: import("../db.js").BackendDatabase["finishFolderProductionRun"];
         folderCaptureIntent: import("../db.js").BackendDatabase["folderCaptureIntent"];
         reserveFolderCaptureIntent: import("../db.js").BackendDatabase["reserveFolderCaptureIntent"];
         listFolderCapturePending: import("../db.js").BackendDatabase["listFolderCapturePending"];

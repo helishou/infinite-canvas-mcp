@@ -8,11 +8,17 @@ import { chromium } from "playwright";
 const vite = createRequire(new URL("../web/package.json",import.meta.url));
 import { initFolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 
-const dev = process.env.CANVAS_TEST_WEB ? null : await (await import(vite.resolve("vite"))).createServer({
-    root:path.resolve(import.meta.dirname,"../web"),server:{host:"127.0.0.1",port:0,hmr:false},
-});
+const webRoot=path.resolve(import.meta.dirname,"../web");
+const viteModule=process.env.CANVAS_TEST_WEB?null:await import(vite.resolve("vite"));
+// CI already builds the exact current bundle. Avoid cold Vite optimization
+// triggering in-page module reloads that can split React instances.
+const built=fs.existsSync(path.join(webRoot,"dist","index.html"));
+const preview=(!process.env.CANVAS_TEST_WEB&&built)?await viteModule!.preview({root:webRoot,preview:{host:"127.0.0.1",port:0}}):null;
+const dev=(!process.env.CANVAS_TEST_WEB&&!built)?await viteModule!.createServer({
+    root:webRoot,server:{host:"127.0.0.1",port:0,hmr:false},
+}):null;
 if(dev)await dev.listen();
-const web = process.env.CANVAS_TEST_WEB || "http://127.0.0.1:"+((dev!.httpServer!.address()) as {port:number}).port;
+const web=process.env.CANVAS_TEST_WEB||"http://127.0.0.1:"+(((preview?.httpServer??dev!.httpServer)!.address()) as {port:number}).port;
 const require = createRequire(new URL("../backend/package.json",import.meta.url));
 const express=require("express");
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-canvas-browser-"));
@@ -34,9 +40,18 @@ fs.writeFileSync(path.join(root,"media/videos/selected.webm"),Buffer.from(fs.rea
 put("episodes/ep/selections.json",{c1:{file:"media/videos/selected.webm"}});
 const app=express();
 app.use((req:any,res:any,next:any)=>{res.setHeader("Access-Control-Allow-Origin",new URL(web).origin);res.setHeader("Access-Control-Allow-Headers","content-type,authorization");res.setHeader("Access-Control-Allow-Methods","GET,POST,OPTIONS");if(req.method==="OPTIONS")res.sendStatus(204);else next();});
-app.use(express.json({limit:"2mb"}));registerFolderProjectRoutes(app,{token:"test"});
+const [{BackendDatabase},{createStores},{FolderProductionOrchestrator},{folderClipInput,folderExecutionHash},{folderSelectionVersion}]=await Promise.all([
+ import("../backend/src/db.js"),import("../backend/src/stores/index.js"),import("../backend/src/server/folder-orchestrator.js"),import("@basketikun/canvas-agent/drama/folder-execution"),import("@basketikun/canvas-agent/drama/folder-transactions")]);
+const db=new BackendDatabase(path.join(temp,"production.sqlite"));
+const orchestrator=new FolderProductionOrchestrator(createStores(db),{
+ scope:(p:any)=>folderExecutionHash([p.root,p.project.id]),history:()=>({attempts:[],takes:[]}),
+ previewFrozen:async(p:any,target:any)=>({input:{clip:folderClipInput(p,target.episodeId,target.clipId),workflowRevision:"v1:"+"a".repeat(64),routeHash:"b".repeat(64)},selectionVersion:folderSelectionVersion(p,target.episodeId,target.clipId)}),
+ verifySelectedForProduction:()=>{throw Error("Fixture unverified selection");},
+ run:()=>{throw Error("Browser fixture must not submit media");}
+} as never);
+app.use(express.json({limit:"2mb"}));registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,orchestrator);
 const forbidden:string[]=[];
-app.get("/folder-projects/:sessionId/models",(_req:any,res:any)=>res.json({models:[]}));
+app.get("/folder-projects/:sessionId/models",(_req:any,res:any)=>res.json({models:[{id:"fixture-fixed",name:"Fixture model"}]}));
 app.get("/folder-projects/:sessionId/history",(_req:any,res:any)=>res.json({attempts:[],takes:[],selectionHash:"a".repeat(64)}));
 app.all(/.*/,(req:any,res:any)=>{if(req.method!=="GET"&&!req.path.startsWith("/canvas/draft-sessions"))forbidden.push(req.method+" "+req.path);res.json({ok:true,projects:[],folders:[],tasks:[],episodes:[],skills:[],models:[]});});
 const server=app.listen(0,"127.0.0.1");await once(server,"listening");
@@ -136,5 +151,29 @@ try{
  assert.ok(qualityCalls.some(u=>u.includes("/folder-projects/")&&u.includes("quality-review")));
  assert.equal(qualityCalls.filter(u=>u.includes("/drama/episodes/")).length,0);
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
- console.log("Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh, missing-prompt recovery and file quality review passed.");
-}catch(e){console.log(await browser.contexts()[0]?.pages()[0]?.locator("body").innerText());throw e;}finally{await browser.close();await dev?.close();server.closeAllConnections();server.close();fs.rmSync(path.dirname(root),{recursive:true,force:true});}
+ // Real local route + SQLite plan, without starting the worker or engine.
+ const productionPanel=page.getByTestId("folder-production-panel");
+ await productionPanel.getByRole("button",{name:"整集生产",exact:true}).click();
+ const prodDialog=page.getByRole("dialog",{name:"后台生产"});await prodDialog.waitFor();
+ await prodDialog.getByRole("combobox").first().click();
+ await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content").filter({hasText:"Episode"}).click();
+ await prodDialog.getByRole("combobox").first().press("Escape");
+ await prodDialog.getByRole("combobox").nth(1).click();
+ await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content").filter({hasText:"Fixture model"}).click();
+ await prodDialog.getByRole("button",{name:"核对实际输入"}).click();
+ await prodDialog.getByRole("button",{name:"确认开始后台生产"}).click();
+ await prodDialog.getByRole("button",{name:"暂停生产"}).waitFor();
+ await prodDialog.getByRole("button",{name:"暂停生产"}).click();
+ await prodDialog.getByRole("button",{name:"继续生产"}).waitFor();
+ await prodDialog.getByRole("button",{name:"继续生产"}).click();
+ await prodDialog.getByRole("button",{name:"暂停生产"}).waitFor();
+ const status=await (await fetch(endpoint+"/folder-projects/production/status?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root})})).json();
+ assert.equal(status.runs.length,1);assert.equal(status.runs[0].rows.length,2);
+ const planId=status.runs[0].planId;
+ fs.unlinkSync(path.join(root,"episodes/ep/prompts/c2.md"));
+ const cancellation=await (await fetch(endpoint+"/folder-projects/production/control?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root,planId,action:"cancel"})})).json();
+ assert.equal(cancellation.state,"cancelled");assert.equal(cancellation.counts.cancelled,2);
+ put("episodes/ep/prompts/c2.md","External prompt <Picture 1>");
+ assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
+ console.log("Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh, missing-prompt recovery and file quality review and durable production controls passed.");
+}catch(e){console.log(await browser.contexts()[0]?.pages()[0]?.locator("body").innerText());throw e;}finally{await browser.close();await dev?.close();await preview?.close();db.close();server.closeAllConnections();server.close();fs.rmSync(path.dirname(root),{recursive:true,force:true});}

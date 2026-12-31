@@ -20,7 +20,9 @@ test("Studio uses its episode rail and the canvas switcher preserves the open ov
     const source = readFileSync(new URL("../drama-studio/index.tsx", import.meta.url), "utf8");
     assert.doesNotMatch(source, /ProductionWorkspaceMenus/);
     assert.match(source, /data-studio-status-cell-no=\{ep\.no\}[\s\S]{0,400}onClick=\{\(\) => selectEpisode\(ep\)\}/);
-    assert.match(source, /<WorkspaceViewSwitcher[\s\S]{0,300}if \(next === "canvas"\) openInCanvas\(\); else canvasHost\?\.collapse\?\.\(\)/);
+    assert.match(source, /<WorkspaceViewSwitcher[\s\S]{0,500}if \(next === "canvas"\) openInCanvas\(\); else if \(source\.kind === "folder"\) setFolderCanvasCloseRequest\(n => n \+ 1\); else canvasHost\?\.collapse\?\.\(\)/);
+    assert.match(source, /<FolderCanvasView[^>]+closeRequest=\{folderCanvasCloseRequest\} onClose=\{\(\) => setFolderCanvas\(null\)\}/);
+    assert.match(source, /inert=\{Boolean\(source\.kind === "folder" && folderCanvas\)\}/);
     const canvasToolbar = readFileSync(new URL("../../components/production/canvas-production-workspace.tsx", import.meta.url), "utf8");
     assert.doesNotMatch(canvasToolbar, /key: "history", label: t\("productionCanvas\.advanced"\)/);
     assert.match(canvasToolbar, /overlayHost\.switchProductionCanvas\(\{ projectId: canvasId, dramaId: context\.dramaId!, episodeId: id, keepCanvasOpen: true \}\)/);

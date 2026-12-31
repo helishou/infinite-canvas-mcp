@@ -897,21 +897,21 @@ export const toolDescriptions: Record<ToolName, string> = {
   canvas_create_generation_flow:
     "创建智能生成节点并添加参考连线。提示词、参数和结果保存在智能节点中，不创建普通文本节点；mode 不传则默认生图，autoRun=true 立即触发。",
   canvas_generate_text:
-    "创建文本生成流程并立即触发（autoRun=true 强制）。例：{ prompt: '为《婚书未烬》写一段 30 秒短剧开场独白，120 字以内' }。重跑请传 reuseNodeId 复用原节点。",
+    "创建并立即触发文本生成（强制 autoRun=true）；重跑传 reuseNodeId。",
   canvas_generate_image:
-    "创建图片生成流程并立即触发。提示词默认可省略，当前工作流声明必填提示词时仍需传入。生成失败、想换参数继续调同一张图，或只是想重跑时，传 reuseNodeId=已有节点 ID 就地改写并重跑，不要为每次尝试新建节点。",
+    "创建并立即触发生图。工作流要求时必传 prompt；失败、改参或重跑传 reuseNodeId 原地复用节点。",
   canvas_generate_image_batch:
     "批量创建并提交图片生成流程。Backend 在 MCP 内部串行处理画布 revision，并一次返回每项的业务键、节点 ID 和 taskId；可用 waitForCompletion=true 让 MCP 内部统一轮询，不再编写外部 JSON-RPC/轮询脚本。",
   canvas_generate_video:
-    "创建视频生成流程并立即触发。例：{ prompt: '...', size: '16:9', seconds: '6', referenceNodeIds: [...] }。重跑同一段请传 reuseNodeId 复用原节点，不要新建。",
+    "创建并立即触发视频生成；参数含 prompt、size、seconds、referenceNodeIds。重跑同段传 reuseNodeId。",
   canvas_generate_audio:
-    "创建音频生成流程并立即触发。可传 audioVoice/audioInstructions 控制声线与情感。重跑同一段请传 reuseNodeId 复用原节点。",
+    "创建并立即触发音频生成。audioVoice/audioInstructions 控制声线与情感；重跑传 reuseNodeId。",
   canvas_set_generation_references:
-    "替换指定生成节点的参考资源。会删除该节点现有的图片、视频、音频等参考输入，保留文本提示词输入，再按 referenceNodeIds 的顺序重新连接；适合第二次生成或重做分镜时清理旧参考图。例：{ nodeId: 'n-h3-1', referenceNodeIds: ['n-char-1', 'n-outfit-2', 'n-scene-1'] }",
+    "按 referenceNodeIds 顺序替换生成节点全部图片/视频/音频参考连接，保留文本输入；可清理重跑时旧参考。",
   canvas_update_node:
-    "更新节点基础字段用 patch，插件字段用 metadata；metadata 按字段合并。MCP 不通过 update_node 更改节点类型，新增生成节点请使用智能节点工具。例：{ id: 'n1', patch: { title: '沈昭宁小传', x: 300 } }",
+    "patch 更新节点基础字段；metadata 按字段合并插件数据。不改节点类型；新增生成节点用智能节点工具。",
   canvas_move_nodes:
-    "移动一个或多个节点。每项支持 绝对坐标(x/y) 或 相对偏移(dx/dy)，二选一；不传则保持原位。例：{ items: [{ id: 'n1', x: 500, y: 300 }, { id: 'n2', dx: 50, dy: 0 }] }",
+    "移动节点；每项二选一：绝对坐标 x/y 或相对偏移 dx/dy；未传保持原位。",
   canvas_resize_node: "调整节点尺寸。例：{ id: 'n1', width: 400, height: 300 }",
   canvas_delete_nodes: "删除指定节点及相关连线。例：{ ids: ['n1', 'n2'] }",
   canvas_connect_nodes:

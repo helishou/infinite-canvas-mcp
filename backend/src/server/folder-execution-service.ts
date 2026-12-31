@@ -58,7 +58,8 @@ export class FolderExecutionService {
         this.instanceId=typeof found==="string"&&found?found:randomUUID();
         if(found!==this.instanceId)stores.settings.set(key,this.instanceId);
     }
-    private scopeOf(p:FolderProject){return folderExecutionHash([this.instanceId,p.root,p.project.id]);}
+    scope(p:Pick<FolderProject,"root"|"project">){return this.scopeOf(p);}
+    private scopeOf(p:Pick<FolderProject,"root"|"project">){return folderExecutionHash([this.instanceId,p.root,p.project.id]);}
     models(){
         const config=this.stores.settings.get("ai.config");
         return configuredModelCatalog(config,{capability:"video"}).filter(m=>resolveVideoEngineTarget(config,m.id)&&!resolveModelScript(config,m.id));
@@ -107,7 +108,9 @@ export class FolderExecutionService {
         if(hashFolderFile(p.root,source.sourceFile)!==source.sourceSha256||await inspectTailFrame(png)!=="visible")throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: predecessor changed or black tail frame");
         return {proof:{...source,artifactSha256:digest(png),captureMethod:"last-decoded-v1" as const,slot:"first_frame" as const},png};
     }
-    async preview(project:FolderProject,request:z.infer<typeof choice>){
+    async previewFrozen(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,request,false);}
+    async preview(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,request,true);}
+    private async previewInput(project:FolderProject,request:z.infer<typeof choice>,resolveTail:boolean){
         assertFolderContinuityExecutable(project,request.episodeId,request.clipId,{allowTailFrame:true});
         const clip=folderClipInput(project,request.episodeId,request.clipId),{config,target,routeHash}=this.target(request.model);
         if(clip.references.some(r=>!imageMime[path.extname(r.file).toLowerCase()]))throw Error("Folder reference must be PNG, JPEG or WebP");
@@ -123,10 +126,25 @@ export class FolderExecutionService {
         // Only native Tela has an independently transported first_frame.
         // Do not append an ordinary image to ComfyUI or a dynamic route.
         if(wantsTail&&info.driver!=="tela")throw Error("FOLDER_CONTINUITY_REVIEW_REQUIRED: fixed workflow has no verified dedicated first_frame transport");
-        const tail=wantsTail?await this.prepareTail(project,request.episodeId,request.clipId):undefined;
+        const tail=wantsTail&&resolveTail?await this.prepareTail(project,request.episodeId,request.clipId):undefined;
         const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash,...(tail?{tailFrame:tail.proof}:{})});
         if(tail)this.assertTailBasis(fresh(project),input);
         return {input,inputHash:folderExecutionHash(input),selectionVersion:folderSelectionVersion(project,request.episodeId,request.clipId)};
+    }
+    verifySelectedForProduction(project:FolderProject,request:z.infer<typeof choice>,pin:{workflowRevision:string;routeHash:string}){
+        const selection=project.episodes[request.episodeId]?.selections[request.clipId];
+        if(!selection?.takeId)throw Error("Current selected take is not verified");
+        const history=readFolderHistory(project,request.episodeId,request.clipId);
+        const take=history.takes.find(t=>t.id===selection.takeId),attempt=take&&history.attempts.find(a=>a.id===take.attemptId);
+        if(!take||take.source!=="execution"||!attempt||take.file!==selection.file||take.sha256!==project.inputHashes[selection.file]||
+            folderExecutionHash(folderClipInput(project,request.episodeId,request.clipId))!==folderExecutionHash(attempt.input.clip)||
+            attempt.input.model!==request.model||attempt.input.size!==request.size||attempt.input.workflowRevision!==pin.workflowRevision||attempt.input.routeHash!==pin.routeHash)throw Error("Selected take does not match reviewed creative input/workflow");
+        this.assertTailBasis(project,attempt.input);
+        const task=this.ownedTask(project,attempt);if(!task)throw Error("Original selected task is not verified");
+        const evidence=this.executionEvidence(attempt,task);
+        if(take.sha256!==evidence.media.sha256||take.requestId!==evidence.requestId||take.engineTaskId!==evidence.engineTaskId||
+            folderExecutionHash(take.actualReferences)!==folderExecutionHash(evidence.actualReferences))throw Error("Selected take differs from original execution evidence");
+        return true;
     }
     async previewBatch(project:FolderProject,request:z.infer<typeof folderBatchPreviewInput>){
         const p=fresh(project),rows=[],requests:z.infer<typeof folderRunInput>[]=[];
@@ -211,7 +229,7 @@ export class FolderExecutionService {
                 return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip)||!this.tailBasisCurrent(project,attempt.input):t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
             })};
     }
-    async run(project:FolderProject,request:z.infer<typeof folderRunInput>){
+    async run(project:FolderProject,request:z.infer<typeof folderRunInput>,beforeAdmission?:()=>void){
         // The exact journal entry exists before task admission. Same operation
         // id after dropped HTTP response observes the original receipt only.
         const scope=this.scopeOf(project),taskId=taskIdOf(scope,request.attemptId);
@@ -249,6 +267,7 @@ export class FolderExecutionService {
             refs.push({id:"folder-first-frame",name:"Predecessor exact tail",storageKey:archived.storageKey,mimeType:archived.mimeType,sha256:tail.proof.artifactSha256,...{usage:"first_frame"}});
         }
         const admitted=withFolderLock(p.root,"admission:"+taskId,()=>{
+            beforeAdmission?.();
             if(pendingFolderJournals(p.root).length)throw Error("An unfinished authoring transaction exists; finish it before admission");
             p=fresh(p);
             assertFolderContinuityExecutable(p,request.episodeId,request.clipId,{allowTailFrame:true});

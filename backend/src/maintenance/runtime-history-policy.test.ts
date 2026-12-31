@@ -277,3 +277,11 @@ test("folder capture intents keep original task evidence through pending and cap
     assert.equal(isProtected(report,"task","captured"),true);
     assert.equal(isProtected(report,"task","terminal"),false);
 });
+
+test("unattended production original task receipt remains protected",t=>{
+    const db=makeDb(t);makeTask(db,"production-task","succeeded");
+    db.createFolderProductionRun({planId:"plan",root:"/fixture",scope:"scope",projectId:"project",plan:{fixture:true},targets:[{attemptId:"attempt",state:"pending"}]});
+    assert.equal(db.updateFolderProductionTarget("plan",0,"pending",{state:"completed",taskId:"production-task"}),true);
+    db.finishFolderProductionRun("plan");
+    assert.equal(isProtected(evaluateRetention(db.db,baseConfig),"task","production-task"),true);
+});

@@ -24,6 +24,7 @@
         "./drama/folder-transactions": "./dist/drama/folder-transactions.js",
         "./drama/folder-edit-history": "./dist/drama/folder-edit-history.js",
         "./drama/folder-structure": "./dist/drama/folder-structure.js",
+        "./drama/folder-production-plan": "./dist/drama/folder-production-plan.js",
         "./drama/folder-quality-review": "./dist/drama/folder-quality-review.js",
         "./drama/clip-freshness": "./dist/drama/clip-freshness.js",
         "./drama/subject-assembly": "./dist/drama/subject-assembly.js",
