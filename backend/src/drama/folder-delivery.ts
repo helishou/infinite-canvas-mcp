@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { folderClipInput, folderExecutionHash, readFolderHistory } from "@basketikun/canvas-agent/drama/folder-execution";
+import { folderClipInput, folderExecutionHash, readFolderHistory, folderTailBasisMatches } from "@basketikun/canvas-agent/drama/folder-execution";
 import { hashFolderFile, resolveFolderPath, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { probeMedia } from "../engine-contract/media-tools.js";
 import { JIANYING_ARCHIVE_MAX_BYTES, planJianyingDraftPreview, type JianyingPreflightSegmentInput } from "./jianying-preflight.js";
@@ -39,7 +39,7 @@ export async function previewFolderDelivery(project:FolderProject,request:Folder
                     let current:string|undefined;
                     try{current=folderExecutionHash(folderClipInput(project,ep.id,clip.id));}catch{/* edited prompt may be unready */}
                     const attempt=history.attempts.find(a=>a.id===selectedTake?.attemptId);
-                    row.inputOutdated=attempt?current!==folderExecutionHash(attempt.input.clip):
+                    row.inputOutdated=attempt?current!==folderExecutionHash(attempt.input.clip)||!folderTailBasisMatches(project,attempt.input):
                         selectedTake?.legacy?.inputOutdated===true?true:selectedTake?.legacy?.folderBasis?current!==selectedTake.legacy.folderBasis:selectedTake?.legacy?.inputOutdated??null;
                     row.stale=row.inputOutdated===true;
                     // A migration's folderBasis describes the current snapshot,

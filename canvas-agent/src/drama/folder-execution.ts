@@ -14,7 +14,7 @@ const file=z.string().regex(/^media\/videos\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(mp4|we
 export const folderExecutionHash=(value:unknown)=>createHash("sha256").update(canonicalProduction(value)).digest("hex");
 const pictureSchema=z.object({picture:z.number().int().positive(),assetId:id,lookId:id,purpose:z.string(),role:z.string(),file:z.string(),sha256:sha,name:z.string(),kind:z.string(),shotIds:z.array(id)}).strict();
 const clipInputSchema=z.object({episodeId:id,clipId:id,sceneId:id,sourcePrompt:z.string(),compiledPrompt:z.string(),subtitleFps:z.tuple([z.number().int().positive(),z.number().int().positive()]).optional(),shots:z.array(z.record(z.string(),z.unknown())),incomingBoundary:folderBoundarySchema.optional(),seconds:z.number().positive().max(15),references:z.array(pictureSchema),warnings:z.array(z.string())}).strict();
-export const folderExecutionInputSchema=z.object({clip:clipInputSchema,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),engineModel:z.string().min(1),channelId:z.string().min(1),routeHash:sha}).strict();
+export const folderExecutionInputSchema=z.object({clip:clipInputSchema,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),engineModel:z.string().min(1),channelId:z.string().min(1),routeHash:sha,tailFrame:z.object({fromClipId:id,sourceTakeId:uuid,sourceFile:file,sourceSha256:sha,sourceSelectionVersion:sha,sourceInputHash:sha,artifactSha256:sha,captureMethod:z.literal("last-decoded-v1"),slot:z.literal("first_frame")}).strict().optional()}).strict();
 export type FolderExecutionInput=z.infer<typeof folderExecutionInputSchema>;
 const attemptSchema=z.object({version:z.literal(1),kind:z.literal("attempt"),id:uuid,projectId:id,scope:sha,taskId:z.string().regex(/^folder-video-[a-f0-9]{64}$/),createdAt:z.string(),inputHash:sha,input:folderExecutionInputSchema,selectIfUnchanged:z.object({selectionVersion:sha}).strict().optional()}).strict();
 const takeSchema=z.object({version:z.literal(1),kind:z.literal("take"),id:uuid,projectId:id,episodeId:id,clipId:id,createdAt:z.string(),file,sha256:sha,source:z.enum(["local","execution"]),legacy:z.object({type:z.enum(["generation","take","release","selected"]),version:z.number().optional(),taskId:z.string().nullable().optional(),logId:z.string().nullable().optional(),generationLogId:z.unknown().optional(),createdAt:z.string().optional(),inputOutdated:z.boolean().optional(),folderBasis:sha.optional(),takeVersion:z.number().optional(),provenance:z.unknown().optional()}).optional(),taskId:z.string().optional(),attemptId:uuid.optional(),inputHash:sha.optional(),engineTaskId:z.string().optional(),requestId:z.string().optional(),actualReferences:z.array(z.object({sha256:sha,slot:z.string()}).strict()).optional()}).strict().superRefine((v,ctx)=>{
@@ -84,6 +84,32 @@ export function readFolderHistory(project:FolderProject,episodeId:string,clipId:
     }
     const order=(a:FolderHistoryRecord,b:FolderHistoryRecord)=>b.createdAt.localeCompare(a.createdAt)||a.id.localeCompare(b.id);
     return {attempts:attempts.sort(order),takes:takes.sort(order)};
+}
+/** Portable current-tail comparison. It verifies exact archived selection
+ * identity and frozen predecessor authoring recursively; Backend separately
+ * authenticates the original engine receipt before actual transport. */
+export function folderTailBasisMatches(project:FolderProject,input:FolderExecutionInput,resolved?:readonly FolderClipReferences[],seen=new Set<string>()):boolean{
+    try{
+        const {episodeId,clipId}=input.clip;
+        if(seen.has(clipId))return false;
+        seen.add(clipId);
+        const ep=project.episodes[episodeId],incoming=ep.boundaries?.filter(b=>b.to===clipId),boundary=incoming?.length===1?incoming[0]:undefined;
+        const tail=input.tailFrame;
+        if(!boundary?.tailFrame)return !tail&&!incoming?.some(b=>b.tailFrame);
+        if(!tail||boundary.from!==tail.fromClipId||boundary.motionContext||boundary.videoContinuation)return false;
+        const selected=ep.selections[tail.fromClipId];
+        if(!selected||selected.takeId!==tail.sourceTakeId||selected.file!==tail.sourceFile||
+            selected.sha256!==tail.sourceSha256||project.inputHashes[selected.file]!==tail.sourceSha256||
+            folderExecutionHash([project.project.id,episodeId,tail.fromClipId,selected,project.inputHashes[selected.file]??null])!==tail.sourceSelectionVersion)return false;
+        const history=readFolderHistory(project,episodeId,tail.fromClipId);
+        const take=history.takes.find(t=>t.id===selected.takeId&&t.source==="execution"&&t.sha256===selected.sha256&&t.file===selected.file);
+        const attempt=take&&history.attempts.find(a=>a.id===take.attemptId&&a.inputHash===tail.sourceInputHash);
+        if(!attempt||!take)return false;
+        const expected=[...attempt.input.clip.references.map(r=>r.sha256),...(attempt.input.tailFrame?[attempt.input.tailFrame.artifactSha256]:[])];
+        if(folderExecutionHash(take.actualReferences?.map(r=>r.sha256))!==folderExecutionHash(expected)||attempt.input.tailFrame&&take.actualReferences?.at(-1)?.slot!=="first_frame")return false;
+        const scoped=resolved?.filter(r=>r.episodeId===episodeId&&r.clipId===tail.fromClipId);
+        return folderExecutionHash(folderClipInput(project,episodeId,tail.fromClipId,scoped))===folderExecutionHash(attempt.input.clip)&&folderTailBasisMatches(project,attempt.input,resolved,seen);
+    }catch{return false;}
 }
 function fsyncDir(dir:string){if(process.platform==="win32")return;const fd=fs.openSync(dir,"r");try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}}
 /** Publish only a complete new file, never replace a receipt or video. */

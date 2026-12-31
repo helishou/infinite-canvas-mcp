@@ -12,7 +12,7 @@ import { applyFolderReferenceControl, compareFolderLook, planFolderReferenceCont
 import { previewFolderEditPlan, verifiedFolderEditPlan } from "./folder-edit-plan.js";
 import {scanFolderMediaUsage} from "./folder-media-usage.js";
 import {diffFolderEditSnapshot,listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
-import {previewFolderSplitClip,applyFolderSplitClip} from "./folder-structure.js";
+import {previewFolderSplitClip,applyFolderSplitClip,previewFolderMergeClips,applyFolderMergeClips,previewFolderSplitShot,applyFolderSplitShot,previewFolderMoveClip,applyFolderMoveClip} from "./folder-structure.js";
 
 /** The public plan file is editable, not a trusted authorization token. Only a
  * character/asset default transition derived by the resolver may be applied. */
@@ -80,6 +80,15 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
         return v;
     };
     if(group==="structure"){
+        if(command==="merge-clips-preview"||command==="split-shot-preview"||command==="move-clip-preview"){
+            allowed("--request");const request=JSON.parse(readFileSync(flag("--request")!,"utf8"));
+            return command==="merge-clips-preview"?previewFolderMergeClips(root,request):command==="split-shot-preview"?previewFolderSplitShot(root,request):previewFolderMoveClip(root,request);
+        }
+        if(command==="merge-clips-apply"||command==="split-shot-apply"||command==="move-clip-apply"){
+            allowed("--plan","--edit-only");if(flags["--edit-only"]!==true)throw Error("Structural edit requires --edit-only");
+            const plan=JSON.parse(readFileSync(flag("--plan")!,"utf8"));
+            return command==="merge-clips-apply"?applyFolderMergeClips(root,plan):command==="split-shot-apply"?applyFolderSplitShot(root,plan):applyFolderMoveClip(root,plan);
+        }
         if(command==="split-clip-preview"){allowed("--request");return previewFolderSplitClip(root,JSON.parse(readFileSync(flag("--request")!,"utf8")));}
         if(command==="split-clip-apply"){
             allowed("--plan","--edit-only");

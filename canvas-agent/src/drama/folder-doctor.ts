@@ -32,7 +32,10 @@ export function doctorFolderProject(root:string) {
             code:issue.code,category:issue.code==="MEDIA_HASH_MISMATCH"||issue.code==="MISSING_FILE"||issue.code==="UNKNOWN_CLIP"?"missing-asset":"deterministic-fix",
             severity:"error",
             file:issue.path,message:issue.message,
-            action:issue.code==="MEDIA_HASH_MISMATCH"?"确认实际媒体身份后重连，不自动覆盖或删除历史":
+            action:issue.code==="EDIT_RECOVERY_REQUIRED"||issue.code==="STRUCTURAL_RECOVERY_REQUIRED"?
+                "先用原计划恢复未完成事务；恢复前不能判定其他资产或选片是否缺失":
+                issue.code==="FOLDER_READ_CHANGED"?"其他操作正在修改工程，请重新检查；当前读取未形成完整快照":
+                issue.code==="MEDIA_HASH_MISMATCH"?"确认实际媒体身份后重连，不自动覆盖或删除历史":
                 "按工程格式补齐或核对报错文件；不直接删除媒体或清空绑定"});
         else findings.push({code,category:"deterministic-fix",severity:"error",message,
             action:"按工程格式核对报错文件，不直接删除媒体或清空绑定；索引失效可重建，源文件缺失需补齐"});

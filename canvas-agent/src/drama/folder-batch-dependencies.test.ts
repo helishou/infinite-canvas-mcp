@@ -95,7 +95,7 @@ test("dependency evidence distinguishes exact current selected receipt, outdated
     assert.equal(current.dependency?.selectionEvidence,"portable-receipt-current");
     assert.equal(current.dependency?.predecessorTakeId,takeId);
     assert.equal(current.category,"waiting-tailframe");
-    assert.match(current.reason!,/verified context artifact and fixed workflow transport/);
+    assert.match(current.reason!,/verify live original receipt and fixed workflow/);
     f.put("episodes/ep/prompts/clip-1.md","New production input");
     assert.equal(plan().rows[1].dependency?.selectionEvidence,"source-input-changed");
     assert.equal(plan().rows[1].category,"waiting-tailframe");

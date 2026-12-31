@@ -118,25 +118,37 @@ function unique(ids:string[],file:string) {
     const seen=new Set<string>();
     for(const id of ids){const key=id.toLowerCase();if(seen.has(key))fail("DUPLICATE_ID",file,"Duplicate or differing-case identity: "+id);seen.add(key);}
 }
-export function readFolderProject(root:string,options?:{textOverrides?:Readonly<Record<string,string>>;allowMissingPromptOverrides?:readonly string[];structuralRecoveryId?:string;includeSourceFiles?:boolean;mediaHash?:(root:string,relative:string)=>string}):FolderProject {
-    root=rootPath(root);
-    // A structural edit can temporarily have valid source but inconsistent
-    // selection/continuity. Do not expose that intermediate graph to readers
-    // or generation. Only the exact journal's recovery path may inspect it.
-    const transactions=path.join(root,".canvas","transactions");
+type FolderReadOptions={textOverrides?:Readonly<Record<string,string>>;allowMissingPromptOverrides?:readonly string[];structuralRecoveryId?:string;ordinaryRecoveryId?:string;includeSourceFiles?:boolean;mediaHash?:(root:string,relative:string)=>string};
+function folderTransactionReadFence(root:string,options?:FolderReadOptions):string {
+    const relative=".canvas/transactions",transactions=path.join(root,relative);
     const parent=fs.lstatSync(path.join(root,".canvas"),{throwIfNoEntry:false});
-    const txStat=parent?.isDirectory()&&!parent.isSymbolicLink()?fs.lstatSync(transactions,{throwIfNoEntry:false}):undefined;
-    if(txStat?.isDirectory()&&!txStat.isSymbolicLink()){
-        for(const name of fs.readdirSync(transactions)){
-            if(!/^journal-[a-f0-9]{64}\.json$/.test(name)||name==="journal-"+options?.structuralRecoveryId+".json")continue;
-            const file=path.join(transactions,name),stat=fs.lstatSync(file,{throwIfNoEntry:false});
-            if(!stat)continue;
-            if(!stat.isFile()||stat.isSymbolicLink())fail("UNSAFE_PATH",".canvas/transactions/"+name,"Unsafe transaction journal");
-            let journal:unknown;
-            try{journal=JSON.parse(fs.readFileSync(file,"utf8"));}catch(err){if((err as NodeJS.ErrnoException).code==="ENOENT")continue;throw err;}
-            if((journal as {kind?:string})?.kind==="structural")fail("STRUCTURAL_RECOVERY_REQUIRED",".canvas/transactions/"+name,"Resume the original structural edit plan before reading the project");
-        }
+    if(!parent)return "absent";
+    if(!parent.isDirectory()||parent.isSymbolicLink())fail("UNSAFE_PATH",".canvas","Unsafe transaction directory");
+    const stat=fs.lstatSync(transactions,{throwIfNoEntry:false,bigint:true});
+    if(!stat)return "absent";
+    if(!stat.isDirectory()||stat.isSymbolicLink())fail("UNSAFE_PATH",relative,"Unsafe transaction directory");
+    // Directory metadata changes when a writer creates/removes its journal or
+    // publishes atomic journal records, including a complete transaction
+    // occurring during a long read. A second fence prevents exposing a mixed
+    // snapshot even if that writer finishes before the final check.
+    const epoch=[stat.dev,stat.ino,stat.mtimeNs,stat.ctimeNs].join(":");
+    for(const name of fs.readdirSync(transactions)){
+        if(!/^journal-[a-f0-9]{64}\.json$/.test(name))continue;
+        const file=path.join(transactions,name),entry=fs.lstatSync(file,{throwIfNoEntry:false});
+        if(!entry)continue;
+        if(!entry.isFile()||entry.isSymbolicLink())fail("UNSAFE_PATH",relative+"/"+name,"Unsafe transaction journal");
+        let journal:unknown;
+        try{journal=JSON.parse(fs.readFileSync(file,"utf8"));}catch(err){if((err as NodeJS.ErrnoException).code==="ENOENT")continue;throw err;}
+        const structural=(journal as {kind?:string})?.kind==="structural";
+        const ownId=structural?options?.structuralRecoveryId:options?.ordinaryRecoveryId;
+        if(name==="journal-"+ownId+".json")continue;
+        fail(structural?"STRUCTURAL_RECOVERY_REQUIRED":"EDIT_RECOVERY_REQUIRED",relative+"/"+name,"Resume the original "+(structural?"structural":"folder")+" edit plan before reading the project");
     }
+    return epoch;
+}
+export function readFolderProject(root:string,options?:FolderReadOptions):FolderProject {
+    root=rootPath(root);
+    const transactionEpoch=folderTransactionReadFence(root,options);
     const sourceFiles=map<string>();
     const inputHashes=map<string>(),overrides=new Set(Object.keys(options?.textOverrides??{}));
     const readText=(relative:string)=>{
@@ -272,6 +284,8 @@ export function readFolderProject(root:string,options?:{textOverrides?:Readonly<
         episodes[id]={...episode,script,sceneRecords,prompts,selections};
     }
     if(overrides.size)fail("INVALID_OVERRIDE",[...overrides][0],"Override does not name a consumed editable text file");
+    if(folderTransactionReadFence(root,options)!==transactionEpoch)
+        fail("FOLDER_READ_CHANGED",".canvas/transactions","A cooperating folder writer changed the project during this read; retry the read");
     return {root,project,assets,episodes,inputHashes,...(options?.includeSourceFiles?{sourceFiles}:{})};
 }
 export function validateFolderProject(root:string):{valid:boolean;issues:FolderIssue[]} {

@@ -2,6 +2,9 @@ name: Deployment smoke
 on:
   pull_request:
     paths: ['Dockerfile', '.dockerignore', 'docker-compose*.yml', 'deploy/**', 'backend/**', 'canvas-agent/**', 'web/**', 'plugins/canvas/**', 'scripts/build-official-plugins.mjs', 'scripts/acheng*', 'scripts/acheng/**', 'scripts/test-deployment.mjs', 'package*.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.github/workflows/deployment-smoke.yml']
+  push:
+    branches: [dot/canvas-next]
+    paths: ['Dockerfile', '.dockerignore', 'docker-compose*.yml', 'deploy/**', 'backend/**', 'canvas-agent/**', 'web/**', 'plugins/canvas/**', 'scripts/build-official-plugins.mjs', 'scripts/acheng*', 'scripts/acheng/**', 'scripts/test-deployment.mjs', 'package*.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.github/workflows/deployment-smoke.yml']
   workflow_dispatch:
 permissions:
   contents: read

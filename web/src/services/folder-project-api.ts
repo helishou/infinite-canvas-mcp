@@ -29,7 +29,8 @@ export const folderMedia=(snapshot:FolderSnapshot,file:string)=>{
 
 export type FolderTarget={episodeId:string;clipId:string};
 export type FolderPreviewRequest=FolderTarget&{model:string;size?:string};
-export type FolderExecutionPreview={inputHash:string;selectionVersion?:string;input:{model:string;size?:string;engineModel:string;workflowRevision:string;clip:{compiledPrompt:string;sourcePrompt:string;seconds:number;references:Picture[];warnings:string[]}}};
+export type FolderTailFrameProof={fromClipId:string;sourceTakeId:string;sourceFile:string;sourceSha256:string;sourceSelectionVersion:string;sourceInputHash:string;artifactSha256:string;captureMethod:"last-decoded-v1";slot:"first_frame"};
+export type FolderExecutionPreview={inputHash:string;selectionVersion?:string;input:{model:string;size?:string;engineModel:string;workflowRevision:string;tailFrame?:FolderTailFrameProof;clip:{compiledPrompt:string;sourcePrompt:string;seconds:number;references:Picture[];warnings:string[]}}};
 export type FolderAttempt=FolderExecutionPreview&{id:string;taskId:string;createdAt:string;status:string;progress:number;pending:boolean;canCloseUnsubmitted?:boolean;canReclaim:boolean;error?:string;capture?:{state:"pending"|"captured"|"selected"|"selection-skipped"|"blocked"|"terminal";reason?:string};selectIfUnchanged?:{selectionVersion:string}};
 export type FolderTake={id:string;createdAt:string;file:string;sha256:string;source:"local"|"execution";attemptId?:string;engineTaskId?:string;available:boolean;verified:boolean;selected:boolean;inputOutdated:boolean|null};
 export type FolderHistory={selectionHash:string;selectionVersion?:string;attempts:FolderAttempt[];takes:FolderTake[]};
@@ -65,3 +66,11 @@ export async function exportFolderDelivery(sessionId:string,episodeId:string,rev
     if(!res.ok)throw Error((await res.json().catch(()=>({}))).error??("HTTP "+res.status));
     return await res.blob();
 }
+
+export type FolderRecoveryHistory={projectId:string;snapshots:Array<{id:string;kind:string;createdAt:string;files:number}>};
+export type FolderRecoveryDiff={snapshotId:string;identityVerified:boolean;counts:Record<string,number>;episodes:Array<{episodeId:string;formalPrompts:number;present:number;missing:number;unknown:number;recoverable?:number;needsReview?:number;recoveryBlocked?:string}>;entries:Array<{path:string;status:string}>;issues:Array<{path:string;message:string}>};
+export type FolderRecoveryPlan={id:string;episodeId:string;missing:Array<{path:string;sha256:string}>;preserved:Array<{path:string;reason:string}>;mediaSubmitted:false};
+export const folderRecoveryHistory=(directory:string)=>request<FolderRecoveryHistory>("POST",base+"/recovery/history",{directory});
+export const folderRecoveryDiff=(directory:string,snapshotId:string)=>request<FolderRecoveryDiff>("POST",base+"/recovery/diff",{directory,snapshotId});
+export const folderRecoveryPreview=(directory:string,snapshotId:string,episodeId:string)=>request<{plan:FolderRecoveryPlan}>("POST",base+"/recovery/preview",{directory,snapshotId,episodeId});
+export const folderRecoveryApply=(directory:string,snapshotId:string,plan:FolderRecoveryPlan)=>request<{restored:number;mediaSubmitted:false}>("POST",base+"/recovery/apply",{directory,snapshotId,episodeId:plan.episodeId,planId:plan.id});

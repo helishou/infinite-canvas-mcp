@@ -30,11 +30,12 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     put("media/videos/original.mp4","old-video");put(base+"/selections.json",{c:{file:"media/videos/original.mp4"}});
     const requests:any[]=[];let workflowRevision=revision,allowExecution=true,hold=false,loseResponse=false;
     let nextModelInfo:(()=>void)|undefined;
+    let nativeTela=false,outputVideo=MP4,modelCounts=[0,1];
     const engine=express();engine.use(express.json({limit:"2mb"}));
-    engine.get("/v1/models/:name",(_req,res)=>{const hook=nextModelInfo;nextModelInfo=undefined;hook?.();return res.json({id:"fixed",capability:"video",workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:[0,1],field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}});});
+    engine.get("/v1/models/:name",(_req,res)=>{const hook=nextModelInfo;nextModelInfo=undefined;hook?.();return res.json({id:"fixed",capability:"video",...(nativeTela?{driver:"tela"}:{}),workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:modelCounts,field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}});});
     engine.post("/v1/videos/pinned",(req,res)=>{requests.push(req.body);if(loseResponse){res.status(503).json({error:"simulated lost acknowledgment"});return;}res.status(202).json({id:"upstream-"+requests.length,workflow_revision:workflowRevision});});
     engine.get("/v1/videos/:id",(req,res)=>{res.json({id:req.params.id,status:hold?"running":"succeeded",progress:hold?0.5:1,media:hold?[]:[{url:engineUrl+"/media/output.mp4",mime_type:"video/mp4",filename:"output.mp4"}]});});
-    engine.get("/media/output.mp4",(_req,res)=>res.type("video/mp4").send(MP4));
+    engine.get("/media/output.mp4",(_req,res)=>res.type("video/mp4").send(outputVideo));
     const engineServer=engine.listen(0,"127.0.0.1");await once(engineServer,"listening");const engineUrl="http://127.0.0.1:"+(engineServer.address() as any).port;
     let db=new BackendDatabase(path.join(tmp,"runtime.sqlite")),stores=createStores(db);
     const model="fixture::fixed";
@@ -321,5 +322,71 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     failBeforeAdmission=false;
 
 
+
+    // Exact native tail transport, not an ordinary additional reference.
+    // The source is a real synthetic two-color MP4, no inference involved.
+    const {spawnSync}=await import("node:child_process");
+    const {mediaToolPath}=await import("../engine-contract/media-tools.js");
+    const synth=path.join(tmp,"synthetic.mp4");
+    const encoded=spawnSync(mediaToolPath("ffmpeg"),["-y","-v","error","-f","lavfi","-i","color=c=red:s=64x64:r=12:d=0.5","-f","lavfi","-i","color=c=blue:s=64x64:r=12:d=0.5","-filter_complex","[0:v][1:v]concat=n=2:v=1:a=0","-c:v","libx264","-pix_fmt","yuv420p",synth]);
+    assert.equal(encoded.status,0,encoded.stderr.toString());
+    outputVideo=fs.readFileSync(synth);
+    const tailScene=JSON.parse(fs.readFileSync(path.join(root,sceneFile),"utf8"));
+    tailScene.shots.push({id:"tailParentShot",duration:4,characters:[]},{id:"tailChildShot",duration:4,characters:[{assetId:"hero",presentation:"visible"}]});
+    tailScene.clips.push({id:"tailParent",shotIds:["tailParentShot"]},{id:"tailChild",shotIds:["tailChildShot"]});
+    put(sceneFile,tailScene);put(base+"/prompts/tailParent.md","parent");put(base+"/prompts/tailChild.md","{{character:hero.identity}} continues.");
+    const tailManifest=JSON.parse(fs.readFileSync(path.join(root,base+"/episode.json"),"utf8"));
+    tailManifest.boundaries.push({from:"tailParent",to:"tailChild",tailFrame:true,motionContext:false,reason:"continue exact tail"});
+    put(base+"/episode.json",tailManifest);
+    const parentTarget={episodeId:"ep",clipId:"tailParent"},childTarget={episodeId:"ep",clipId:"tailChild"};
+    const parentPlan=await action("preview",{...parentTarget,model});
+    const parentReq={...parentTarget,model,attemptId:randomUUID(),expectedHash:parentPlan.data.inputHash,selectIfUnchanged:{selectionVersion:parentPlan.data.selectionVersion}};
+    const parent=await action("run",parentReq);assert.equal(parent.status,201,JSON.stringify(parent.data));
+    const parentId=parent.data.attempt.taskId;
+    for(let i=0;i<300&&stores.tasks.get(parentId)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(stores.tasks.get(parentId)?.status,"succeeded");
+    captureWorker.settleCaptureIntents();
+    assert.equal(stores.tasks.folderCaptureIntent(parentId)?.state,"selected");
+    modelCounts=[0,1,2];
+    const unsupported=await action("preview",{...childTarget,model});
+    assert.match(unsupported.data.error,/no verified dedicated first_frame/);
+    nativeTela=true;
+    const childPlan=await action("preview",{...childTarget,model,size:"864x480"});
+    assert.equal(childPlan.status,200,JSON.stringify(childPlan.data));
+    assert.equal(childPlan.data.input.tailFrame.sourceTakeId,parentReq.attemptId);
+    assert.equal(childPlan.data.input.tailFrame.slot,"first_frame");
+    const {folderTailBasisMatches}=await import("@basketikun/canvas-agent/drama/folder-execution");
+    assert.equal(folderTailBasisMatches(readFolderProject(root),childPlan.data.input),true);
+    const childReq={...childTarget,model,size:"864x480",attemptId:randomUUID(),expectedHash:childPlan.data.inputHash,selectIfUnchanged:{selectionVersion:childPlan.data.selectionVersion}};
+    put(base+"/prompts/tailParent.md","parent modified");
+    assert.equal(folderTailBasisMatches(readFolderProject(root),childPlan.data.input),false);
+    assert.notEqual((await action("run",childReq)).status,201);
+    assert.equal(requests.length,11);
+    put(base+"/prompts/tailParent.md","parent");
+    const child=await action("run",childReq);assert.equal(child.status,201,JSON.stringify(child.data));
+    const childId=child.data.attempt.taskId;
+    for(let i=0;i<300&&stores.tasks.get(childId)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
+    assert.equal(stores.tasks.get(childId)?.status,"succeeded",JSON.stringify(stores.tasks.get(childId)));
+    const wire=requests.at(-1);
+    assert.equal(wire.images.length,1);
+    assert.equal(wire.prompt,"<Picture 1> continues.");
+    assert.match(wire.first_frame,/^data:image\/png;base64,/);
+    const wirePng=Buffer.from(wire.first_frame.split(",")[1],"base64");
+    const {createHash}=await import("node:crypto"),sharp=(await import("sharp")).default;
+    assert.equal(createHash("sha256").update(wirePng).digest("hex"),childPlan.data.input.tailFrame.artifactSha256);
+    const pixels=await sharp(wirePng).removeAlpha().raw().toBuffer();
+    assert.ok(pixels[2]>pixels[0],"last decoded picture is blue, not red");
+    // Change predecessor before post-restart auto-adoption; archive the
+    // successful child but never select outdated tail lineage.
+    put(base+"/prompts/tailParent.md","parent modified after success");
+    await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
+    captureWorker.settleCaptureIntents();
+    assert.equal(stores.tasks.folderCaptureIntent(childId)?.state,"selection-skipped");
+    const childHistory=readFolderHistory(readFolderProject(root),"ep","tailChild");
+    assert.equal(childHistory.takes[0].actualReferences?.at(-1)?.slot,"first_frame");
+    assert.equal(childHistory.takes[0].actualReferences?.at(-1)?.sha256,childPlan.data.input.tailFrame.artifactSha256);
+    assert.equal(readFolderProject(root).episodes.ep.selections.tailChild,undefined);
+    assert.equal((await action("run",childReq)).data.attempt.taskId,childId);
+    assert.equal(requests.length,12);
 
 });

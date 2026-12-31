@@ -66,6 +66,7 @@ async function observeEngineVideo(engine: CanvasEngineClient, taskId: string, si
 export type CanvasVideoReference = CanvasImageReference & { usage?: "first_frame" | "last_frame" };
 export type CanvasVideoGenerationInput = {
     executionOnly?: boolean;
+    folderExecution?: {scope:string;attemptId:string;inputHash:string;requiredFirstFrameSha256?:string};
     projectId?: string;
     nodeId?: string;
     sourceNodeId?: string;
@@ -917,6 +918,12 @@ export class CanvasVideoDispatcher {
             }
         };
         const tela = info.driver === "tela";
+        const requiredFirstFrame=plan.input.folderExecution?.requiredFirstFrameSha256;
+        if(requiredFirstFrame){
+            const frameRefs=(plan.input.references??[]).filter(ref=>ref.usage==="first_frame");
+            if(!tela||dynamic||!pin||!plan.input.executionOnly||frameRefs.length!==1||frameRefs[0].sha256!==requiredFirstFrame)
+                throw Error("FOLDER_CONTINUITY_REVIEW_REQUIRED: pinned native first_frame transport unavailable");
+        }
         if (!tela && !dynamic) {
             await fill(slots.images, plan.input.references || [], "图片");
             await fill(slots.videos, plan.input.videoReferences || [], "视频");

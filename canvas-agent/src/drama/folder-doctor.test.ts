@@ -46,7 +46,7 @@ test("doctor reports all checks passing on a healthy folder project",async t=>{
     assert.equal(report.mediaSubmitted,false);
 });
 
-test("doctor classifies missing asset, stale selection and pending transaction without mutating sources",async t=>{
+test("doctor reports pending transaction without inferring partial-state missing assets, then diagnoses missing media after recovery",async t=>{
     const f=fixture(t);
     const plan=await f.cli(["edit","preview",f.root,"--plan",(()=>{
         const file=path.join(f.root,"..","changes.json");
@@ -62,9 +62,29 @@ test("doctor classifies missing asset, stale selection and pending transaction w
     const report=await f.cli(["project","doctor",f.root]);
     assert.equal(report.ok,false);
     const codes=report.findings.map((x:any)=>x.code);
-    assert.ok(codes.includes("MISSING_FILE"));
+    assert.ok(codes.includes("EDIT_RECOVERY_REQUIRED"));
     assert.ok(codes.includes("PENDING_TRANSACTION"));
+    assert.ok(!codes.includes("MISSING_FILE"));
+    assert.equal(report.summary.missingAsset,0);
     assert.ok(report.summary.deterministicFix>=1);
-    assert.ok(report.summary.missingAsset>=1);
     assert.equal(fs.existsSync(path.join(f.root,"episodes/ep/prompts/c1.md")),true);
+    assert.equal(fs.existsSync(journal),true);
+    // Retain the original selection identity and bytes; the fixture first
+    // restores its deliberately missing historical media, then replays the
+    // exact immutable plan instead of manually removing the journal.
+    f.put("media/videos/"+f.video,"video-bytes");
+    const replay=path.join(f.root,"..","reviewed.json");
+    fs.writeFileSync(replay,JSON.stringify(plan));
+    const restored=await f.cli(["edit","apply",f.root,"--plan",replay,"--edit-only"]);
+    assert.equal(restored.writes,1);
+    assert.equal(fs.existsSync(journal),false);
+    // A missing file is now an independently proven diagnosis from the
+    // complete source graph, not an inference from intermediate state.
+    fs.unlinkSync(path.join(f.root,"media/videos",f.video));
+    const after=await f.cli(["project","doctor",f.root]);
+    assert.equal(after.ok,false);
+    assert.ok(after.findings.some((x:any)=>x.code==="MISSING_FILE"));
+    assert.ok(after.summary.missingAsset>=1);
+    assert.ok(!after.findings.some((x:any)=>x.code==="PENDING_TRANSACTION"));
+    assert.equal(fs.readFileSync(path.join(f.root,"episodes/ep/prompts/c1.md"),"utf8"),"新正文");
 });

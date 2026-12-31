@@ -74,6 +74,8 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
         if (!clean) throw new Error("请填写文件工程目录");
         const epoch = ++generation.current;
         busy.current = true; setLoading(true); setError(""); setConflict(null);
+        // A new directory must never inherit the previous project's writable snapshot.
+        if (latest.current?.directory !== clean) { latest.current = null; setSnapshot(null); }
         try {
             const next = await openFolder(clean);
             if (epoch !== generation.current) return next;
@@ -81,8 +83,7 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
             rememberFolderProject(next.directory, next.project.title);
             return next;
         } catch (e) {
-            forgetFolderProject(clean);
-            setError(e instanceof Error ? e.message : String(e));
+            if (epoch === generation.current) { forgetFolderProject(clean); setError(e instanceof Error ? e.message : String(e)); }
             throw e;
         } finally { if (epoch === generation.current) { busy.current = false; setLoading(false); } }
     }, []);
@@ -128,7 +129,7 @@ export function StudioProjectProvider({ kind, directory, children }: { kind: Stu
     }, [kind, snapshot?.sessionId, snapshot?.revision, refresh]);
 
     const folder = useMemo<StudioFolderState>(() => ({
-        directory: snapshot?.directory ?? directory ?? "",
+        directory: directory ?? snapshot?.directory ?? "",
         snapshot, loading, error, conflict, open, refresh, saveFile, acceptSnapshot,
         clearConflict: () => setConflict(null),
         mediaUrl: (file: string) => snapshot ? folderMedia(snapshot, file) : undefined,

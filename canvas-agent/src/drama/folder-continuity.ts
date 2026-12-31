@@ -26,11 +26,12 @@ export function folderEpisodeContinuity(ep:FolderEpisode){
     return {episodeId:ep.id,rows,orphaned,diagnostics,mediaSubmitted:false};
 }
 
-export function assertFolderContinuityExecutable(project:FolderProject,episodeId:string,clipId:string){
+export function assertFolderContinuityExecutable(project:FolderProject,episodeId:string,clipId:string,options?:{allowTailFrame?:boolean}){
     const report=folderContinuity(project,episodeId);
     const incoming=report.rows.find(r=>r.to===clipId);
     const ep=project.episodes[episodeId];
     const invalidIncoming=ep.boundaries?.some(b=>b.to===clipId&&!report.rows.some(r=>r.from===b.from&&r.to===b.to));
-    if(incoming?.executionBlocked||invalidIncoming||report.orphaned.some(d=>d.targetId===clipId))
+    const explicitTail=options?.allowTailFrame&&incoming?.decision?.tailFrame===true&&!incoming.decision.motionContext&&!incoming.decision.videoContinuation&&!incoming.findings.length;
+    if(incoming?.executionBlocked&&!explicitTail||invalidIncoming||report.orphaned.some(d=>d.targetId===clipId))
         throw Error("FOLDER_CONTINUITY_REVIEW_REQUIRED: "+(incoming?incoming.from+" → "+incoming.to:clipId)+". Independent execution cannot consume this continuation or conflicting decision.");
 }

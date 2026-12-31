@@ -20,3 +20,11 @@ test("folder continuity reports unknown, explicit cuts and conflicts across scen
     const duplicate=episode([edge,edge]);assert.throws(()=>assertFolderContinuityExecutable(project(duplicate),"ep","B"));
     const orphan=episode([{...edge,to:"C",tailFrame:true}]);assert.equal(folderEpisodeContinuity(orphan).orphaned.length,1);assert.throws(()=>assertFolderContinuityExecutable(project(orphan),"ep","C"));
 });
+
+test("explicit native transport allowance is limited to a unique tail-only boundary",()=>{
+    const allowTailFrame={allowTailFrame:true};
+    const exact=episode([{...edge,tailFrame:true}]);
+    assert.doesNotThrow(()=>assertFolderContinuityExecutable(project(exact),"ep","B",allowTailFrame));
+    for(const boundaries of [[{...edge,motionContext:true}],[{...edge,videoContinuation:true}],[{...edge,tailFrame:true,motionContext:true}],[{...edge,tailFrame:true},{...edge,tailFrame:true}],[{...edge,to:"C",tailFrame:true}]])
+        assert.throws(()=>assertFolderContinuityExecutable(project(episode(boundaries)),"ep",boundaries[0].to,allowTailFrame),/FOLDER_CONTINUITY_REVIEW_REQUIRED/);
+});

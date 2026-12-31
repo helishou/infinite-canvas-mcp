@@ -102,5 +102,24 @@ try{
  put("episodes/ep/prompts/c2.md","External prompt <Picture 1>");
  await canvas.locator("[data-folder-node-kind=clip]").nth(1).getByText("External prompt <Picture 1>").waitFor({timeout:15000});
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
- console.log("Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh passed.");
+ // A destroyed prompt prevents complete open; Studio must still expose a
+ // recoverable missing file from the previously published exact checkpoint.
+ await canvas.getByRole("button",{name:"返回制作台",exact:true}).click();await canvas.waitFor({state:"detached"});
+ const baseline=await (await fetch(endpoint+"/folder-projects/open?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root})})).json();
+ assert.equal(baseline.ok,true);assert.ok(baseline.editCheckpointId);
+ fs.unlinkSync(path.join(root,"episodes/ep/prompts/c2.md"));
+ await page.reload({waitUntil:"domcontentloaded"});
+ const recovery=page.getByTestId("folder-recovery");await recovery.waitFor({timeout:20000});
+ await recovery.getByRole("button",{name:"查看恢复历史"}).click();
+ const reviewHistory=page.getByRole("dialog",{name:"查看恢复历史"});await reviewHistory.waitFor();
+ await reviewHistory.getByRole("combobox").click();
+ await page.getByRole("option").first().click();
+ await reviewHistory.getByText(/缺失 1\/2/).waitFor();
+ await reviewHistory.getByRole("button",{name:"预览影响"}).click();
+ await reviewHistory.getByRole("button",{name:"只恢复缺失文件 (1)"}).click();
+ await reviewHistory.getByText("已恢复文件数 1").waitFor();
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/prompts/c2.md"),"utf8"),"External prompt <Picture 1>");
+ await reviewHistory.getByRole("button",{name:"重新打开"}).click();await recovery.waitFor({state:"detached"});
+ assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
+ console.log("Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh and missing-prompt recovery passed.");
 }catch(e){console.log(await browser.contexts()[0]?.pages()[0]?.locator("body").innerText());throw e;}finally{await browser.close();await dev?.close();server.closeAllConnections();server.close();fs.rmSync(path.dirname(root),{recursive:true,force:true});}

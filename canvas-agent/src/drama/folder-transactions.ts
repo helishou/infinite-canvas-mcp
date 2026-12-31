@@ -268,7 +268,7 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
         const backupDir=path.join(dir,"backup-"+plan.id);
         let journal:FolderJournal;
         if(existing){
-            const current=readFolderProject(root);
+            const current=readFolderProject(root,{ordinaryRecoveryId:plan.id});
             if(current.project.id!==existing.projectId)throw new Error("Folder transaction journal belongs to a different project");
             const expected=existing.changes.map(change=>change.path).sort();
             if(JSON.stringify(expected)!==JSON.stringify(changes.map(change=>change.path).sort()))throw new Error("Folder transaction journal does not match the reviewed plan");
@@ -317,7 +317,7 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
             journal.completed.push(change.path);
             writeAtomicFile(dir,path.basename(journalFile),JSON.stringify(journal,null,2)+"\n");
         }
-        const final=readFolderProject(root,{includeSourceFiles:true});
+        const final=readFolderProject(root,{includeSourceFiles:true,ordinaryRecoveryId:plan.id});
         const finalHashes=mismatches(final.inputHashes,afterHashes,plan.readPaths);
         if(finalHashes.length)throw new FolderEditConflict(finalHashes);
         recordFolderEditSnapshot(root,final,{kind:"after",operationId:plan.id});

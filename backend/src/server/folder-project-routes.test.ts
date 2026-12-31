@@ -46,6 +46,24 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     const id=opened.data.sessionId,old=opened.data.files.find((x:any)=>x.file===file);
     assert.equal(opened.data.mediaSubmitted,false);assert.equal(opened.data.files.find((r:any)=>r.file==="story/世界观.md").text,"世界观");assert.equal(opened.data.files.some((r:any)=>r.file==="secret.txt"),false);
     assert.equal((await call("/"+id+"?revision="+opened.data.revision)).data.unchanged,true);
+    // Recovery endpoints are available even when a missing formal prompt makes
+    // the ordinary open invalid. They use only reviewed exact identity.
+    fs.unlinkSync(path.join(root,prompt));
+    assert.equal((await call("/open",{directory:root})).status,422);
+    assert.equal((await call("/recovery/history",{directory:root},"bad")).status,403);
+    const recovery=await call("/recovery/history",{directory:root});
+    assert.equal(recovery.status,200);assert.ok(recovery.data.snapshots.some((r:any)=>r.id===firstCheckpoint));
+    const diff=await call("/recovery/diff",{directory:root,snapshotId:firstCheckpoint});
+    assert.equal(diff.data.episodes[0].missing,1);assert.equal(diff.data.episodes[0].recoverable,1);
+    const scope={directory:root,snapshotId:firstCheckpoint,episodeId:"ep"};
+    const restoration=await call("/recovery/preview",scope);assert.equal(restoration.status,200);assert.equal(restoration.data.plan.missing.length,1);
+    assert.equal((await call("/recovery/apply",{...scope,planId:"0".repeat(64)})).status,409);
+    assert.equal(fs.existsSync(path.join(root,prompt)),false);
+    const appliedRecovery=await call("/recovery/apply",{...scope,planId:restoration.data.plan.id});
+    assert.equal(appliedRecovery.status,200);assert.equal(appliedRecovery.data.restored,1);assert.equal(appliedRecovery.data.mediaSubmitted,false);
+    assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");
+    assert.equal((await call("/recovery/apply",{...scope,planId:restoration.data.plan.id})).status,409);
+    assert.equal((await call("/open",{directory:root})).status,200);
     // A file-backed canvas move persists only view metadata in episode.json.
     const manifestFile=base+"/episode.json", manifest=opened.data.files.find((r:any)=>r.file===manifestFile);
     const nodeId=JSON.stringify(["clip","c"]);

@@ -11,7 +11,8 @@ import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScr
 import { checkVideoPromptLength, videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../canvas/video-submission-recovery.js";
 import { readFolderProject, resolveFolderPath, hashFolderFile, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
-import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake } from "@basketikun/canvas-agent/drama/folder-execution";
+import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake, type FolderExecutionInput } from "@basketikun/canvas-agent/drama/folder-execution";
+import {extractLastVideoFrame,inspectTailFrame} from "../engine-contract/tail-frame.js";
 import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { selectFolderVideo, folderSelectionVersion, folderSelectionCommitted, withFolderLock, pendingFolderJournals, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 
@@ -69,19 +70,62 @@ export class FolderExecutionService {
         if(!target)throw Error("Model has no verified execution engine");
         return {config,target,routeHash:folderExecutionHash([target.channelId,normalizeWorkflowEngineUrl(target.baseUrl),target.model])};
     }
+    /** Exact selected predecessor, backed by original capture evidence.
+     * Never infer continuity from filename or an unverified local import. */
+    private tailSource(p:FolderProject,episodeId:string,clipId:string,seen=new Set<string>()){
+        const incoming=p.episodes[episodeId]?.boundaries?.filter(b=>b.to===clipId),boundary=incoming?.length===1?incoming[0]:undefined;
+        if(incoming?.length&&incoming.length!==1&&incoming.some(b=>b.tailFrame))throw Error("FOLDER_CONTINUITY_REVIEW_REQUIRED: ambiguous predecessor");
+        if(!boundary?.tailFrame)return undefined;
+        if(seen.has(clipId)||boundary.motionContext||boundary.videoContinuation)throw Error("FOLDER_CONTINUITY_REVIEW_REQUIRED: unsupported continuation");
+        seen.add(clipId);
+        const selection=p.episodes[episodeId].selections[boundary.from];
+        if(!selection?.takeId)throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: select a verified predecessor take");
+        const history=readFolderHistory(p,episodeId,boundary.from),take=history.takes.find(t=>t.id===selection.takeId);
+        const attempt=take&&history.attempts.find(a=>a.id===take.attemptId);
+        if(!take||take.source!=="execution"||!attempt||take.file!==selection.file||take.sha256!==p.inputHashes[selection.file]||selection.sha256!==take.sha256)throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: original selected take is not exact");
+        const task=this.ownedTask(p,attempt);
+        if(!task)throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: original execution receipt unavailable");
+        const evidence=this.executionEvidence(attempt,task);
+        if(take.sha256!==evidence.media.sha256||take.engineTaskId!==evidence.engineTaskId||take.requestId!==evidence.requestId||folderExecutionHash(take.actualReferences)!==folderExecutionHash(evidence.actualReferences)||take.inputHash!==attempt.inputHash)throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: original capture evidence differs");
+        if(folderExecutionHash(folderClipInput(p,episodeId,boundary.from))!==folderExecutionHash(attempt.input.clip))throw Error("FOLDER_TAIL_SOURCE_OUTDATED: predecessor creative input changed");
+        this.assertTailBasis(p,attempt.input,seen);
+        return {fromClipId:boundary.from,sourceTakeId:take.id,sourceFile:take.file,sourceSha256:take.sha256,sourceSelectionVersion:folderSelectionVersion(p,episodeId,boundary.from),sourceInputHash:attempt.inputHash};
+    }
+    private assertTailBasis(p:FolderProject,input:FolderExecutionInput,seen=new Set<string>()){
+        const {episodeId,clipId}=input.clip;
+        const actual=this.tailSource(p,episodeId,clipId,seen);
+        if(!actual&&!input.tailFrame)return;
+        if(!actual||!input.tailFrame||Object.entries(actual).some(([key,value])=>input.tailFrame![key as keyof NonNullable<FolderExecutionInput["tailFrame"]>]!==value))throw new FolderEditConflict(["Predecessor selected take changed"]);
+    }
+    private tailBasisCurrent(p:FolderProject,input:FolderExecutionInput){try{this.assertTailBasis(p,input);return true;}catch{return false;}}
+    private async prepareTail(p:FolderProject,episodeId:string,clipId:string){
+        const source=this.tailSource(p,episodeId,clipId);
+        if(!source)return undefined;
+        const absolute=resolveFolderPath(p.root,source.sourceFile);
+        if(hashFolderFile(p.root,source.sourceFile)!==source.sourceSha256)throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: predecessor bytes changed");
+        const png=await extractLastVideoFrame(absolute);
+        if(hashFolderFile(p.root,source.sourceFile)!==source.sourceSha256||await inspectTailFrame(png)!=="visible")throw Error("FOLDER_TAIL_SOURCE_UNVERIFIED: predecessor changed or black tail frame");
+        return {proof:{...source,artifactSha256:digest(png),captureMethod:"last-decoded-v1" as const,slot:"first_frame" as const},png};
+    }
     async preview(project:FolderProject,request:z.infer<typeof choice>){
-        assertFolderContinuityExecutable(project,request.episodeId,request.clipId);
+        assertFolderContinuityExecutable(project,request.episodeId,request.clipId,{allowTailFrame:true});
         const clip=folderClipInput(project,request.episodeId,request.clipId),{config,target,routeHash}=this.target(request.model);
         if(clip.references.some(r=>!imageMime[path.extname(r.file).toLowerCase()]))throw Error("Folder reference must be PNG, JPEG or WebP");
         const check=checkVideoPromptLength(config,request.model,clip.compiledPrompt);
         if(!check.ok)throw Error("Prompt exceeds the configured model limit");
         const cap=videoCapabilitiesOf(config,request.model);
         if(cap.maxVideoSeconds&&clip.seconds>cap.maxVideoSeconds)throw Error("Clip exceeds configured model duration");
-        const info=await new CanvasEngineClient(target.baseUrl,target.token).modelInfo(target.model,{referenceCount:clip.references.length,executionOnly:true});
+        const info=await new CanvasEngineClient(target.baseUrl,target.token).modelInfo(target.model,{referenceCount:clip.references.length+(clip.incomingBoundary?.tailFrame?1:0),executionOnly:true});
         if(!info.executionOnlyAllowed||info.dynamicRouting||!info.workflowRevision||info.capability&&info.capability!=="video")throw Error("Engine did not attest a fixed video workflow revision");
         if(info.driver!=="tela"&&clip.references.length>info.mediaInputs.images.length)throw Error("Workflow cannot accept all ordered reference images");
-        if(info.imageInput.counts.length&&!info.imageInput.counts.includes(clip.references.length))throw Error("Workflow does not support this number of references");
-        const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash});
+        if(info.imageInput.counts.length&&!info.imageInput.counts.includes(clip.references.length+(clip.incomingBoundary?.tailFrame?1:0)))throw Error("Workflow does not support this number of references");
+        const wantsTail=clip.incomingBoundary?.tailFrame===true;
+        // Only native Tela has an independently transported first_frame.
+        // Do not append an ordinary image to ComfyUI or a dynamic route.
+        if(wantsTail&&info.driver!=="tela")throw Error("FOLDER_CONTINUITY_REVIEW_REQUIRED: fixed workflow has no verified dedicated first_frame transport");
+        const tail=wantsTail?await this.prepareTail(project,request.episodeId,request.clipId):undefined;
+        const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash,...(tail?{tailFrame:tail.proof}:{})});
+        if(tail)this.assertTailBasis(fresh(project),input);
         return {input,inputHash:folderExecutionHash(input),selectionVersion:folderSelectionVersion(project,request.episodeId,request.clipId)};
     }
     async previewBatch(project:FolderProject,request:z.infer<typeof folderBatchPreviewInput>){
@@ -118,11 +162,12 @@ export class FolderExecutionService {
         const task=this.stores.tasks.get(a.taskId);
         if(!task)return null;
         const meta=record(task.input.folderExecution);
-        if(task.kind!=="canvas-video"||task.input.executionOnly!==true||task.input.projectId||task.input.nodeId||meta.scope!==a.scope||meta.attemptId!==a.id||meta.inputHash!==a.inputHash||
+        if(task.kind!=="canvas-video"||task.input.executionOnly!==true||task.input.projectId||task.input.nodeId||meta.scope!==a.scope||meta.attemptId!==a.id||meta.inputHash!==a.inputHash||meta.requiredFirstFrameSha256!==a.input.tailFrame?.artifactSha256||
             task.input.prompt!==a.input.clip.compiledPrompt||task.input.model!==a.input.model||String(task.input.seconds)!==String(a.input.clip.seconds)||task.input.size!==a.input.size||
             record(task.input.workflowRevisionPin).revision!==a.input.workflowRevision||folderExecutionHash([a.input.channelId,record(task.input.workflowRevisionPin).baseUrl,record(task.input.workflowRevisionPin).engineModel])!==a.input.routeHash)throw Error("Task receipt belongs to different inputs");
         const refs=Array.isArray(task.input.references)?task.input.references.map(record):[];
-        if(JSON.stringify(refs.map(r=>r.sha256))!==JSON.stringify(a.input.clip.references.map(r=>r.sha256)))throw Error("Task reference receipt mismatch");
+        const expected=[...a.input.clip.references.map(r=>r.sha256),...(a.input.tailFrame?[a.input.tailFrame.artifactSha256]:[])];
+        if(JSON.stringify(refs.map(r=>r.sha256))!==JSON.stringify(expected)||a.input.tailFrame&&refs.at(-1)?.usage!=="first_frame")throw Error("Task reference receipt mismatch");
         return task;
     }
     private admission(p:FolderProject,a:FolderAttempt){
@@ -163,7 +208,7 @@ export class FolderExecutionService {
                     try{const task=this.ownedTask(project,attempt);if(task){const e=this.executionEvidence(attempt,task);verified=e.engineTaskId===t.engineTaskId&&e.requestId===t.requestId&&e.media.sha256===t.sha256&&folderExecutionHash(e.actualReferences)===folderExecutionHash(t.actualReferences);}}catch{/* retain historical media */}
                 }
                 const selected=Boolean(selection&&(selection.takeId===t.id||(!selection.takeId&&project.inputHashes[selection.file]===t.sha256&&t.source==="local"))&&project.inputHashes[selection.file]===t.sha256);
-                return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip):t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
+                return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip)||!this.tailBasisCurrent(project,attempt.input):t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
             })};
     }
     async run(project:FolderProject,request:z.infer<typeof folderRunInput>){
@@ -188,7 +233,7 @@ export class FolderExecutionService {
         // The frozen authoring and actual reference bytes are checked again
         // before publishing the durable admission journal under that lock.
         p=fresh(p);
-        const refs=plan.input.clip.references.map(r=>{
+        const refs:Array<{id:string;name:string;storageKey:string;mimeType:string;sha256:string;usage?:"first_frame"}>=plan.input.clip.references.map(r=>{
             const bytes=fs.readFileSync(resolveFolderPath(p.root,r.file));
             if(digest(bytes)!==r.sha256)throw new FolderEditConflict([r.file]);
             const mimeType=imageMime[path.extname(r.file).toLowerCase()];
@@ -196,10 +241,18 @@ export class FolderExecutionService {
             if(archived.sha256!==r.sha256||!archived.mimeType.startsWith("image/"))throw Error("Reference archive mismatch");
             return {id:"picture-"+r.picture,name:r.name,storageKey:archived.storageKey,mimeType:archived.mimeType,sha256:r.sha256};
         });
+        const tail=plan.input.tailFrame?await this.prepareTail(p,request.episodeId,request.clipId):undefined;
+        if(plan.input.tailFrame&&(!tail||folderExecutionHash(tail.proof)!==folderExecutionHash(plan.input.tailFrame)))throw new FolderEditConflict(["Predecessor tail artifact changed"]);
+        if(tail){
+            const archived=this.stores.media.store(tail.png,{name:"continuity-first-frame.png",mimeType:"image/png",category:"input",storageKey:"image:folder-"+tail.proof.artifactSha256,preserveExisting:true});
+            if(archived.sha256!==tail.proof.artifactSha256)throw Error("Tail reference archive mismatch");
+            refs.push({id:"folder-first-frame",name:"Predecessor exact tail",storageKey:archived.storageKey,mimeType:archived.mimeType,sha256:tail.proof.artifactSha256,...{usage:"first_frame"}});
+        }
         const admitted=withFolderLock(p.root,"admission:"+taskId,()=>{
             if(pendingFolderJournals(p.root).length)throw Error("An unfinished authoring transaction exists; finish it before admission");
             p=fresh(p);
-            assertFolderContinuityExecutable(p,request.episodeId,request.clipId);
+            assertFolderContinuityExecutable(p,request.episodeId,request.clipId,{allowTailFrame:true});
+            this.assertTailBasis(p,plan.input);
             if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);
             if(this.target(request.model).routeHash!==plan.input.routeHash)throw new FolderEditConflict(["Engine route"]);
             history=readFolderHistory(p,request.episodeId,request.clipId);
@@ -231,7 +284,7 @@ export class FolderExecutionService {
         preserveFolderSelection(p,request.episodeId,request.clipId);
         const result=await this.generation.start({mode:"video",executionOnly:true,model:request.model,prompt:plan.input.clip.compiledPrompt,references:refs,
             seconds:String(plan.input.clip.seconds),sourceClipTiming:true,size:request.size,workflowRevisionPin:{model:request.model,baseUrl:normalizeWorkflowEngineUrl(target.baseUrl),engineModel:target.model,revision:plan.input.workflowRevision},
-            folderExecution:{scope,attemptId:attempt.id,inputHash:attempt.inputHash},idempotencyKey:taskId,clientTaskId:taskId},{productionManaged:true});
+            folderExecution:{scope,attemptId:attempt.id,inputHash:attempt.inputHash,...(attempt.input.tailFrame?{requiredFirstFrameSha256:attempt.input.tailFrame.artifactSha256}:{})},idempotencyKey:taskId,clientTaskId:taskId},{productionManaged:true});
         if(result.taskId!==taskId||!this.ownedTask(p,attempt))throw Error("Executor returned a different task; check original receipt");
         return {attempt,...this.status(p,attempt)};
     }
@@ -258,7 +311,8 @@ export class FolderExecutionService {
             folderExecutionHash([request.payload.channelId,request.payload.baseUrl,request.payload.model])!==attempt.input.routeHash)throw Error("Original engine receipt does not verify the pinned workflow");
         const diagnostic=events.findLast(e=>e.type==="engine_reference_fingerprints"&&e.id<request.id&&e.payload.requestId===request.payload.requestId);
         const refs=Array.isArray(diagnostic?.payload.references)?diagnostic.payload.references.map(record):[];
-        if(JSON.stringify(refs.map(r=>r.sha256))!==JSON.stringify(attempt.input.clip.references.map(r=>r.sha256))||refs.some(r=>typeof r.slot!=="string"))throw Error("Actual engine reference order or digest is unverified");
+        const expected=[...attempt.input.clip.references.map(r=>r.sha256),...(attempt.input.tailFrame?[attempt.input.tailFrame.artifactSha256]:[])];
+        if(JSON.stringify(refs.map(r=>r.sha256))!==JSON.stringify(expected)||refs.some(r=>typeof r.slot!=="string")||attempt.input.tailFrame&&(refs.at(-1)?.slot!=="first_frame"||refs.slice(0,-1).some(r=>r.slot==="first_frame")))throw Error("Actual engine reference order or digest is unverified");
         const mediaRows=Array.isArray(task.result?.media)?task.result.media.map(record).filter(m=>typeof m.storageKey==="string"&&String(m.mimeType).startsWith("video/")):[];
         if(mediaRows.length!==1)throw Error("Original task has no unique archived video");
         const media=this.stores.media.meta(String(mediaRows[0].storageKey));
@@ -321,6 +375,7 @@ export class FolderExecutionService {
                         try{currentHash=folderExecutionHash(folderClipInput(cur,intent.episodeId,intent.clipId));}
                         catch{throw new FolderEditConflict(["Clip input unavailable"]);}
                         if(currentHash!==folderExecutionHash(a.input.clip))throw new FolderEditConflict(["Clip input changed"]);
+                        if(!this.tailBasisCurrent(cur,a.input))throw new FolderEditConflict(["Predecessor selected take changed"]);
                     });
                     this.stores.tasks.settleFolderCaptureIntent(taskId,"selected");
                 }catch(error){

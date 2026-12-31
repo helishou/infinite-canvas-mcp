@@ -3,7 +3,7 @@ name: Tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dot/canvas-next]
 
 permissions:
   contents: read
@@ -168,7 +168,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Test local HTTP, execution, migration and CLI
         working-directory: backend
-        run: node --import tsx --test src/server/folder-execution-routes.test.ts src/server/folder-migration-routes.test.ts src/server/folder-project-routes.test.ts
+        run: node --import tsx --test src/server/folder-execution-routes.test.ts src/server/folder-migration-routes.test.ts src/server/folder-project-routes.test.ts src/server/folder-media-pressure.test.ts
       - name: Preserve all established routes plus Folder project
         working-directory: web
         run: node --import ../backend/node_modules/tsx/dist/loader.mjs --test src/pages/projects/directory-data.test.ts

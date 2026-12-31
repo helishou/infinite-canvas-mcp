@@ -1,3 +1,4 @@
+import {FolderRecoveryPanel} from "@/pages/folder-project/recovery-panel";
 import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import "./studio-queue-bar.css";
 import { useTranslation } from "react-i18next";
@@ -3233,6 +3234,7 @@ function DramaStudioInner() {
                 </div>
             </div>
 
+            {source.kind === "folder" && source.folder.error && source.folder.directory && <FolderRecoveryPanel key={source.folder.directory} directory={source.folder.directory} error={source.folder.error} reopen={() => source.folder.open(source.folder.directory)} />}
             {/* The original Studio stays mounted while the folder canvas is open. */}
             {source.kind === "folder" && folderCanvas && <FolderCanvasView key={JSON.stringify([source.folder.directory, folderCanvas.episodeId])} episodeId={folderCanvas.episodeId} focus={folderCanvas.focus} closeRequest={folderCanvasCloseRequest} onClose={() => setFolderCanvas(null)} />}
             {/* 主体两栏 */}

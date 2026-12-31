@@ -60,7 +60,7 @@ export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled}:{sn
                         <summary>{clips.find(c=>c.id===r.clipId)?.title??r.clipId} · <Tag color={r.error||status?.error?"orange":"green"}>{r.error||status?.error?label("batchBlocked"):status?.result?.status??label("batchReviewed")}</Tag></summary>
                         {(r.error||status?.error)&&<p className="text-xs text-orange-500">{r.error||status?.error}</p>}
                         {r.preview&&<><p className="text-xs">{r.preview.input.engineModel} · {r.preview.input.clip.seconds}s · {r.preview.input.size??label("modelDefault")}</p>
-                            <pre className="whitespace-pre-wrap text-xs max-h-40 overflow-auto">{r.preview.input.clip.compiledPrompt}</pre>
+                            {r.preview.input.tailFrame&&<p className="text-xs" title={r.preview.input.tailFrame.artifactSha256}>{label("verifiedTailFrame")} · {r.preview.input.tailFrame.fromClipId} · first_frame</p>}<pre className="whitespace-pre-wrap text-xs max-h-40 overflow-auto">{r.preview.input.clip.compiledPrompt}</pre>
                             <div className="grid grid-cols-4 gap-2">{r.preview.input.clip.references.map(ref=><div key={ref.picture}><img className="aspect-video w-full object-contain" src={folderHistoryMedia(snapshot.sessionId,{episodeId:r.episodeId,clipId:r.clipId},ref)} alt={ref.name}/><span className="text-xs">{ref.picture} · {ref.name}</span></div>)}</div>
                             {r.preview.input.clip.warnings.map(w=><p key={w} className="text-xs text-orange-500">{w}</p>)}</>}
                         {status?.result&&<p className="break-all text-xs">{status.result.attempt.taskId}</p>}

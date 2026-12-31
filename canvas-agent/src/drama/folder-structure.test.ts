@@ -6,7 +6,7 @@ import os from "node:os";
 import {createHash,randomUUID} from "node:crypto";
 import {initFolderProject,readFolderProject,hashFolderFile} from "./folder-project.js";
 import {appendFolderHistory,folderClipInput,folderExecutionHash} from "./folder-execution.js";
-import {previewFolderSplitClip,applyFolderSplitClip,type FolderSplitClipRequest} from "./folder-structure.js";
+import {previewFolderSplitClip,applyFolderSplitClip,previewFolderMergeClips,applyFolderMergeClips,previewFolderSplitShot,applyFolderSplitShot,previewFolderMoveClip,applyFolderMoveClip,type FolderSplitClipRequest} from "./folder-structure.js";
 import {pendingFolderJournals} from "./folder-transactions.js";
 import {diffFolderEditSnapshot,listFolderEditSnapshots,readFolderEditSnapshot} from "./folder-edit-history.js";
 const json=(v:unknown)=>JSON.stringify(v,null,2)+"\n";
@@ -103,4 +103,105 @@ test("explicit dialogue blocks are preserved, unwrapped content needs acknowledg
     const plan=previewFolderSplitClip(f.root,{...f.request,reviewAcknowledged:undefined,firstPrompt:"<d>[A] 一</d>",secondPrompt:"<d>[B] 二</d>"});
     assert.equal(plan.reviewRequired.length,0);
     assert.equal(applyFolderSplitClip(f.root,plan).status,"applied");
+});
+
+
+test("merge preserves both old clips and media lineage, exact dialogue, no new selection; replay safe",async t=>{
+    const f=fixture(t);
+    const scene=JSON.parse(f.read(f.scenePath));scene.shots[1].duration=5;f.write(f.scenePath,json(scene));
+    f.write(f.base+"/episode.json",json({id:"e",title:"title",scenes:["sc"],boundaries:[{from:"c",to:"other",tailFrame:false,motionContext:false,reason:"cut"}]}));
+    f.write(f.base+"/prompts/c.md","<d>一</d> <d>二</d>");f.write(f.base+"/prompts/other.md","<d>三</d>");
+    const baseline=readFolderProject(f.root),request={episodeId:"e",firstClipId:"c",secondClipId:"other",newClipId:"merged",prompt:"<d>一</d> <d>二</d> <d>三</d>",reviewAcknowledged:true as const};
+    const {runFolderCli}=await import("./folder-cli.js");
+    const requestPath=path.join(f.root,"request.json"),planPath=path.join(f.root,"plan.json");
+    fs.writeFileSync(requestPath,json(request));
+    const plan=runFolderCli(["structure","merge-clips-preview",f.root],{"--request":requestPath}) as ReturnType<typeof previewFolderMergeClips>;
+    fs.writeFileSync(planPath,json(plan));
+    const result=runFolderCli(["structure","merge-clips-apply",f.root],{"--plan":planPath,"--edit-only":true}) as ReturnType<typeof applyFolderMergeClips>;
+    assert.equal(result.status,"applied");assert.equal(result.mediaSubmitted,false);
+    const final=readFolderProject(f.root),ep=final.episodes.e,current=ep.sceneRecords.sc;
+    assert.deepEqual(current.shots,baseline.episodes.e.sceneRecords.sc.shots);
+    assert.deepEqual(current.clips,[{id:"merged",shotIds:["s1","s2","s3"]}]);
+    assert.equal(Object.keys(ep.selections).length,0);
+    assert.equal(ep.prompts.merged,request.prompt);
+    assert.equal(f.read(f.base+"/prompts/c.md"),"<d>一</d> <d>二</d>");
+    assert.equal(f.read(f.base+"/prompts/other.md"),"<d>三</d>");
+    assert.equal(f.read("media/videos/selected.mp4"),"historical video");assert.equal(f.read("media/videos/other.mp4"),"other video");
+    const lineage=current.clipLineage as any[];
+    assert.equal(lineage.length,2);assert.equal(lineage[0].selection.takeId,f.take.id);assert.equal(lineage[1].sourceClip.id,"other");
+    assert.equal(lineage[0].successors[0].id,"merged");
+    const oldSnapshot=listFolderEditSnapshots(f.root).find(s=>s.operationId===plan.id&&s.kind==="before")!;
+    const diff=diffFolderEditSnapshot(f.root,oldSnapshot.id);
+    assert.equal(diff.entries.filter(e=>e.status==="retired-historical").length,2);
+    assert.equal(diff.episodes[0].missing,0);
+    assert.equal(applyFolderMergeClips(f.root,plan).status,"already-applied");
+});
+
+test("merge rejects sum above 15s, continuous-media boundary, dropped dialogue, stale plan",t=>{
+    const f=fixture(t),r={episodeId:"e",firstClipId:"c",secondClipId:"other",newClipId:"merged",prompt:"<d>一</d> <d>二</d>",reviewAcknowledged:true as const};
+    assert.throws(()=>previewFolderMergeClips(f.root,r),/exceeds 15/);
+    let scene=JSON.parse(f.read(f.scenePath));scene.shots[1].duration=5;f.write(f.scenePath,json(scene));
+    assert.throws(()=>previewFolderMergeClips(f.root,r),/media continuation/);
+    f.write(f.base+"/episode.json",json({id:"e",title:"title",scenes:["sc"]}));
+    f.write(f.base+"/prompts/c.md","<d>一</d> <d>二</d>");
+    f.write(f.base+"/prompts/other.md","<d>三</d>");
+    assert.throws(()=>previewFolderMergeClips(f.root,r),/preserve exact original/);
+    r.prompt+=" <d>三</d>";
+    const plan=previewFolderMergeClips(f.root,r);f.write(f.base+"/script.md","new external edit");
+    assert.throws(()=>applyFolderMergeClips(f.root,plan),/inputs changed/);
+    assert.equal(fs.existsSync(path.join(f.root,f.base+"/prompts/merged.md")),false);
+});
+
+test("silent shot split explicit records, exact reference binding/duration, historical shot and prompt preserved",async t=>{
+    const f=fixture(t),r={episodeId:"e",clipId:"other",shotId:"s3",firstShotId:"s3a",secondShotId:"s3b",firstShot:{id:"s3a",duration:1.5,characters:[],visual:"start"},secondShot:{id:"s3b",duration:2.5,characters:[],visual:"end"},newClipId:"other-new",prompt:"explicit first and second visuals",reviewAcknowledged:true as const};
+    const {runFolderCli}=await import("./folder-cli.js");
+    const requestPath=path.join(f.root,"shot-request.json"),planPath=path.join(f.root,"shot-plan.json");
+    fs.writeFileSync(requestPath,json(r));
+    const plan=runFolderCli(["structure","split-shot-preview",f.root],{"--request":requestPath}) as ReturnType<typeof previewFolderSplitShot>;
+    fs.writeFileSync(planPath,json(plan));
+    const result=runFolderCli(["structure","split-shot-apply",f.root],{"--plan":planPath,"--edit-only":true}) as ReturnType<typeof applyFolderSplitShot>;
+    assert.equal(result.status,"applied");
+    const ep=readFolderProject(f.root).episodes.e,current=ep.sceneRecords.sc;
+    assert.deepEqual(current.shots.slice(-2),[r.firstShot,r.secondShot]);
+    assert.deepEqual(current.clips[1].shotIds,["s3a","s3b"]);
+    assert.equal(ep.selections["other-new"],undefined);assert.equal(ep.selections.other,undefined);assert.equal(ep.selections.c.takeId,f.take.id);
+    assert.equal(ep.boundaries?.[0].to,"other-new");
+    const lineage=(current.clipLineage as any[])[0];assert.equal(lineage.sourceShot.id,"s3");assert.equal(lineage.sourceShot.duration,4);
+    assert.equal(f.read(f.base+"/prompts/other.md"),"unrelated prompt");
+    assert.equal(f.read("media/videos/other.mp4"),"other video");
+    assert.equal(applyFolderSplitShot(f.root,plan).status,"already-applied");
+});
+
+test("split shot rejects spoken/timed utterances, changed reference bindings and duration",t=>{
+    const f=fixture(t),r={episodeId:"e",clipId:"other",shotId:"s3",firstShotId:"s3a",secondShotId:"s3b",firstShot:{id:"s3a",duration:2,characters:[]},secondShot:{id:"s3b",duration:2,characters:[]},newClipId:"other-new",prompt:"explicit prompt",reviewAcknowledged:true as const};
+    assert.throws(()=>previewFolderSplitShot(f.root,{...r,firstShot:{...r.firstShot,duration:1}}),/duration must equal/);
+    assert.throws(()=>previewFolderSplitShot(f.root,{...r,firstShot:{...r.firstShot,characters:[{assetId:"missing",presentation:"visible"}]}}),/reference bindings changed/);
+    const scene=JSON.parse(f.read(f.scenePath));scene.shots[2].dialogueUtterances=[{text:"原话",startMs:100,endMs:2900}];f.write(f.scenePath,json(scene));
+    assert.throws(()=>previewFolderSplitShot(f.root,r),/timed utterances/);
+    delete scene.shots[2].dialogueUtterances;scene.shots[2].timingContract={start:0,end:4};f.write(f.scenePath,json(scene));
+    assert.throws(()=>previewFolderSplitShot(f.root,r),/Ambiguous shot metadata/);
+});
+
+
+test("same-scene Move Clip explicitly rewrites adjacency, preserves shot order/old history, and rejects selected affected neighbor",async t=>{
+    const f=fixture(t),r={episodeId:"e",clipId:"c",newClipId:"moved",beforeClipId:null,prompt:"new explicit prompt",boundaries:[{from:"other",to:"moved",tailFrame:false,motionContext:false,reason:"new order"}],reviewAcknowledged:true as const};
+    assert.throws(()=>previewFolderMoveClip(f.root,r),/break an explicit media continuation/);
+    f.write(f.base+"/episode.json",json({id:"e",title:"title",scenes:["sc"],boundaries:[{from:"c",to:"other",tailFrame:false,motionContext:false,reason:"old order"}]}));
+    assert.throws(()=>previewFolderMoveClip(f.root,{...r,boundaries:[]}),/one reviewed boundary/);
+    assert.throws(()=>previewFolderMoveClip(f.root,r),/selected neighboring Clip input/);
+    // Resolve adjacent selection explicitly in this synthetic fixture only.
+    const selection=JSON.parse(f.read(f.selectionPath));delete selection.other;f.write(f.selectionPath,json(selection));
+    const {runFolderCli}=await import("./folder-cli.js");
+    const rp=path.join(f.root,"request.json"),pp=path.join(f.root,"plan.json");fs.writeFileSync(rp,json(r));
+    const plan=runFolderCli(["structure","move-clip-preview",f.root],{"--request":rp}) as ReturnType<typeof previewFolderMoveClip>;
+    fs.writeFileSync(pp,json(plan));
+    assert.equal((runFolderCli(["structure","move-clip-apply",f.root],{"--plan":pp,"--edit-only":true}) as ReturnType<typeof applyFolderMoveClip>).status,"applied");
+    const ep=readFolderProject(f.root).episodes.e,scene=ep.sceneRecords.sc;
+    assert.deepEqual(scene.clips.map(c=>c.id),["other","moved"]);
+    assert.deepEqual(scene.shots.map(s=>s.id),["s3","s1","s2"]);
+    assert.deepEqual(ep.boundaries,r.boundaries);
+    assert.equal(ep.selections.moved,undefined);assert.equal(f.read(f.base+"/prompts/c.md"),"old source prompt");
+    assert.equal(f.read("media/videos/selected.mp4"),"historical video");
+    assert.equal((scene.clipLineage as any[])[0].selection.takeId,f.take.id);
+    assert.equal(applyFolderMoveClip(f.root,plan).status,"already-applied");
 });

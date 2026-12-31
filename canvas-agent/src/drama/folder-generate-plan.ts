@@ -1,6 +1,6 @@
 import { readFolderProject, type FolderProject } from "./folder-project.js";
 import { folderBatchDependencies, folderBatchChunks, folderBatchRequestLimit, type FolderDependencyRow } from "./folder-batch-dependencies.js";
-import { folderClipInput, folderExecutionHash, readFolderHistory } from "./folder-execution.js";
+import { folderClipInput, folderExecutionHash, readFolderHistory, folderTailBasisMatches } from "./folder-execution.js";
 import { resolveFolderReferences } from "./folder-references.js";
 
 export type FolderPlanCategory =
@@ -46,16 +46,16 @@ export function folderGeneratePlan(project:FolderProject,episodeId:string,clipId
             rows.push({episodeId,clipId,category:"missing-reference",dependency,reason:error instanceof Error?error.message:String(error)});
             continue;
         }
-        if(dependency.executionBlocked){
-            rows.push({episodeId,clipId,category:dependency.mode==="tail-frame"?"waiting-tailframe":"blocked",inputHash,dependency,reason:dependency.reason});
-            continue;
-        }
         const history=readFolderHistory(project,episodeId,clipId);
         const selection=ep.selections[clipId];
         const selected=history.takes.find(take=>Boolean(selection&&((selection.takeId===take.id&&selection.file===take.file)||(!selection.takeId&&project.inputHashes[selection.file]===take.sha256&&take.source==="local"))&&project.inputHashes[take.file]===take.sha256));
-        const unchanged=selected?history.attempts.some(a=>a.id===selected.attemptId&&folderExecutionHash(a.input.clip)===inputHash)||
-            (!selected.attemptId&&selected.legacy?.inputOutdated===false):false;
+        const unchanged=selected?history.attempts.some(a=>a.id===selected.attemptId&&folderExecutionHash(a.input.clip)===inputHash&&folderTailBasisMatches(project,a.input,resolved))||
+            (!selected.attemptId&&dependency.status==="independent"&&selected.legacy?.inputOutdated===false):false;
         const reusable=Boolean(selected&&unchanged);
+        if(dependency.executionBlocked&&(!reusable||dependency.mode!=="tail-frame"||dependency.status!=="dependent")){
+            rows.push({episodeId,clipId,category:dependency.mode==="tail-frame"?"waiting-tailframe":"blocked",inputHash,dependency,reason:dependency.reason});
+            continue;
+        }
         rows.push({episodeId,clipId,dependency,category:reusable?"reusable":"submit",inputHash,
             ...(selected?{selectedTakeId:selected.id}:{}),
             ...(reusable?{}:{reason:selected?"当前选片输入已变化":"尚无当前选片"})});

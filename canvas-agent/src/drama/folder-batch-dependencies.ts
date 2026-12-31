@@ -1,4 +1,4 @@
-import { folderExecutionHash, folderClipInput, readFolderHistory } from "./folder-execution.js";
+import { folderExecutionHash, folderClipInput, readFolderHistory, folderTailBasisMatches } from "./folder-execution.js";
 import { folderContinuity } from "./folder-continuity.js";
 import type { FolderProject } from "./folder-project.js";
 import { resolveFolderReferences, type FolderClipReferences } from "./folder-references.js";
@@ -23,8 +23,8 @@ export type FolderDependencyRow={
     mode?:"tail-frame"|"motion-context"|"video-continuation";
     selectionEvidence?:SelectionEvidence;
     predecessorTakeId?:string;
-    /** No portable tail/media-context receipt is currently supported by the
-     * Folder execution transport. A selected video is not such a receipt. */
+    /** Offline plans cannot verify live fixed workflow/engine receipts. Backend
+     * preview can separately prove exact native tail transport. */
     executionBlocked:boolean;
     reason?:string;
 };
@@ -39,9 +39,9 @@ function predecessorEvidence(project:FolderProject,episodeId:string,clipId:strin
         if(!take||take.source!=="execution"||!attempt)return {selectionEvidence:"missing-execution-receipt"};
         if(selection.file!==take.file||project.inputHashes[selection.file]!==take.sha256||
             selection.sha256!==undefined&&selection.sha256!==take.sha256||
-            JSON.stringify(take.actualReferences?.map(r=>r.sha256))!==JSON.stringify(attempt.input.clip.references.map(r=>r.sha256)))
+            JSON.stringify(take.actualReferences?.map(r=>r.sha256))!==JSON.stringify([...attempt.input.clip.references.map(r=>r.sha256),...(attempt.input.tailFrame?[attempt.input.tailFrame.artifactSha256]:[])]))
             return {selectionEvidence:"selection-evidence-mismatch"};
-        if(folderExecutionHash(attempt.input.clip)!==folderExecutionHash(folderClipInput(project,episodeId,clipId,resolved)))
+        if(folderExecutionHash(attempt.input.clip)!==folderExecutionHash(folderClipInput(project,episodeId,clipId,resolved.filter(r=>r.episodeId===episodeId&&r.clipId===clipId)))||!folderTailBasisMatches(project,attempt.input,resolved))
             return {selectionEvidence:"source-input-changed"};
         return {selectionEvidence:"portable-receipt-current",predecessorTakeId:take.id};
     }catch{return {selectionEvidence:"selection-evidence-mismatch"};}
@@ -53,17 +53,16 @@ export function folderBatchDependencies(project:FolderProject,episodeId:string,c
     const adjacencies=new Set(report.rows.map(r=>JSON.stringify([r.from,r.to])));
     const invalidTargets=new Set(ep.boundaries?.filter(b=>!adjacencies.has(JSON.stringify([b.from,b.to]))).map(b=>b.to));
     const orphanTargets=new Set(report.orphaned.map(d=>d.targetId));
-    const clipReferences=new Map(resolved.filter(r=>r.episodeId===episodeId).map(r=>[r.clipId,[r]]));
     return clipIds.map(clipId=>{
         const incoming=rows.get(clipId);
         const invalid=invalidTargets.has(clipId)||orphanTargets.has(clipId)||incoming?.status==="conflict";
         if(invalid)return {clipId,status:"invalid-boundary",executionBlocked:true,reason:"FOLDER_CONTINUITY_REVIEW_REQUIRED: Conflicting or non-adjacent continuity edge"};
         if(incoming?.status!=="continuation"||!incoming.decision)return {clipId,status:"independent",executionBlocked:false};
         const mode=incoming.decision.tailFrame?"tail-frame":incoming.decision.videoContinuation?"video-continuation":"motion-context";
-        const evidence=predecessorEvidence(project,episodeId,incoming.from,clipReferences.get(incoming.from)??[]);
+        const evidence=predecessorEvidence(project,episodeId,incoming.from,resolved);
         return {clipId,predecessorClipId:incoming.from,predecessorInPlan:scope.has(incoming.from),status:"dependent",mode,
             ...evidence,executionBlocked:true,
             reason:"FOLDER_CONTINUITY_REVIEW_REQUIRED: "+incoming.from+" → "+clipId+
-                "; "+evidence.selectionEvidence+"; verified context artifact and fixed workflow transport are required"};
+                "; "+evidence.selectionEvidence+"; verify live original receipt and fixed workflow in Backend preview"};
     });
 }

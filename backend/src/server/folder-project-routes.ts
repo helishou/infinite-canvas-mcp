@@ -7,10 +7,11 @@ import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot } from "@basketikun/canvas-agent/drama/folder-transactions";
+import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingRestore,applyFolderMissingRestore} from "@basketikun/canvas-agent/drama/folder-edit-history";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
 import { folderSelectionsSchema } from "@basketikun/canvas-agent/drama/folder-project";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
-import { readFolderHistory, preserveFolderSelection, folderClipInput, folderExecutionHash } from "@basketikun/canvas-agent/drama/folder-execution";
+import { readFolderHistory, preserveFolderSelection, folderClipInput, folderExecutionHash, folderTailBasisMatches } from "@basketikun/canvas-agent/drama/folder-execution";
 import { FolderMigrationService } from "../drama/folder-migration.js";
 import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
 import { JianyingZipWriter, writeJianyingExport } from "../drama/jianying-export.js";
@@ -115,6 +116,33 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         try{
             const root=catalogRoot();
             res.json({ok:true,dataDir:DATA_DIR,root,projects:listFolderProjects(root),mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
+    // Local recovery remains available when an ordinary complete project open
+    // fails. The same authenticated local-only middleware governs these routes.
+    const recoveryDirectory=z.object({directory:key}).strict();
+    const recoveryScope=recoveryDirectory.extend({snapshotId:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
+    const recoveryEpisode=recoveryScope.extend({episodeId:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/)}).strict();
+    app.post(base+"/recovery/history",(req,res)=>{
+        try{
+            const root=directory(recoveryDirectory.parse(req.body).directory);
+            const manifest=folderProjectSchema.parse(JSON.parse(fs.readFileSync(resolveFolderPath(root,"project.json"),"utf8")));
+            const snapshots=listFolderEditSnapshots(root).filter(s=>s.projectId===manifest.id).map(s=>({id:s.id,kind:s.kind,createdAt:s.createdAt,files:Object.keys(s.files).length}));
+            res.json({ok:true,projectId:manifest.id,snapshots,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
+    app.post(base+"/recovery/diff",(req,res)=>{
+        try{const input=recoveryScope.parse(req.body);res.json({ok:true,...diffFolderEditSnapshot(directory(input.directory),input.snapshotId)});}catch(error){handle(res,error);}
+    });
+    app.post(base+"/recovery/preview",(req,res)=>{
+        try{const input=recoveryEpisode.parse(req.body);res.json({ok:true,plan:previewFolderMissingRestore(directory(input.directory),input.snapshotId,input.episodeId)});}catch(error){handle(res,error);}
+    });
+    app.post(base+"/recovery/apply",(req,res)=>{
+        try{
+            const input=recoveryEpisode.extend({planId:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(req.body),root=directory(input.directory);
+            const plan=previewFolderMissingRestore(root,input.snapshotId,input.episodeId);
+            if(plan.id!==input.planId)return res.status(409).json({ok:false,code:"FOLDER_RECOVERY_CHANGED",error:"Recovery preview changed; review the latest files before restoring"});
+            res.json({ok:true,...applyFolderMissingRestore(root,plan)});
         }catch(error){handle(res,error);}
     });
     app.post(base+"/open",(req,res)=>{
@@ -260,7 +288,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     const attempt=history.attempts.find(a=>a.id===take.attemptId);
                     let current:string|undefined;
                     try{current=folderExecutionHash(folderClipInput(p,episodeId,clipId,resolved));}catch{outdated[clipId]=true;continue;}
-                    const stale=attempt?current!==folderExecutionHash(attempt.input.clip)
+                    const stale=attempt?current!==folderExecutionHash(attempt.input.clip)||!folderTailBasisMatches(p,attempt.input,resolved)
                         :take.legacy?.inputOutdated===true?true
                         :take.legacy?.folderBasis?current!==take.legacy.folderBasis
                         :take.legacy?.inputOutdated??false;
