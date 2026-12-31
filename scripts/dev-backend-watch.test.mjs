@@ -102,7 +102,10 @@ test('HTTP reads survive an actual watched child exit and restart', { timeout: 1
     await new Promise(resolve => reserved.close(resolve));
     const entry = path.join(source, 'index.ts');
     const program = `import http from 'node:http';
-const server = http.createServer((_req,res)=>res.end(String(process.pid)));
+const server = http.createServer((req,res)=>{
+ if(req.url==='/folder-projects/test') return res.end(String(!!process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF && req.headers['x-ic-folder-local-proof']===process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF));
+ res.end(String(process.pid));
+});
 process.on('message', message=>{
  if(message?.type!=='dev:reload') return;
  process.send({type:'dev:reload-status',accepted:true},undefined,undefined,()=>{
@@ -133,6 +136,9 @@ setTimeout(()=>server.listen(Number(process.env.INFINITE_CANVAS_BACKEND_LISTEN_P
         await new Promise(resolve => setTimeout(resolve, 25));
     }
     const previousPid = await fetch(`http://127.0.0.1:${watcher.proxyPort}/health`).then(res => res.text());
+    const folderUrl = `http://127.0.0.1:${watcher.proxyPort}/folder-projects/test`;
+    assert.equal(await fetch(folderUrl).then(res => res.text()), 'true');
+    assert.equal(await fetch(folderUrl,{headers:{'x-ic-folder-local-proof':'forged'}}).then(res => res.text()), 'false');
     await fs.writeFile(entry, program + '\n// reload\n');
     while (!pending) {
         assert.ok(Date.now() < deadline, messages.join('\n'));
@@ -141,6 +147,7 @@ setTimeout(()=>server.listen(Number(process.env.INFINITE_CANVAS_BACKEND_LISTEN_P
     const response = await pending;
     assert.equal(response.status, 200, messages.join('\n'));
     assert.notEqual(await response.text(), previousPid);
+    assert.equal(await fetch(folderUrl).then(res => res.text()), 'true');
     assert.ok(messages.some(text => text.includes('shutdownMs')));
     assert.ok(messages.some(text => text.includes('unavailableMs')));
     assert.ok(messages.some(text => text.includes('"heldRequests":1')));

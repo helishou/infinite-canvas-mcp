@@ -349,3 +349,33 @@ test('readLockStatus is read-only and only marks stale once the child is ready',
     assert.equal(fs.readFileSync(lockPath, 'utf8'), before, 'readLockStatus must not write or delete the lock');
     assert.equal(fs.existsSync(lockPath), true);
 });
+
+test('folder proof is restricted to the immediate local peer and never trusts client forwarding metadata', async t => {
+    const backend = http.createServer((req, res) => res.end(JSON.stringify({ peer: req.headers['x-forwarded-for'], host: req.headers.host, attested: req.headers['x-ic-folder-local-proof'] === 'fixture-private-proof' })));
+    const targetPort = await listen(backend);
+    const proxy = createStableBackendProxy({ port: 0, targetPort, listenHost: '0.0.0.0', folderLocalProof: 'fixture-private-proof' });
+    await once(proxy.server, 'listening');proxy.setBackendReady(true);
+    t.after(async () => { proxy.close(); await close(backend); });
+    const port = proxy.server.address().port;
+    const request = (hostname, route, headers = {}) => new Promise((resolve, reject) => {
+        const req = http.get({ hostname, port, path: route, headers }, res => {
+            let body = ''; res.setEncoding('utf8'); res.on('data', chunk => body += chunk); res.on('end', () => resolve(JSON.parse(body)));
+        }); req.on('error', reject);
+    });
+    const local = await request('127.0.0.1', '/folder-projects/open');
+    assert.equal(local.attested, true);assert.equal(local.host, `127.0.0.1:${port}`);
+    for (const headers of [{ 'x-forwarded-for': '127.0.0.1' }, { forwarded: 'for=127.0.0.1' }, { 'x-ic-folder-local-proof': 'fixture-private-proof' }]) {
+        assert.equal((await request('127.0.0.1', '/folder-projects/open', headers)).attested, false);
+    }
+    assert.equal((await request('127.0.0.1', '/config')).attested, false);
+    // Bind to the actual LAN address, rather than changing a forwarding header,
+    // when the test host has one. The other assertions remain platform-independent.
+    let address;
+    try { address = Object.values(os.networkInterfaces()).flat().find(entry => entry?.family === 'IPv4' && !entry.internal)?.address; } catch { /* restricted test environment */ }
+    if (address) {
+        const lan = await request(address, '/folder-projects/open', { host: `127.0.0.1:${port}` });
+        assert.equal(lan.attested, false);assert.notEqual(lan.peer, '127.0.0.1');
+        const forged = await request(address, '/folder-projects/open', { host: `127.0.0.1:${port}`, 'x-forwarded-for': '127.0.0.1', 'x-ic-folder-local-proof': 'fixture-private-proof' });
+        assert.equal(forged.attested, false);assert.equal(forged.peer, lan.peer);
+    }
+});

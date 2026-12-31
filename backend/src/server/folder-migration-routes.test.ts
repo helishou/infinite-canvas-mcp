@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {createHash} from "node:crypto";
 import {once} from "node:events";
+import http from "node:http";
 import express from "express";
 import {BackendDatabase} from "../db.js";
 import {FolderMigrationService} from "../drama/folder-migration.js";
@@ -15,6 +16,7 @@ import {readFolderProject,hashFolderFile} from "@basketikun/canvas-agent/drama/f
 import {readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
 import {resolveFolderReferences,previewFolderLook} from "@basketikun/canvas-agent/drama/folder-references";
 import {applyFolderEditPlan} from "@basketikun/canvas-agent/drama/folder-transactions";
+import {randomBytes} from "node:crypto";
 import {registerFolderProjectRoutes} from "./folder-project-routes.js";
 
 test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes without writing source, reject stale/bad/occupied copies and verify rollback",async t=>{
@@ -63,11 +65,39 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     db.db.prepare("INSERT INTO clip_video_versions(episode_id,version,clip_id,segment_id,title,storage_key,source,kind,sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run("ep",1,"removed-target","removed-physical","Removed clip","video:older","take","video",files["video:older"].sha256,now,now);
     const snapshot=()=>({ep:db.getDramaEpisode("ep"),canvas:db.getCanvasProject("canvas"),prod:db.db.prepare("SELECT * FROM episode_productions WHERE episode_id='ep'").get(),takes:db.db.prepare("SELECT * FROM clip_video_versions").all(),tasks:db.listTasks(),media:db.listMediaFiles()});
     const before=snapshot(),migration=new FolderMigrationService(db,new EpisodeProductionService(db,undefined,tmp));
-    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},undefined,migration);
+    const proxyProof=randomBytes(32).toString("hex");
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},undefined,migration,proxyProof);
     const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
-    const url="http://127.0.0.1:"+(server.address() as any).port;
+    // Exercise the real stable public proxy used by both dev and start:backend.
+    // A dynamically loaded JS entry is not part of the Backend TS build.
+    const {createStableBackendProxy}=await import(new URL("../../../scripts/dev-backend-proxy.mjs",import.meta.url).href);
+    const proxy=createStableBackendProxy({port:0,targetPort:(server.address() as any).port,listenHost:"0.0.0.0",folderLocalProof:proxyProof});
+    await once(proxy.server,"listening");proxy.setBackendReady(true);t.after(()=>proxy.close());
+    const url="http://127.0.0.1:"+proxy.server.address().port;
     const call=async(action:string,body:unknown,token="test")=>{const r=await fetch(url+"/folder-projects/migration/"+action,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
-    const sourceRequest={dramaId:"show",episodeIds:["ep"]},preview=await call("preview",sourceRequest);assert.equal(preview.status,200,JSON.stringify(preview.data));assert.deepEqual(preview.data.blocking,[]);
+    const sourceRequest={dramaId:"show",episodeIds:["ep"]};
+    // A valid credential alone never turns a remote or forwarded request into local.
+    const rejected=async(headers:Record<string,string>,base=url)=>{
+        const result=await new Promise<{status:number;data:any}>((resolve,reject)=>{
+            const req=http.request(base+"/folder-projects/migration/preview",{method:"POST",headers:{authorization:"Bearer test","content-type":"application/json",...headers}},res=>{
+                let body="";res.setEncoding("utf8");res.on("data",chunk=>body+=chunk);
+                res.on("end",()=>resolve({status:res.statusCode!,data:JSON.parse(body)}));
+            });req.on("error",reject);req.end(JSON.stringify(sourceRequest));
+        });
+        assert.equal(result.status,403,JSON.stringify(headers));assert.equal(result.data.code,"FOLDER_LOCAL_ONLY");
+    };
+    await rejected({host:"192.168.1.20:17370"});
+    await rejected({origin:"http://192.168.1.20:3001"});
+    await rejected({"x-forwarded-for":"127.0.0.1"});
+    await rejected({forwarded:"for=127.0.0.1"});
+    await rejected({"x-forwarded-host":"localhost"});
+    await rejected({via:"1.1 unrelated-proxy"});
+    await rejected({"x-ic-folder-local-proof":"forged"});
+    await rejected({"x-ic-folder-local-proof":"forged","x-forwarded-for":"127.0.0.1"},"http://127.0.0.1:"+(server.address() as any).port);
+    await rejected({authorization:"Bearer wrong"});
+    await rejected({authorization:""});
+    assert.deepEqual(snapshot(),before);
+    const preview=await call("preview",sourceRequest);assert.equal(preview.status,200,JSON.stringify(preview.data));assert.deepEqual(preview.data.blocking,[]);
     assert.deepEqual(snapshot(),before);assert.equal((await call("preview",sourceRequest,"bad")).status,403);
     const destination=path.join(tmp,"万妖 工程 [迁移]"),request={...sourceRequest,expectedHash:preview.data.planHash,directory:destination};
     assert.equal((await call("copy",{...request,expectedHash:"0".repeat(64)})).status,400);assert.equal(fs.existsSync(destination),false);

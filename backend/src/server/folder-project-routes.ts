@@ -28,14 +28,24 @@ class FolderSessionExpired extends Error {}
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
  * arbitrary file read/write endpoint. The explicit local open is the scope;
  * all subsequent paths must be consumed by the validated folder manifest. */
-export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService) {
+export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF) {
     const sessions=new Map<string,Session>();
     const base="/folder-projects";
     app.use(base,(req,res,next)=>{
         const token=req.headers.authorization?.replace(/^Bearer\s+/i,"")??req.query.token;
-        if(config.requireNetworkToken||!isLocalConnection(req)||typeof token!=="string"||!config.token||token!==config.token||
-            req.headers["x-forwarded-for"]||req.headers.forwarded){
-            res.status(403).json({ok:false,code:"FOLDER_LOCAL_ONLY",error:"Folder projects require the authenticated local Backend."});return;
+        // The managed desktop proxy preserves the actual loopback peer and
+        // original Host, and privately attests requests with no incoming proxy
+        // headers. All other forwarded requests remain ineligible, even with a token.
+        const forwarded=Object.keys(req.headers).filter(name=>name==="forwarded"||name.startsWith("x-forwarded-")||name==="via");
+        const proof=req.headers["x-ic-folder-local-proof"];
+        const trustedProxy=!!localProxyProof&&proof===localProxyProof&&forwarded.length===1&&forwarded[0]==="x-forwarded-for"&&
+            ["127.0.0.1","::1","::ffff:127.0.0.1"].includes(String(req.headers["x-forwarded-for"]??""));
+        const reason=!isLocalConnection(req)?"non_local_source":
+            (forwarded.length||proof!==undefined)&&!trustedProxy?"untrusted_proxy":
+            config.requireNetworkToken?"deployment_restricted":
+            typeof token!=="string"||!config.token||token!==config.token?"authentication_required":null;
+        if(reason){
+            res.status(403).json({ok:false,code:"FOLDER_LOCAL_ONLY",reason,error:"Folder projects require an authenticated direct local request or the trusted desktop Backend proxy."});return;
         }
         res.setHeader("Cache-Control","no-store");res.setHeader("X-Content-Type-Options","nosniff");next();
     });

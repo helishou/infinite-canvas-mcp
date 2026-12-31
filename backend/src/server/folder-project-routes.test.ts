@@ -72,3 +72,16 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");
     assert.equal(fs.readFileSync(path.join(root,asset.file),"utf8"),"dummy video");
 });
+
+
+test("strict deployed mode continues to reject folder operations, including authenticated direct and managed proxy requests",async t=>{
+    const app=express();app.use(express.json());
+    registerFolderProjectRoutes(app,{token:"test",requireNetworkToken:true},undefined,undefined,"test-private-proof");
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects/open";
+    for(const headers of [{},{"x-forwarded-for":"127.0.0.1","x-ic-folder-local-proof":"test-private-proof"}]){
+        const r=await fetch(url,{method:"POST",headers:{authorization:"Bearer test","content-type":"application/json",...headers} as Record<string,string>,body:"{}"});
+        assert.equal(r.status,403);assert.equal((await r.json()).reason,"deployment_restricted");
+    }
+});
