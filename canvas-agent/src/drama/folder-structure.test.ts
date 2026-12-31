@@ -205,3 +205,27 @@ test("same-scene Move Clip explicitly rewrites adjacency, preserves shot order/o
     assert.equal((scene.clipLineage as any[])[0].selection.takeId,f.take.id);
     assert.equal(applyFolderMoveClip(f.root,plan).status,"already-applied");
 });
+
+test("reviewed one-line split preserves the full original, selection lineage and both cut markers",t=>{
+    const f=fixture(t),scene=JSON.parse(f.read(f.scenePath)),dialogues=[{speaker:"李",text:"你看，麦子熟了。"}];
+    Object.assign(scene.shots[2],{dialogues,duration_frames:96,legacyShotId:"before"});
+    f.write(f.scenePath,json(scene));
+    f.write(f.base+"/prompts/other.md","<d>[Chinese] 你看，麦子熟了。</d>");
+    const prompt="<!-- canvas:structured-prompt:v1 -->\n"+JSON.stringify({header:"Field",footer:"Wind.",
+        shots:[{shotId:"sa",text:"Turn."},{shotId:"sb",text:"Reaction."}],
+        crossShotDialogue:[{utteranceId:"u",speaker:"李",sourceText:dialogues[0].text,
+            parts:[{shotId:"sa",range:[0,3]},{shotId:"sb",range:[3,8],offscreen:true}]}]});
+    const r={episodeId:"e",clipId:"other",newClipId:"next",shotId:"s3",firstShotId:"sa",secondShotId:"sb",
+        firstShot:{id:"sa",duration:2,characters:[],dialogues},secondShot:{id:"sb",duration:2,characters:[]},
+        splitDialogue:true as const,reviewAcknowledged:true as const,prompt};
+    assert.throws(()=>previewFolderSplitShot(f.root,{...r,prompt:prompt.replace("麦子","稻子")}),/original/);
+    assert.throws(()=>previewFolderSplitShot(f.root,{...r,prompt:prompt.replace("[0,3]","[0,2]")}),/original/);
+    const plan=previewFolderSplitShot(f.root,r);
+    assert.equal(applyFolderSplitShot(f.root,plan).status,"applied");
+    assert.equal(applyFolderSplitShot(f.root,plan).status,"already-applied");
+    const project=readFolderProject(f.root),ep=project.episodes.e;
+    assert.deepEqual(ep.sceneRecords.sc.shots.at(-2)?.dialogues,dialogues);
+    assert.equal(ep.selections.next,undefined);
+    assert.equal(f.read("media/videos/other.mp4"),"other video");
+    assert.equal(folderClipInput(project,"e","next").compiledPrompt.match(/<scenetrans>/g)?.length,2);
+});

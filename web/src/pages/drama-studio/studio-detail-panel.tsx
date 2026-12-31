@@ -1,3 +1,5 @@
+import {parseFolderPrompt} from "@basketikun/canvas-agent/drama/folder-prompt-timing";
+import {ClipSpeechEditor} from "./clip-speech-editor";
 import {resolveDirectingRules,type DirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
 import {auditStoryboardRhythm} from "@basketikun/canvas-agent/drama/folder-rhythm-audit";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -2702,6 +2704,18 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         else if (kind === "error") message.error(text);
         else message.success(text);
     };
+    const speechProject = useStudioProjectSource();
+    const speechEpisode = speechProject.kind === "folder" ? speechProject.folder.snapshot?.episodes[ep.id] : undefined;
+    const speechCounts = useMemo(() => {
+        const counts = new Map<string, number>();
+        for (const [id, text] of Object.entries(speechEpisode?.prompts ?? {})) {
+            try {
+                const n = parseFolderPrompt(text)?.crossShotDialogue?.filter(line => line.parts.length > 1).length;
+                if (n) counts.set(id, n);
+            } catch { /* The prompt editor reports malformed source without disabling the board. */ }
+        }
+        return counts;
+    }, [speechEpisode]);
     const config = useConfigStore((state) => state.config);
     const videoModelOptions = useMemo(() => selectableModelsByCapability(config, "video"), [config]);
     const modelLabel = (value: string) => modelOptionLabel(config, value || config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL).replace(/（[^）]*）$/, "");
@@ -4636,6 +4650,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     <span className="truncate">{videoBusy && c.state.tone === "busy" ? videoBusyLabel : c.videoInputOutdated && c.videoUrl ? "输入有变化" : compactStateLabel(c.state.label)}</span>
                                 </span>
                             </Tooltip>
+                            {speechCounts.has(c.id) && <span className="truncate text-muted-foreground">{t("clipSpeech.title",{n:speechCounts.get(c.id)})}</span>}
                             <span className="shrink-0 whitespace-nowrap text-muted-foreground">{c.shots.length} 镜{(() => {
                                 // 影策「N 镜 · 上限 15s」：上限取本段实际出片模型能力（/settings/ai-config 真值），无声明时退回 mode。
                                 const cap = modelMaxVideoSeconds(modelVideoCapabilitiesOf(config, segmentVideoModels[c.id] || config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL));
@@ -5546,6 +5561,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 {!c.prompt ? <p className="text-[11px] text-muted-foreground" data-studio-seg-prompt-hint>提示词就绪后才能生成视频</p> : null}
                                 {/* 旧的一排「@引用 <图N>」chip 已删（与富编辑器引用条重复）；插入引用统一走引用条与正文 pill。 */}
                                 {/* 影策 segment-dialog.tsx:747「失焦或 ⌘↵ 保存，Esc 放弃」：失焦自动写回，⌘/Ctrl+↵ 立刻保存。 */}
+                                {speechEpisode && draftReady && <ClipSpeechEditor key={c.id} episode={speechEpisode} clipId={c.id} value={editPrompt} onChange={changeEditorPrompt}/>}
                                 <div data-studio-prompt-editor-wrap>
                                 <RichPromptEditor
                                     key={c.id}

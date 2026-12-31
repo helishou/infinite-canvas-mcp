@@ -21,6 +21,7 @@
         "./drama/folder-source-merge": "./dist/drama/folder-source-merge.js",
         "./drama/directing-rules": "./dist/drama/directing-rules.js",
         "./drama/folder-project": "./dist/drama/folder-project.js",
+        "./drama/folder-prompt-timing": "./dist/drama/folder-prompt-timing.js",
         "./drama/folder-rhythm-audit": "./dist/drama/folder-rhythm-audit.js",
         "./drama/author-timing": "./dist/drama/author-timing.js",
         "./drama/folder-references": "./dist/drama/folder-references.js",

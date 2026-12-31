@@ -3,7 +3,7 @@ import path from "node:path";
 import {createHash} from "node:crypto";
 import {type FolderProject,type FolderClip,folderBoundarySchema,folderShotSchema,readFolderProject,hashFolderFile} from "./folder-project.js";
 import {readFolderHistory,folderClipInput} from "./folder-execution.js";
-import {renderFolderPromptTiming} from "./folder-prompt-timing.js";
+import {parseFolderPrompt,renderFolderPromptTiming,resolveFolderSpeech} from "./folder-prompt-timing.js";
 import {canonicalProduction} from "./production-canonical.js";
 import {applyFolderStructuralTransaction,type FolderStructuralTransaction,type FolderStructuralChange} from "./folder-transactions.js";
 
@@ -117,7 +117,7 @@ function checkSuccessorDialogue(before:FolderProject,after:FolderProject,request
 export function previewFolderSplitClip(root:string,request:FolderSplitClipRequest):FolderSplitClipPlan{
     const before=readFolderProject(root,{includeSourceFiles:true});
     const split=buildSplit(root,before,request);
-    const overrides=Object.fromEntries(split.changes.map(c=>[c.path,c.after]));
+    const overrides=Object.fromEntries(split.changes.filter(c=>c.after!==null).map(c=>[c.path,c.after as string]));
     const after=readFolderProject(root,{textOverrides:overrides,allowMissingPromptOverrides:split.changes.filter(c=>c.before===null).map(c=>c.path)});
     checkSuccessorDialogue(before,after,request);
     folderClipInput(after,request.episodeId,request.firstClipId);
@@ -150,6 +150,7 @@ export type FolderMoveClipRequest={
 export type FolderSplitShotRequest={
     episodeId:string;clipId:string;shotId:string;firstShotId:string;secondShotId:string;
     firstShot:Record<string,unknown>;secondShot:Record<string,unknown>;
+    splitDialogue?:true;
     newClipId:string;prompt:string;reviewAcknowledged?:true;
 };
 type ExtraStructureRequest=FolderMergeClipsRequest|FolderSplitShotRequest|FolderMoveClipRequest;
@@ -188,9 +189,16 @@ const same=(a:unknown,b:unknown)=>canonicalProduction(a)===canonicalProduction(b
 function checkExtraDialogue(before:FolderProject,after:FolderProject,kind:ExtraStructureKind,request:ExtraStructureRequest){
     const ids=kind==="merge-clips"?[(request as FolderMergeClipsRequest).firstClipId,(request as FolderMergeClipsRequest).secondClipId]:[(request as FolderSplitShotRequest).clipId];
     const original=ids.flatMap(clipId=>exactDialogueBlocks(before,request.episodeId,clipId));
+    if(kind==="split-shot"&&(request as FolderSplitShotRequest).splitDialogue===true){
+        // A reviewed split preserves the original words, not the obsolete
+        // number of speech wrappers. Recompile the successor before commit.
+        const next=exactDialogueBlocks(after,request.episodeId,request.newClipId);
+        if(next.length!==2)throw Error("Expected two speech fragments in the successor");
+        return;
+    }
     if(original.length&&!same(original,exactDialogueBlocks(after,request.episodeId,request.newClipId)))throw Error("Successor dialogue blocks must preserve exact original <d> blocks and order");
 }
-// Only genuinely silent shots have a lossless generic split. Arbitrary
+// Generic splits remain silent. Explicit one-line speech has its own checks. Arbitrary
 // passthrough fields can contain time-coded utterance/continuity contracts:
 // reject unsupported fields rather than guessing/plausibly corrupting them.
 const splitShotTextKeys=new Set(["visual","action","description","camera","shotSize","cameraMovement","framing","composition","lighting","notes"]);
@@ -209,7 +217,34 @@ function splitShotRecords(project:FolderProject,episodeId:string,scene:any,clip:
     const first=folderShotSchema.parse(r.firstShot),second=folderShotSchema.parse(r.secondShot);
     if(first.id!==r.firstShotId||second.id!==r.secondShotId)throw Error("Explicit shot IDs disagree with authored records");
     if(Math.abs(first.duration+second.duration-source.duration)>1e-8)throw Error("Split shot duration must equal the original");
+    const speaking=r.splitDialogue===true;
+    if(speaking){
+        const prompt=parseFolderPrompt(r.prompt),lines=prompt?.crossShotDialogue;
+        const row=source.dialogues?.[0],line=lines?.[0];
+        if(clip.shotIds.length!==1||!Array.isArray(source.dialogues)||source.dialogues.length!==1||
+            !row?.speaker||!row?.text||!prompt||!line||lines?.length!==1||line.parts.length!==2||
+            line.speaker!==row.speaker||line.sourceText!==row.text||
+            (row.speakerSubjectId&&row.speakerSubjectId!==line.speakerSubjectId)||
+            (row.utteranceId&&row.utteranceId!==line.utteranceId)||
+            !same(first.dialogues,source.dialogues)||(second.dialogues!==undefined&&!(Array.isArray(second.dialogues)&&second.dialogues.length===0)))
+            throw Error("Spoken split needs one exact original speaker and line on the opening shot and two explicit fragments");
+        const blocks=exactDialogueBlocks(project,episodeId,clip.id);
+        const match=blocks[0]?.match(/^<d>\[([^\]]+)\] ?([\s\S]*)<\/d>$/u);
+        if(blocks.length!==1||!match||match[1]!==line.language||match[2]!==row.text)
+            throw Error("Original spoken prompt does not exactly match formal dialogue");
+        resolveFolderSpeech(prompt,[first,second],0);
+    }
     for(const field of new Set([...Object.keys(source),...Object.keys(first),...Object.keys(second)])){
+        if(speaking&&field==="dialogues")continue;
+        if(speaking&&field==="camera"&&source.camera&&typeof source.camera==="object"&&
+            same(source.camera,first.camera)&&same(source.camera,second.camera))continue;
+        if(speaking&&["source_scene_id","scene_id","timeline_id","sourceQuote","subject_usages"].includes(field)){
+            if(!same(source[field],first[field])||!same(source[field],second[field]))throw Error("Changed shot context: "+field);
+            continue;
+        }
+        // Retain superseded migration projections in sourceShot lineage only.
+        if(speaking&&["duration_frames","videoPrompt","legacyShotId","story_order","title"].includes(field)
+            &&first[field]===undefined&&second[field]===undefined)continue;
         if(splitShotDialogueKeys.has(field)){
             if(!empty(source[field])||!empty(first[field])||!empty(second[field])||!same(source[field],first[field])||!same(source[field],second[field]))
                 throw Error("Split shot with dialogue or timed utterances needs a dedicated lossless authoring path: "+field);
@@ -303,7 +338,7 @@ function buildExtra(root:string,project:FolderProject,kind:ExtraStructureKind,re
         replacementShots=scene.shots.flatMap(s=>s.id===r.shotId?[split.first,split.second]:[s]);
         const pictureOrder=clip.pictureOrder?.map(slot=>({...slot,shotIds:substitute(slot.shotIds)}));
         successor={id:r.newClipId,shotIds:substitute(clip.shotIds),...(clip.cast?{cast:clip.cast}:{}),...(pictureOrder?{pictureOrder}:{})};
-        reviewRequired.push("Review explicit silent-shot split and authored visual/action semantics");
+        reviewRequired.push(r.splitDialogue===true?"Review speech cut, speaker visibility and both authored shots":"Review explicit silent-shot split and authored visual/action semantics");
     }
     const IDs=old.map(c=>c.id);
     for(const clip of old){
@@ -336,7 +371,7 @@ function buildExtra(root:string,project:FolderProject,kind:ExtraStructureKind,re
 function previewExtra(root:string,kind:ExtraStructureKind,request:ExtraStructureRequest):ExtraStructurePlan{
     const before=readFolderProject(root,{includeSourceFiles:true});
     const split=buildExtra(root,before,kind,request);
-    const after=readFolderProject(root,{textOverrides:Object.fromEntries(split.changes.map(c=>[c.path,c.after])),allowMissingPromptOverrides:split.changes.filter(c=>c.before===null).map(c=>c.path)});
+    const after=readFolderProject(root,{textOverrides:Object.fromEntries(split.changes.filter(c=>c.after!==null).map(c=>[c.path,c.after as string])),allowMissingPromptOverrides:split.changes.filter(c=>c.before===null).map(c=>c.path)});
     checkExtraDialogue(before,after,kind,request);
     folderClipInput(after,request.episodeId,request.newClipId);
     const data={version:1 as const,kind,projectId:before.project.id,inputs:before.inputHashes,postHashes:after.inputHashes,...split,mediaSubmitted:false as const};
@@ -361,3 +396,79 @@ export const applyFolderSplitShot=(root:string,plan:FolderSplitShotPlan)=>applyE
 
 export const previewFolderMoveClip=(root:string,request:FolderMoveClipRequest)=>previewExtra(root,"move-clip",request) as FolderMoveClipPlan;
 export const applyFolderMoveClip=(root:string,plan:FolderMoveClipPlan)=>applyExtra(root,plan,"move-clip");
+
+/** Formal retirement: remove a Clip from the production graph, record its
+ * lineage (source bytes, history, selection) in the scene, and delete the
+ * prompt file inside the same structural transaction. Retired bytes stay
+ * recoverable from the transaction's before-snapshot history objects. */
+export type FolderRetireClipRequest={
+    episodeId:string;clipId:string;reason:string;replacementIds?:string[];
+    reviewAcknowledged?:true;
+};
+export type FolderRetireClipPlan=FolderStructuralTransaction&{version:1;kind:"retire-clip";request:FolderRetireClipRequest;lineageHash:string;reviewRequired:string[];mediaSubmitted:false};
+function buildRetire(root:string,project:FolderProject,request:FolderRetireClipRequest,allowPublished=false){
+    if(!request||![request.episodeId,request.clipId].every(id)||typeof request.reason!=="string"||!request.reason.trim()||
+        (request.replacementIds!==undefined&&(!Array.isArray(request.replacementIds)||request.replacementIds.some(x=>!id(x)))))
+        throw Error("Retire requires stable IDs and an explicit reason");
+    const r={episodeId:request.episodeId,clipId:request.clipId,reason:request.reason,
+        ...(request.replacementIds?.length?{replacementIds:[...request.replacementIds]}:{}),
+        ...(request.reviewAcknowledged===true?{reviewAcknowledged:true as const}:{})};
+    const ep=project.episodes[r.episodeId];
+    if(!ep)throw Error("Unknown folder episode");
+    const scene=Object.values(ep.sceneRecords).find(s=>s.clips.some(clip=>clip.id===r.clipId)),clip=scene?.clips.find(c=>c.id===r.clipId);
+    if(!scene||!clip)throw Error("Unknown folder Clip");
+    if(!project.sourceFiles)throw Error("Full authoring bytes required");
+    const reviewRequired:string[]=[];
+    const history=readFolderHistory(project,r.episodeId,r.clipId);
+    if(history.attempts.some(attempt=>!history.takes.some(take=>take.attemptId===attempt.id)))throw Error("Original Clip has an unresolved attempt; reconcile before retiring");
+    for(const take of history.takes)if(hashFolderFile(root,take.file)!==take.sha256)throw Error("Historical Take bytes changed: "+take.id);
+    const base="episodes/"+r.episodeId,scenePath=base+"/scenes/"+scene.id+".json",episodePath=base+"/episode.json",selectionPath=base+"/selections.json";
+    const promptPath=base+"/prompts/"+r.clipId+".md";
+    const selected=ep.selections[r.clipId];
+    if(selected)reviewRequired.push("Retired Clip has a formal selection; it is removed and preserved inside the lineage row");
+    if(scene.clips.length===1)reviewRequired.push("Retiring the only Clip of this scene leaves an empty formal scene");
+    const rawScene=JSON.parse(project.sourceFiles[scenePath]),rawEpisode=JSON.parse(project.sourceFiles[episodePath]),rawSelections=JSON.parse(project.sourceFiles[selectionPath]);
+    const prior=rawScene.clipLineage??[];
+    if(!Array.isArray(prior)||prior.some((row:any)=>row?.sourceClip?.id===r.clipId))throw Error("Clip has already been retired");
+    const lineage={
+        version:1,kind:"retire-clip",projectId:project.project.id,episodeId:r.episodeId,sceneId:scene.id,
+        sourceClip:clip,sourcePrompt:{path:promptPath,sha256:project.inputHashes[promptPath]},
+        sourceShots:clip.shotIds.map(sid=>scene.shots.find(s=>s.id===sid)).filter(Boolean),
+        ...(selected?{selection:{...selected,sha256:project.inputHashes[selected.file]}}:{}),
+        historyDigest:digest(history),attemptIds:history.attempts.map(a=>a.id),
+        takes:history.takes.map(t=>({id:t.id,file:t.file,sha256:t.sha256})),
+        reason:r.reason,...(r.replacementIds?.length?{replacementIds:[...r.replacementIds]}:{})
+    };
+    rawScene.clipLineage=[...prior,lineage];
+    rawScene.clips=scene.clips.filter(c=>c.id!==r.clipId);
+    rawScene.shots=scene.shots.filter(s=>!clip.shotIds.includes(s.id));
+    rawEpisode.boundaries=(ep.boundaries??[]).filter(b=>b.from!==r.clipId&&b.to!==r.clipId);
+    let selectionChanged=false;
+    if(Object.hasOwn(rawSelections,r.clipId)){delete rawSelections[r.clipId];selectionChanged=true;}
+    const changes:FolderStructuralChange[]=[
+        ...(selectionChanged?[{path:selectionPath,before:project.sourceFiles[selectionPath],after:encode(rawSelections)}]:[]),
+        {path:episodePath,before:project.sourceFiles[episodePath],after:encode(rawEpisode)},
+        {path:scenePath,before:project.sourceFiles[scenePath],after:encode(rawScene)},
+        {path:promptPath,before:project.sourceFiles[promptPath],after:null,reason:r.reason,...(r.replacementIds?.length?{replacementIds:[...r.replacementIds]}:{})},
+    ];
+    return {changes,lineageHash:digest(lineage),reviewRequired,request:r};
+}
+export function previewFolderRetireClip(root:string,request:FolderRetireClipRequest):FolderRetireClipPlan{
+    const before=readFolderProject(root,{includeSourceFiles:true});
+    const retire=buildRetire(root,before,request);
+    const after=readFolderProject(root,{textOverrides:Object.fromEntries(retire.changes.filter(c=>c.after!==null).map(c=>[c.path,c.after as string]))});
+    if(Object.hasOwn(after.episodes[request.episodeId].prompts,request.clipId))throw Error("Retired Clip is still referenced by the poststate");
+    const data={version:1 as const,kind:"retire-clip" as const,projectId:before.project.id,inputs:before.inputHashes,postHashes:after.inputHashes,...retire,mediaSubmitted:false as const};
+    return {...data,id:digest(data)};
+}
+export function applyFolderRetireClip(root:string,plan:FolderRetireClipPlan){
+    if(!plan||plan.version!==1||plan.kind!=="retire-clip")throw Error("Invalid retire Clip plan");
+    const {id,...payload}=plan;
+    if(digest(payload)!==id)throw Error("Retire Clip plan digest mismatch");
+    return applyFolderStructuralTransaction(root,plan,(before,after,replayOrResume)=>{
+        const retire=buildRetire(root,before,plan.request,replayOrResume);
+        if(canonicalProduction(retire.changes)!==canonicalProduction(plan.changes)||retire.lineageHash!==plan.lineageHash)throw Error("Retire preview no longer matches original identity or history");
+        if(retire.reviewRequired.length&&plan.request.reviewAcknowledged!==true)throw Error("Structural review required; preview again with explicit reviewAcknowledged:true");
+        if(Object.hasOwn(after.episodes[plan.request.episodeId].prompts,plan.request.clipId))throw Error("Retired Clip is still referenced by the poststate");
+    });
+}

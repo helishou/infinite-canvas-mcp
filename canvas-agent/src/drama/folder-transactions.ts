@@ -427,10 +427,14 @@ export function checkpointFolderEditSnapshot(root:string,project:FolderProject,o
     });
 }
 
-/** Narrow structural extension: publish new prompt files and change existing
- * sources, without deleting retired source/media. The caller must regenerate
- * its reviewed, domain-specific operation from the virtual prestate. */
-export type FolderStructuralChange={path:string;before:string|null;after:string};
+/** Narrow structural extension: publish new prompt files, change existing
+ * sources, and retire (delete) sources whose lineage is recorded in the same
+ * transaction. `after === null` means the file is removed by this transaction;
+ * the caller must remove every formal reference (Clip entries, selections,
+ * boundaries) in the same plan and record a lineage row naming the retired
+ * prompt path and its exact prior bytes. Retired content stays recoverable
+ * through the before-snapshot's content-addressed history objects. */
+export type FolderStructuralChange={path:string;before:string|null;after:string|null;reason?:string;replacementIds?:string[]};
 export type FolderStructuralTransaction={
     id:string;projectId:string;inputs:Record<string,string>;postHashes:Record<string,string>;
     changes:FolderStructuralChange[];
@@ -454,11 +458,43 @@ function structuralCurrentHash(root:string,change:FolderStructuralChange){
     if(!stat.isFile()||stat.isSymbolicLink())throw Error("Unsafe structural source");
     return hashFolderFile(root,change.path);
 }
+/** A retired prompt is legitimate only when the poststate scene graph records
+ * its lineage: the exact retired path with the exact retired bytes. This is
+ * the same evidence diffFolderEditSnapshot uses to classify a missing prompt
+ * as "retired-historical" instead of an unexplained loss. */
+function verifyRetireLineage(after:FolderProject,change:FolderStructuralChange){
+    if(change.after!==null||change.before===null)return;
+    const retiredBytes=change.before;
+    const parts=change.path.split("/");
+    if(parts.length!==4||parts[0]!=="episodes")throw Error("Retired source must be an episode prompt");
+    const episodeId=parts[1],episode=after.episodes[episodeId];
+    if(!episode)throw Error("Retired source episode is absent from the poststate");
+    const rows:string[]=[];
+    for(const scene of Object.values(episode.sceneRecords)){
+        if(Array.isArray(scene.clipLineage))for(const row of scene.clipLineage)rows.push(JSON.stringify(row));
+    }
+    const match=rows.some(row=>{
+        try{
+            const parsed=JSON.parse(row);
+            const sp=parsed?.sourcePrompt;
+            if(sp?.path!==change.path||sp?.sha256!==sha(retiredBytes))return false;
+            if(change.reason&&parsed.reason!==change.reason)return false;
+            if(change.replacementIds?.length){
+                const ids=new Set((parsed.successors??[]).map((s:{id:string})=>s.id).concat(parsed.replacementIds??[]));
+                if(!change.replacementIds.every(rid=>ids.has(rid)))return false;
+            }
+            return true;
+        }catch{return false;}
+    });
+    if(!match)throw Error("Retired prompt has no matching lineage row naming its exact bytes: "+change.path);
+}
 function publishStructuralPrompt(root:string,change:FolderStructuralChange){
+    const content=change.after;
+    if(typeof content!=="string")throw Error("Structural prompt publication requires authored bytes");
     const target=structuralDestination(root,change.path,true),dir=path.dirname(target);
     const temp=path.join(dir,"."+randomUUID()+".tmp"),fd=fs.openSync(temp,"wx",0o600);
     try{
-        try{fs.writeFileSync(fd,change.after,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+        try{fs.writeFileSync(fd,content,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
         if(structuralDestination(root,change.path,true)!==target)throw Error("Structural destination changed");
         fs.linkSync(temp,target);fsyncDirectory(dir);
     }finally{fs.unlinkSync(temp);}
@@ -470,27 +506,37 @@ export function applyFolderStructuralTransaction(root:string,transaction:FolderS
         const pending=pendingFolderJournals(root).filter(p=>p!==id);
         if(pending.length)throw Error("Another unfinished folder transaction exists");
         const dir=checkedTransactionDir(root),file=journalPath(root,id),existing=readJournal(root,id);
-        const manifest=changes.map(change=>({path:change.path,beforeSha256:change.before===null?null:sha(change.before),afterSha256:sha(change.after)}));
+        const manifest=changes.map(change=>({path:change.path,beforeSha256:change.before===null?null:sha(change.before),afterSha256:change.after===null?null:sha(change.after)}));
         const expectedJournal={version:1,kind:"structural",planId:id,projectId:transaction.projectId,changes:manifest};
         if(existing&&(canonicalProduction({...existing,completed:undefined,createdAt:undefined})!==canonicalProduction(expectedJournal)||
             new Set(existing.completed).size!==existing.completed.length||existing.completed.some(p=>!changes.some(c=>c.path===p))))throw Error("Structural journal mismatch");
         if(new Set(changes.map(c=>c.path.toLowerCase())).size!==changes.length)throw Error("Duplicate structural source path");
-        const oldOverrides:Record<string,string>={},nextOverrides:Record<string,string>={},created:string[]=[];
+        const oldOverrides:Record<string,string>={},nextOverrides:Record<string,string>={},created:string[]=[],retired:string[]=[];
         for(const change of changes){
-            if(change.before!==null){
+            if(change.after===null){
+                // Formal retirement: the exact prior bytes must be pinned, the
+                // poststate must not reference the file, and a lineage row must
+                // name it. Retired paths are excluded from poststate overrides.
+                if(change.before===null||!hex(sha(change.before))||inputs[change.path]!==sha(change.before))throw Error("Invalid structural retirement digest");
+                if(Object.hasOwn(postHashes,change.path))throw Error("Retired source must be absent from the poststate");
+                if(!change.reason&&!change.replacementIds?.length)throw Error("Retirement requires a reason or replacement ids");
+                oldOverrides[change.path]=change.before;
+                retired.push(change.path);
+            }else if(change.before!==null){
                 if(inputs[change.path]!==sha(change.before)||postHashes[change.path]!==sha(change.after))throw Error("Invalid structural pre/post digest");
                 oldOverrides[change.path]=change.before;
             }else{
                 if(Object.hasOwn(inputs,change.path)||postHashes[change.path]!==sha(change.after))throw Error("Invalid new prompt digest");
                 created.push(change.path);
             }
-            nextOverrides[change.path]=change.after;
+            if(change.after!==null)nextOverrides[change.path]=change.after;
         }
-        const allDone=changes.every(change=>structuralCurrentHash(root,change)===sha(change.after));
+        const afterHashOf=(change:FolderStructuralChange)=>change.after===null?null:sha(change.after);
+        const allDone=changes.every(change=>structuralCurrentHash(root,change)===afterHashOf(change));
         for(const change of changes){
-            const actual=structuralCurrentHash(root,change),prior=change.before===null?null:sha(change.before);
-            if(actual!==prior&&(!(existing||allDone)||actual!==sha(change.after)))throw new FolderEditConflict([change.path]);
-            if(existing?.completed.includes(change.path)&&actual!==sha(change.after))throw new FolderEditConflict([change.path]);
+            const actual=structuralCurrentHash(root,change),prior=change.before===null?null:sha(change.before),afterHash=afterHashOf(change);
+            if(actual!==prior&&(!(existing||allDone)||actual!==afterHash))throw new FolderEditConflict([change.path]);
+            if(existing?.completed.includes(change.path)&&actual!==afterHash)throw new FolderEditConflict([change.path]);
         }
         const before=readFolderProject(root,{includeSourceFiles:true,structuralRecoveryId:id,textOverrides:oldOverrides});
         // Read consumed old source dependencies even when retired by the final graph.
@@ -500,6 +546,7 @@ export function applyFolderStructuralTransaction(root:string,transaction:FolderS
         const affected=mismatches(after.inputHashes,postHashes);
         if(affected.length)throw new FolderEditConflict(affected);
         if(before.project.id!==transaction.projectId||after.project.id!==transaction.projectId)throw Error("Structural project identity mismatch");
+        for(const change of changes)verifyRetireLineage(after,change);
         validate(before,after,!!existing||allDone);
         if(allDone&&!existing)return {planId:id,status:"already-applied" as const,writes:0,mediaSubmitted:false as const};
         let journal={...expectedJournal,completed:existing?.completed??[],createdAt:existing?.createdAt??new Date().toISOString()};
@@ -508,10 +555,16 @@ export function applyFolderStructuralTransaction(root:string,transaction:FolderS
         // New sources first; retire the old formal selection before activating
         // its successor scene. Recovery uses the same saved plan if interrupted.
         for(const change of changes){
-            const actual=structuralCurrentHash(root,change),afterHash=sha(change.after);
+            const actual=structuralCurrentHash(root,change),afterHash=afterHashOf(change);
             if(actual!==afterHash){
                 if(actual!==(change.before===null?null:sha(change.before)))throw new FolderEditConflict([change.path]);
-                if(change.before===null)publishStructuralPrompt(root,change);
+                if(change.after===null){
+                    const destination=resolveFolderPath(root,change.path);
+                    const stat=fs.lstatSync(destination);
+                    if(!stat.isFile()||stat.isSymbolicLink())throw Error("Unsafe retirement target");
+                    fs.unlinkSync(destination);fsyncDirectory(path.dirname(destination));
+                }
+                else if(change.before===null)publishStructuralPrompt(root,change);
                 else replaceFolderSource(root,{path:change.path,beforeSha256:sha(change.before),after:change.after});
                 writes++;
             }

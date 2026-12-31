@@ -265,7 +265,7 @@ export function diffFolderEditSnapshot(root:string,snapshotId:string){
                         if(!current.has(file)&&!unsafe.has(file))readPath(file);
                     }
                     for(const value of Array.isArray(scene.clipLineage)?scene.clipLineage:[]){
-                        if(!value||typeof value!=="object"||!["split-clip","merge-clips","split-shot","move-clip"].includes(value.kind)||value.projectId!==snapshot.projectId||value.episodeId!==episodeId||value.sceneId!==scene.id||!stableId(value.sourceClip?.id))continue;
+                        if(!value||typeof value!=="object"||!["split-clip","merge-clips","split-shot","move-clip","retire-clip"].includes(value.kind)||value.projectId!==snapshot.projectId||value.episodeId!==episodeId||value.sceneId!==scene.id||!stableId(value.sourceClip?.id))continue;
                         const file=base+"/prompts/"+value.sourceClip.id+".md";
                         if(value.sourcePrompt?.path===file&&snapshot.files[file]===value.sourcePrompt?.sha256&&current.get(file)===value.sourcePrompt.sha256)retired.add(file);
                     }

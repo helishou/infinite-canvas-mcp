@@ -7,6 +7,7 @@ import {once} from "node:events";
 import {createServer} from "vite";
 import {chromium} from "playwright";
 import {initFolderProject} from "../../canvas-agent/dist/drama/folder-project.js";
+const speechCheck=process.argv.includes("--speech");
 const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-browser-")),root=path.join(tmp,"show");
 initFolderProject(root,{id:"browser-test",title:"文件工程实测"});
 const put=(relative,value)=>{const f=path.join(root,relative);fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,typeof value==="string"?value:JSON.stringify(value,null,2)+"\n");};
@@ -17,6 +18,10 @@ put("assets/characters/hero/asset.json",{id:"hero",kind:"character",name:"主角
 fs.writeFileSync(path.join(root,"assets/characters/hero/a.png"),Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==","base64"));
 fs.copyFileSync(path.join(root,"assets/characters/hero/a.png"),path.join(root,"assets/characters/hero/b.png"));
 put(base+"/episode.json",{id:"ep",title:"第六集",scenes:["sc"],fps_num:24,fps_den:1});put(base+"/script.md","原文");put(file,scene);put(prompt,"{{character:hero.identity}} 原正文");put(base+"/selections.json",{});
+if(speechCheck){
+delete scene.shots[0].dialogues;delete scene.shots[0].subtitleUtterances;delete scene.shots[0].utterance_refs;
+put(file,scene);put(prompt,"<!-- canvas:structured-prompt:v1 -->\n"+JSON.stringify({header:"{{character:hero.identity}}",shots:[{shotId:"sa",text:"Actor"},{shotId:"sb",text:"Reaction"}],footer:"Wind",crossShotDialogue:[{utteranceId:"u",speaker:"主角",sourceText:"你好",parts:[{shotId:"sa",text:"你"},{shotId:"sb",text:"好"}]}]}));put(base+"/selections.json",{});
+}
 const backend=spawn(process.execPath,["--import","tsx","--input-type=module","-e",`
 import express from "express";
 import {registerFolderProjectRoutes} from "./src/server/folder-project-routes.ts";
@@ -31,9 +36,9 @@ const app=express();app.use(express.json());
 app.use((req,res,next)=>{res.setHeader("Access-Control-Allow-Origin",req.headers.origin||"*");res.setHeader("Access-Control-Allow-Headers","Content-Type");res.setHeader("Access-Control-Allow-Methods","GET,POST,OPTIONS");if(req.method==="OPTIONS")return res.sendStatus(204);next()});
 const engine=express();engine.use(express.json({limit:"2mb"}));
 const rev="v1:"+"a".repeat(64),mp4=Buffer.from(process.env.FOLDER_TEST_VIDEO,"base64");
-let sent=0;
+let sent=0;let wire="";app.get("/fixture-wire",(_,res)=>res.json({wire,sent}));
 engine.get("/v1/models/:name",(req,res)=>res.json({id:"fixed",capability:"video",workflow_revision:rev,execution_only:{allowed:true,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:[1],field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}}));
-engine.post("/v1/videos/pinned",(req,res)=>{sent++;res.status(202).json({id:"job-"+sent,workflow_revision:rev});});
+engine.post("/v1/videos/pinned",(req,res)=>{sent++;wire=req.body.prompt;res.status(202).json({id:"job-"+sent,workflow_revision:rev});});
 engine.get("/v1/videos/:id",(req,res)=>res.json({id:req.params.id,status:"succeeded",progress:1,media:[{url:engineUrl+"/output.webm",mime_type:"video/webm",filename:"output.webm"}]}));
 engine.get("/output.webm",(req,res)=>res.type("video/webm").send(mp4));
 const eng=engine.listen(0,"127.0.0.1");await once(eng,"listening");const engineUrl="http://127.0.0.1:"+eng.address().port;
@@ -50,13 +55,52 @@ const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().p
 let server,browser;
 try{
     const port=await new Promise((resolve,reject)=>{backend.stdout.on("data",b=>{const m=String(b).match(/PORT:(\d+)/);if(m)resolve(m[1]);});backend.once("exit",code=>reject(Error("Backend exited "+code)));});
-    server=await createServer({root:path.resolve(import.meta.dirname,".."),server:{port:0,host:"127.0.0.1",hmr:false},optimizeDeps:{entries:["tests/folder-project.html"]}});await server.listen();
+    server=await createServer({root:path.resolve(import.meta.dirname,".."),server:{port:0,host:"127.0.0.1",hmr:false},optimizeDeps:{entries:[speechCheck?"tests/studio-refresh.html":"tests/folder-project.html"]}});await server.listen();
     const origin="http://127.0.0.1:"+server.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
     const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
     page.on("pageerror",e=>errors.push(e.message));
     page.on("console",message=>{if(message.type()==="error"&&message.text().includes("Encountered two children with the same key"))errors.push(message.text());});
     await page.addInitScript(({url,root})=>{sessionStorage.setItem("backend-connection",JSON.stringify({url,token:"fixture"}));localStorage.setItem("folder-project:recent",root);},{url:"http://127.0.0.1:"+port,root});
+    if(speechCheck){
+    const url=origin+"/tests/studio-refresh.html?source=folder&dir="+encodeURIComponent(root);
+    page.setDefaultTimeout(15000);
+    try{
+        await page.goto(url);await page.getByText("原镜头A",{exact:true}).first().waitFor();await page.getByText("分镜",{exact:true}).first().click();
+        await page.locator("[data-studio-open-segment-title]").first().click();
+        await page.getByText("视频提示词",{exact:true}).last().click();
+        await page.locator("[data-clip-speech] summary").click();
+        await page.locator("[data-clip-speech] button").first().click();
+        await page.locator("[data-clip-speech] input[type=checkbox]").last().check();
+        await page.getByText("写入提示词草稿",{exact:true}).click();
+        await page.waitForFunction(()=>document.querySelector("[data-studio-seg-prompt-input]")?.textContent.includes("offscreen"));
+
+        await page.getByText("只保存修改",{exact:true}).click();
+        const until=Date.now()+5000;
+        while(!fs.readFileSync(path.join(root,prompt),"utf8").includes("offscreen")&&Date.now()<until)
+            await new Promise(resolve=>setTimeout(resolve,50));
+        const stored=fs.readFileSync(path.join(root,prompt),"utf8");
+        assert.match(stored,/offscreen/);
+        const api="http://127.0.0.1:"+port;
+        const post=async(route,body)=>{
+            const r=await fetch(api+"/folder-projects/"+route,{method:"POST",headers:{authorization:"Bearer fixture","content-type":"application/json"},body:JSON.stringify(body)});
+            const result=await r.json();assert.ok(r.ok,JSON.stringify(result));return result;
+        };
+        const {sessionId}=await post("open",{directory:root});
+        const settings={episodeId:"ep",clipId:"c",size:"864x480",model:"fixture::fixed"};
+        const preview=await post(sessionId+"/preview",settings);
+        await post(sessionId+"/run",{...settings,attemptId:crypto.randomUUID(),expectedHash:preview.inputHash});
+        const deadline=Date.now()+5000;
+        while(!(await (await fetch(api+"/fixture-wire")).json()).sent&&Date.now()<deadline)
+            await new Promise(resolve=>setTimeout(resolve,50));
+        const {wire,sent}=await (await fetch(api+"/fixture-wire")).json();
+        assert.equal(sent,1);assert.equal(wire,preview.input.clip.compiledPrompt);
+        assert.equal(wire.match(/<scenetrans>/g)?.length,2);
+        assert.match(wire,/speaks off screen/);
+        assert.deepEqual(errors,[]);
+        console.log("PASS Studio cross-shot edit");
+    }catch(e){console.log(errors, (await page.locator("body").innerText()).slice(-900));throw e;}
+    }else{
     const url=origin+"/tests/folder-project.html?theme="+(process.argv.includes("--dark")?"dark":"light");
     await page.goto(url);
     await page.getByRole("button",{name:"打开工程",exact:true}).click();
@@ -270,4 +314,5 @@ try{
     assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,sentBefore);
     assert.deepEqual(errors,[]);
     console.log("PASS opened actual folder, external reload, three-way merge, conflict resolution, draft restoration, exact execution and take selection",process.argv.includes("--dark")?"dark":"light");
+    }
 }finally{await browser?.close();await server?.close();if(backend.exitCode===null){const exited=once(backend,"exit");backend.kill();await exited.catch(()=>{});}fs.rmSync(tmp,{recursive:true,force:true});}

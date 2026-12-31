@@ -14,7 +14,7 @@ import { applyFolderReferenceControl, compareFolderLook, planFolderReferenceCont
 import { previewFolderEditPlan, verifiedFolderEditPlan } from "./folder-edit-plan.js";
 import {scanFolderMediaUsage} from "./folder-media-usage.js";
 import {diffFolderEditSnapshot,listFolderEditSnapshots,previewFolderMissingRestore,applyFolderMissingRestore} from "./folder-edit-history.js";
-import {previewFolderSplitClip,applyFolderSplitClip,previewFolderMergeClips,applyFolderMergeClips,previewFolderSplitShot,applyFolderSplitShot,previewFolderMoveClip,applyFolderMoveClip} from "./folder-structure.js";
+import { previewFolderSplitClip,applyFolderSplitClip,previewFolderMergeClips,applyFolderMergeClips,previewFolderSplitShot,applyFolderSplitShot,previewFolderMoveClip,applyFolderMoveClip,previewFolderRetireClip,applyFolderRetireClip} from "./folder-structure.js";
 
 /** The public plan file is editable, not a trusted authorization token. Only a
  * character/asset default transition derived by the resolver may be applied. */
@@ -114,6 +114,12 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
             allowed("--plan","--edit-only");
             if(flags["--edit-only"]!==true)throw Error("Structural edit requires --edit-only");
             return applyFolderSplitClip(root,JSON.parse(readFileSync(flag("--plan")!,"utf8")));
+        }
+        if(command==="retire-clip-preview"){allowed("--request");return previewFolderRetireClip(root,JSON.parse(readFileSync(flag("--request")!,"utf8")));}
+        if(command==="retire-clip-apply"){
+            allowed("--plan","--edit-only");
+            if(flags["--edit-only"]!==true)throw Error("Structural edit requires --edit-only");
+            return applyFolderRetireClip(root,JSON.parse(readFileSync(flag("--plan")!,"utf8")));
         }
         fail();
     }
