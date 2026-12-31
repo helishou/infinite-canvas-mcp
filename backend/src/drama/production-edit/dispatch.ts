@@ -54,6 +54,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "set_director_scene_environment": return scenes.setSceneEnvironment(draft, op);
         case "split_director_scene": return scenes.splitScene(draft, op);
         case "reorder_director_scenes": return scenes.reorderDirectorScenes(draft, op);
+        case "reorder_director_segments": return segments.reorderDirectorSegments(draft, op);
         case "merge_director_scenes": return scenes.mergeScenes(draft, op);
 
         case "archive_director_scene": return storyboard.archiveScene(draft, op, ctx);

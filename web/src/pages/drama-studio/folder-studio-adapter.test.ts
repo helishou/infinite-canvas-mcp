@@ -1,0 +1,50 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { folderStudioEpisodes, folderStudioAssets, folderStudioProduction, folderStudioClipMedia } from "./folder-studio-adapter";
+import type { FolderSnapshot } from "@/services/folder-project-api";
+
+const snapshot = {
+    sessionId: "s", directory: "F:\\demo", revision: "r",
+    project: { id: "demo", title: "Demo", episodes: ["ep1", "ep2"] },
+    assets: {
+        hero: { id: "hero", name: "主角", kind: "character", defaultLook: "main", looks: { main: { portrait: "p.webp" } } },
+        room: { id: "room", name: "房间", kind: "scene", defaultLook: "main", looks: { main: { main: "r.webp" } } },
+    },
+    episodes: {
+        ep1: {
+            id: "ep1", title: "第一集", scenes: ["sc1"], script: "开场",
+            sceneRecords: { sc1: { id: "sc1", shots: [{ id: "s1", duration: 4, visual: "镜头" }], clips: [{ id: "c1", shotIds: ["s1"] }] } },
+            prompts: { c1: "提示词" }, selections: { c1: { file: "media/videos/a.mp4", sha256: "a".repeat(64) } },
+        },
+        ep2: { id: "ep2", title: "第二集", scenes: [], script: "", sceneRecords: {}, prompts: {}, selections: {} },
+    },
+    references: [], files: [],
+    media: [
+        { file: "assets/characters/hero/p.webp", sha256: "b".repeat(64) },
+        { file: "assets/scenes/room/r.webp", sha256: "c".repeat(64) },
+        { file: "media/videos/a.mp4", sha256: "a".repeat(64) },
+    ],
+} as unknown as FolderSnapshot;
+
+test("folder adapter derives original studio view model from formal files only", () => {
+    const episodes = folderStudioEpisodes(snapshot);
+    assert.equal(episodes.length, 2);
+    assert.equal(episodes[0].no, 1);
+    assert.equal(episodes[0].segmentCount, 1);
+    assert.equal(episodes[0].videoReady, 1);
+    assert.equal(episodes[0].promptReady, 1);
+    assert.equal(episodes[0].canvasId, null);
+    assert.equal(episodes[0].status, "已完成");
+    assert.equal(episodes[1].status, "待生成");
+
+    const assets = folderStudioAssets(snapshot);
+    assert.equal(assets.length, 2);
+    assert.equal(assets[0].title, "主角");
+    assert.equal(assets[0].images?.length, 1);
+
+    const production = folderStudioProduction(snapshot, "ep1");
+    assert.equal(production.draft.shots?.length, 1);
+    assert.equal(production.draft.clipGroups?.length, 1);
+    assert.equal(folderStudioClipMedia(snapshot, "ep1").length, 1);
+    assert.equal(folderStudioClipMedia(snapshot, "ep2").length, 0);
+});

@@ -260,7 +260,7 @@ export function folderAgentsDocument() {
         "- 正式创作文件：`story/`、`assets/characters|scenes|props/<id>/asset.json`、`episodes/<episodeId>/episode.json`、`script.md`、`scenes/*.json`、`prompts/*.md`、`selections.json`、`media/`。",
         "- 直接编辑：剧本、镜头正文、提示词、资产清单与选片记录；普通正文编辑不得改身份字段与显式 `pictureOrder`。",
         "- 批量改绑与多文件修改：先 `canvas edit preview DIR --plan FILE` 预览影响，再 `canvas edit apply DIR --plan FILE --edit-only` 一次提交，最后 `canvas edit verify DIR` 核对回执；造型/场景改绑可用 `canvas refs preview/apply`、`scene-preview/scene-apply`、`compare`、`pin/inherit`。",
-        "- 查询入口：`canvas capabilities DIR`、`canvas project inspect DIR [--episode ID | --asset ID | --issues]`、`canvas project doctor DIR`、`canvas refs explain DIR --episode ID --clip ID`、`canvas refs audit DIR --episode ID`。",
+        "- 查询入口：`canvas capabilities DIR`、`canvas project inspect DIR [--episode ID | --asset ID | --issues]`、`canvas project doctor DIR`、`canvas generate plan DIR --episode ID`、`canvas refs explain DIR --episode ID --clip ID`、`canvas refs audit DIR --episode ID`。",
         "- 校验与边界：编辑后运行 `canvas project doctor DIR` 并按需 `refs audit`；编辑不授权生成，生成、选片与交付是独立显式授权。不要为通过检查而删除历史或清空绑定。",
         "- 编辑后验证：`canvas project validate DIR --offline`，按需再用 `refs audit` / `refs explain` 核对引用来源。",
         "- 生成与交付：编辑不触发生成；显式执行走 `canvas folder preview/batch-preview/batch-run --execution-only`，交付走 `canvas folder handoff`。",

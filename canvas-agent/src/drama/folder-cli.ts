@@ -5,6 +5,7 @@ import { canonicalProduction } from "./production-canonical.js";
 import { folderAssetRelativePath, initFolderProject, readFolderProject, resolveFolderPath, FolderValidationError } from "./folder-project.js";
 import { auditFolderReferences, compileFolderPrompt, folderReferenceUsage, previewFolderLook, previewFolderScene, validateFolderReferences } from "./folder-references.js";
 import { doctorFolderProject } from "./folder-doctor.js";
+import { runFolderGeneratePlan } from "./folder-generate-plan.js";
 import { explainFolderClipReferences, inspectFolderProject } from "./folder-inspect.js";
 import { applyFolderEditPlan, buildFolderEditPlan, FolderEditConflict, verifyFolderEditReceipt } from "./folder-transactions.js";
 import { applyFolderReferenceControl, compareFolderLook, planFolderReferenceControl } from "./folder-reference-control.js";
@@ -78,6 +79,10 @@ export function runFolderCli(position:string[],flags:Record<string,string|boolea
     if(group==="project"&&command==="init"){
         allowed("--title","--id");
         return initFolderProject(root,{title:flag("--title")!,id:flag("--id",false)});
+    }
+    if(group==="generate"&&command==="plan"){
+        allowed("--episode","--clips");
+        return runFolderGeneratePlan(root,flag("--episode")!,flag("--clips",false)?.split(","));
     }
     if(group==="project"&&command==="doctor"){
         allowed();

@@ -8,6 +8,7 @@
 |--|--|
 | Inspect · 查项目/分集归属与范围 | [inspect-project](inspect-project.md) |
 | Doctor · 工程健康检查与处置分类 | `canvas project doctor DIR`（只读） |
+| Incremental Plan · 增量生成清单 | [incremental-generation](incremental-generation.md) |
 | Explain · 解释某段实际 Picture 绑定来源 | `canvas refs explain DIR --episode ID --clip ID` |
 | Compare / Pin / Inherit · 引用对照与显式固定 | `canvas refs compare DIR --asset ID --look ID`、`canvas refs pin/inherit DIR` |
 | Batch Edit · 多文件编辑计划与回执 | [batch-edit](batch-edit.md) |

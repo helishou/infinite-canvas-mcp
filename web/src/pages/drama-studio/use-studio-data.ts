@@ -1,3 +1,5 @@
+import { useStudioProjectSource } from "./studio-project-source";
+import { useFolderStudioData } from "./folder-studio-data";
 import type { SelectedClipProvenanceSummary } from "@basketikun/canvas-agent/drama/clip-freshness";
 import { takePromptEvidence, type TakePromptEvidence } from "./studio-version-clip-videos";
 import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
@@ -805,7 +807,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
     return { clips: out, errorsByTarget, h3Segments, ambiguous, physicalIdCounts: studioPhysicalClipIdCounts(canvas?.nodes) };
 }
 
-export function useStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean; segmentJobs?: readonly Record<string, unknown>[] }) {
+function useDatabaseStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean; segmentJobs?: readonly Record<string, unknown>[] }) {
     const queryClient = useQueryClient();
     const backendUrl = useBackendStore((state) => state.url);
     const connected = useBackendStore((state) => state.connected);
@@ -2039,4 +2041,12 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, saveFinalResource, renameEpisode,
         listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels: fetchStudioClipVideoModels, setSegmentVideoModels: saveStudioClipVideoModels,
     };
+}
+
+/** Single data seam for the original studio: database and folder storage share one component tree. */
+export function useStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean; segmentJobs?: readonly Record<string, unknown>[] }) {
+    const source = useStudioProjectSource();
+    const folderData = useFolderStudioData(source.folder, episodeId);
+    const databaseData = useDatabaseStudioData(dramaId, episodeId, options);
+    return source.kind === "folder" ? folderData as unknown as ReturnType<typeof useDatabaseStudioData> : databaseData;
 }

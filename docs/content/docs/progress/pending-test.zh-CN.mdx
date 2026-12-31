@@ -5,6 +5,12 @@ description: 当前版本已实现但仍需人工验证的变更项
 
 # 待测试
 
+- M9.7 统一制作台（换存储，不换制作台）：同一 `DramaStudioInner` 根组件通过统一数据访问层分别接入数据库与文件工程，逐项对照同一集同一段的原版分镜卡片、段落详情、提示词、参考图、资产、版本与交付；数据库工程不受影响。
+
+- M9 增量生成清单：在文件工程上运行 `canvas generate plan DIR --episode ID`，核对可复用/待提交/等待尾帧/缺失引用分类，确认 0 生成且历史不变；Backend 批量执行仍按 exact expectedHash 校验模型与工作流参数。
+
+- M9 工程健康检查与工作流收敛：在文件工程上运行 `canvas project doctor DIR` 核对只读检查与分类建议，仅按 AGENTS.md、capabilities、project inspect/doctor、refs 与 edit 完成一次盲测编辑；不触发生成或历史选片变化。
+
 - M9 文件工程批量编辑：在文件工程中读取 AGENTS.md、用 `canvas project inspect DIR` 查询、解释/对照/固定/继承引用，再预览、提交并核对多文件编辑计划；确认中断提交可从事务日志恢复，历史选片保持不变。
 - 新会话确认项目技能保留 director-assistant，旧生产技能不再参与项目扫描。验证镜头库及四个流水线默认模板仍能读取。
 

@@ -41,3 +41,22 @@ AIGC:
 - M9.4 Agent 创作工作流收敛（技能清单与本文档同步推进，尚未在真实多 Agent 会话中验收）。
 - M9.5 画布与文件工程同步、M9.6 增量编译与生成、M9.7 制作台功能对齐、M9.8 `project doctor` 与健康恢复、M9.9 独立 Agent 盲测。
 - 批量道具替换与全剧自动合并仍无对应高层命令；`capabilities` 与操作索引已如实标注，不宣称完成。
+
+## M9.4 / M9.8 / M9.9 续期验收
+
+- `canvas project doctor DIR`：只读整合结构、身份、镜头、资产、历史媒体、未完成事务与连续性检查，按可确定性修复 / Agent 创作复核 / 缺失资产分类，不删历史、不清绑定；真实工程 6/6 通过、0 findings，新增 2 个回归测试。
+- Agent 工作流收敛：`docs/agent-operations/index.md` 与工程 `AGENTS.md` 明确 director-assistant 创作入口、正式查询路径和禁止行为；`capabilities` 暴露 doctor / inspect / explain / compare / pin / inherit / batchEdit。
+- 独立上下文盲测：T1 纯正文 45 段、T2 场景批量替换 23 段、T3 pin/inherit、T6 事务中断恢复与幂等均通过，0 生成、0 绑定丢失、0 选片变化；详见 [m9-blind-test.md](m9-blind-test.md)。
+
+## M9.5 / M9.6 / M9.7 续期验收
+
+- **M9.5 画布同步核对（无需改代码）**：`folder-project-routes.ts` 的 revision 仅由正式源文件与媒体哈希组成，忽略 `.canvas/transactions` 临时文件；`web/src/pages/folder-project/index.tsx` 3 秒轮询与 focus 刷新保留当前分集/文件/选中，`mergeFolderSource` 自动合并不相干字段、同字段返回 409 就地冲突，`FOLDER_SESSION_EXPIRED` 自动按目录与项目身份重开。后端路由测试 4/4 通过，覆盖外部修改刷新、独立字段合并、同字段冲突、重开读取最新。
+- **M9.6 增量生成清单**：新增只读 `canvas generate plan DIR --episode ID [--clips ID,...]`，按执行时的 Clip 输入签名（提示词、镜头、参考图、尾帧边界）与历史选片证据，互斥分类 `reusable / submit / waiting-tailframe / missing-reference / blocked`；真实工程 4 集总耗时 ~1–2s/集，0 生成、0 Backend 请求。模型/尺寸/路由仍由 `folder batch-preview/run` 的 `expectedHash` 精确校验；历史视频永不因输入变化被清空。新增回归测试 1 个。
+- **M9.7 制作台功能对齐核对（不做大规模 UI 重构）**：连续性账本（`snapshot.continuity` + `folderContinuity`）、视觉复核（`FolderReviewPanel`）、高级生成参数与批量/全集执行（`FolderBatchExecutionPanel` + `FolderExecutionService.previewBatch/runBatch`）、选片版本与采纳（`folder history/adopt`）、剪映草稿（`folder handoff` / `folder-delivery.ts`）、字幕（`folder-subtitles.ts`）均已有正式实现，保持现有结构。
+- **M9.7 方向纠正与 M9.0/M9.1 首批落地**：曾误在 `web/src/pages/folder-project/index.tsx` 上堆砌「原版外壳」，231 行改动已全部撤回，中英文 i18n 临时键同步还原。正确架构「换存储，不换制作台」已完成第一批：
+  - `DramaStudioPage` 不再按 `?source=folder` 分流到 `FolderStudio`；数据库与文件工程都进入同一个 `DramaStudioInner` + `WorkbenchCanvas` 组件树。
+  - 新增 `studio-project-source.tsx`（`StudioProjectProvider` / `useStudioProjectSource`）与 `use-studio-data.ts` 数据分流缝；`useDatabaseStudioData` 行为完全不变。
+  - 新增 `folder-studio-adapter.ts` + `folder-studio-data.ts`：文件工程快照直接映射原版制作台视图模型（分集、资产、制作稿、选片），提示词保存经 `saveFolder` 写回正式文件，不导入数据库副本。
+  - 依赖清点见 [m9-studio-data-inventory.md](m9-studio-data-inventory.md)；适配器单测 1/1、web typecheck 通过、Vite 编译相关模块 200。
+  - **尚未对齐**：`studio-detail-panel.tsx`、`studio-assets-tab.tsx` 等子面板仍有直接数据库 API 调用，原版生成/交付/连续性/版本管理适配器待 M9.2–M9.3；浏览器交互验收待用户交还浏览器控制后执行。
+- **最终回归**：canvas-agent `folder-*.test.ts` 48 项（46 通过、0 失败、2 项 Windows 符号链接权限跳过）；Backend folder 路由 4/4 通过；真实工程 `project doctor` 6/6 通过、0 findings。

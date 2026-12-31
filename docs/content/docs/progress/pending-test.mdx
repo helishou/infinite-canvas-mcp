@@ -5,6 +5,12 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- M9.7 unified studio (swap storage, keep the studio): the same `DramaStudioInner` root component serves database and folder projects through one data-access layer; compare the same episode and segment side by side across original storyboard cards, segment detail, prompt editor, references, assets, versions and delivery, with the database project unchanged.
+
+- M9 incremental generation plan: run `canvas generate plan DIR --episode ID` on a folder project and verify reusable/submit/waiting-tailframe/missing-reference buckets with zero generation and unchanged history; confirm Backend batch execution still validates model/workflow parameters via exact expectedHash.
+
+- M9 doctor and workflow: run `canvas project doctor DIR` on a folder project, confirm read-only checks and categorized findings, then complete a blind multi-file edit using only AGENTS.md, capabilities, project inspect/doctor, refs and edit; no generation or historical selection changes.
+
 - M9 file-engine batch editing: in a folder project, read AGENTS.md, inspect via `canvas project inspect DIR`, explain/compare/pin/inherit references, then preview, apply and verify a multi-file edit plan; confirm an interrupted commit resumes from its journal and historical selections stay unchanged.
 - In a fresh session, check that director-assistant is available and legacy production skills are absent from project discovery. Verify camera guides and the four pipeline templates still load.
 

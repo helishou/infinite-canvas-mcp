@@ -102,7 +102,9 @@ import { updateRescriptingIds } from "./studio-rescript-state";
 import { pendingScriptReviews, rescriptPollResult } from "./studio-script-review";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
+import { StudioProjectProvider, useStudioProjectSource } from "./studio-project-source";
 import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
+
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { describeStudioOriginalTask, isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
 import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
@@ -478,15 +480,16 @@ function EmptyState({
     );
 }
 
-const FolderStudio = lazy(() => import("@/pages/folder-project"));
-
 export default function DramaStudioPage() {
     const location = useLocation();
     const search = new URLSearchParams(location.search);
-    if (isFolderWorkbench(search)) return <Suspense fallback={null}><FolderStudio /></Suspense>;
+    const folderSource = isFolderWorkbench(search);
+    const directory = folderSource ? search.get("dir") || "" : undefined;
     const migrated = migrateSeriesLocation(search);
-    if (migrated) return <Navigate replace to={{ pathname: location.pathname, search: migrated.toString(), hash: location.hash }} />;
-    return <WorkbenchCanvas storageKey="drama-studio"><DramaStudioInner /></WorkbenchCanvas>;
+    if (migrated && !folderSource) return <Navigate replace to={{ pathname: location.pathname, search: migrated.toString(), hash: location.hash }} />;
+    return <StudioProjectProvider kind={folderSource ? "folder" : "database"} directory={directory}>
+        <WorkbenchCanvas storageKey="drama-studio"><DramaStudioInner /></WorkbenchCanvas>
+    </StudioProjectProvider>;
 }
 
 /**
@@ -536,6 +539,7 @@ function subscribeStudioViewport(read: () => void) {
     return () => { window.removeEventListener("resize", read); window.visualViewport?.removeEventListener("resize", read); };
 }
 function DramaStudioInner() {
+    const source = useStudioProjectSource();
     const queryClient = useQueryClient();
     const navigate = useNavigate();
     const canvasHost = useWorkbenchCanvas();
@@ -543,10 +547,13 @@ function DramaStudioInner() {
     const [query, updateQuery] = useStudioQueryNavigation();
     const folders = useCanvasStore((state) => state.folders);
     const hydrated = useCanvasStore((state) => state.hydrated);
+    const folderSnapshot = source.kind === "folder" ? source.folder.snapshot : null;
 
     const dramaFolders = useMemo(
-        () => folders.filter((folder) => folder.isDrama).slice().sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)),
-        [folders],
+        () => source.kind === "folder"
+            ? (folderSnapshot ? [{ id: folderSnapshot.project.id, name: folderSnapshot.project.title, isDrama: true, updatedAt: new Date().toISOString(), createdAt: new Date().toISOString() }] as typeof folders : [])
+            : folders.filter((folder) => folder.isDrama).slice().sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)),
+        [source.kind, folderSnapshot, folders],
     );
 
     // dramaId 来自 URL；没有则默认取最近更新的剧目并写回 URL。
@@ -640,7 +647,7 @@ function DramaStudioInner() {
     // 分集游标只控制编辑门禁，不代表调度中。
     useEffect(() => { setPlanningState({ planDone: false, planCursor: 0, lastChapterIndex: 0 }); }, [pipelineOwner]);
     useEffect(() => {
-        if (!dramaId) return;
+        if (!dramaId || source.kind === "folder") return;
         let cancelled = false;
         void fetchDramaPlanningState(dramaId).then((res) => {
             if (!cancelled) {
@@ -650,7 +657,7 @@ function DramaStudioInner() {
             }
         }).catch(() => { /* 规划失败不能当作作业执行中 */ });
         return () => { cancelled = true; };
-    }, [pipelineOwner, dramaId, episodes.length]);
+    }, [pipelineOwner, dramaId, episodes.length, source.kind]);
 
     const { t } = useTranslation();
     const [controlsOpen, setControlsOpen] = useState(false);
@@ -1079,7 +1086,7 @@ function DramaStudioInner() {
 
     // 轮询、手动刷新与操作后的回读共用同一条路径，提交前发出的慢响应不能覆盖新回执。
     const readPipeline = useCallback(async () => {
-        if (!dramaId || activePipelineOwner.current !== pipelineOwner) return;
+        if (!dramaId || source.kind === "folder" || activePipelineOwner.current !== pipelineOwner) return;
         if (!connected) return useBackendStore.getState().checkConnection();
         const version = ++pipelineReadVersion.current;
         const status = await fetchDramaPipelineStatus(dramaId).catch(() => null);
@@ -2214,6 +2221,7 @@ function DramaStudioInner() {
 
     /** Revalidate the captured job list before writing, and acknowledge only matching Backend receipts. */
     const handleRetryJobs = async (items: StudioInboxItem[], includeExhausted: boolean) => {
+        if (source.kind === "folder") return "ended" as const;
         if (!dramaId || !items.length || bulkRetryInFlight.current || retryOwnerRef.current !== pipelineOwner) return;
         bulkRetryInFlight.current = true;
         setBusy("retry");

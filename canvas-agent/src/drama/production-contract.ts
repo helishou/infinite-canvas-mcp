@@ -1027,6 +1027,9 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("split_director_scene"), sourceSceneId: id, sourceScenePatch: directorScenePatchSchema.default({}), newScene: directorSceneOccurrenceSchema, shotIds: z.array(id).min(1), environmentSubjectId: id, environmentPictureBindingId: id }).strict(),
     z.object({ type: z.literal("merge_director_scenes"), sceneIds: z.array(id).min(2), targetSceneId: id, title: z.string().trim().min(1).optional() }).strict(),
     z.object({ type: z.literal("reorder_director_scenes"), ids: z.array(id).min(1) }).strict(),
+    /** 段（Clip）全局换位：source.segments 数组顺序即成片与编号顺序；ids 必须覆盖全部段。
+     *  段序被 Shot 序锁死（跨段连续不变量），换位须同时携带 shotIds 覆盖全部镜头的新数组顺序。 */
+    z.object({ type: z.literal("reorder_director_segments"), ids: z.array(id).min(1), shotIds: z.array(id).min(1).optional() }).strict(),
     z.object({ type: z.literal("adopt_director_fields"), targetId: id, nodeId: id, segmentId: id.optional(), canvasRevision: z.number().int().nonnegative(), fields: z.array(id).min(1) }).strict(),
     z.object({ type: z.literal("adopt_director_clip_style"), targetId: id, nodeId: id, segmentId: id, canvasRevision: z.number().int().nonnegative(), styleTemplateId: z.string().nullable() }).strict(),
     finalCutpointReviewSchema.omit({ evidenceBasis: true }).extend({ type: z.literal("set_final_cutpoint_review"), expectedEvidenceBasis: hash.optional() }),

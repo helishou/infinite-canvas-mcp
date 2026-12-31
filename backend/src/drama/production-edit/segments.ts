@@ -309,6 +309,28 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     source.segments = segments;
 }
 
+/** 段全局换位：source.segments 数组顺序就是编号与成片顺序；只重排，不改段内容。 */
+export function reorderDirectorSegments(draft: EpisodeProductionData, op: Op<"reorder_director_segments">) {
+    if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    const segments = (Array.isArray(draft.director.source.segments) ? draft.director.source.segments : []).map(record);
+    if (new Set(op.ids.map(String)).size !== op.ids.length) throw new Error("段顺序不能重复 ID");
+    if (op.ids.length !== segments.length) throw new Error("段顺序必须覆盖全部段");
+    const byId = new Map(segments.map(item => [String(item.id || ""), item]));
+    if (op.ids.some(item => !byId.has(String(item)))) throw new Error("段顺序引用了不存在的段");
+    if (op.shotIds) {
+        const shots = (Array.isArray(draft.director.source.shots) ? draft.director.source.shots : []).map(record);
+        const shotById = new Map(shots.map(item => [String(item.id || ""), item]));
+        if (new Set(op.shotIds.map(String)).size !== op.shotIds.length) throw new Error("镜头顺序不能重复 ID");
+        if (op.shotIds.length !== shots.length) throw new Error("镜头顺序必须覆盖全部镜头");
+        if (op.shotIds.some(item => !shotById.has(String(item)))) throw new Error("镜头顺序引用了不存在的镜头");
+        draft.director.source.shots = op.shotIds.map(item => shotById.get(String(item)));
+    }
+    draft.director.source.segments = op.ids.map(item => byId.get(String(item)));
+    draft.director.sourceHash = directorHash(draft.director.source);
+    draft.director.artifacts = draft.director.artifacts.map(artifact => ({ ...artifact, status: "stale" as const }));
+    projectDirector(draft);
+}
+
 export function repartitionClips(draft: EpisodeProductionData, op: Op<"repartition_director_clips">, ctx: Pick<EditContext, "assertTargetsIdle">) {
     if (!draft.director || !isSubjectPromptAssembly(draft.director.source)) throw new Error("SUBJECT_SOURCE_VERSION_REQUIRED: 仅 Subject Prompt v2 可重组 Clip");
     const { previousIds, renamed } = repartitionDirectorClips(draft.director, op);
