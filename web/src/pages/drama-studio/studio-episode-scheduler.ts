@@ -65,7 +65,8 @@ export function episodeSchedulerLabel(ep: StudioEpisode, state?: EpisodeExecutio
     if (state?.awaitingReview || local.some(permission)) return { text: "等待人工授权", tone: "review",
         detail: literal(local.find(permission)?.waitReason) || "等待审阅确认", action: local.some(row => permission(row) && String(row.waitReason).includes("放行")) ? "assets" : "review" };
     if (state?.paused) return { text: "已暂停 · 等待继续", tone: "pending", detail: literal(reason("paused")), action: "queue" };
-    if (ep.finalStale && ep.episodeFinalStorageKey) return { text: "已修改 · 待重新合成", tone: "pending", detail: outputDetail, action: "final" };
+    if (total > 0 && ready === total) return { text: "视频已齐 · 可连续审片", tone: "done", detail: outputDetail, action: "final" };
+    if (ep.finalStale && ep.episodeFinalStorageKey) return { text: "已修改 · 查看当前分段", tone: "pending", detail: outputDetail, action: "final" };
     if (state?.outsideScope) {
         const materialsPending = total > 0 && ep.promptReady === 0 && !ep.doneStages?.includes("assets")
             && local.some(row => row.stage === "assets" && (row.status === "queued" || row.status === "running"));
@@ -77,7 +78,7 @@ export function episodeSchedulerLabel(ep: StudioEpisode, state?: EpisodeExecutio
         if (promptsMissing && (ep.promptReady! > 0 || ep.doneStages?.includes("assets"))) return { text: `提示词 ${ep.promptReady}/${total} · 等待继续`, tone: "pending", detail: literal(reason("upstream") || reason("input")), action: "shots" };
         return { text: "等待准备素材或前置作业", tone: "ready", detail: literal(reason("upstream") || reason("input")) || "等待前置作业完成。", action: "queue" };
     }
-    if (total > 0 && ready === total) return { text: "视频已齐 · 等待合成", tone: "pending", detail: outputDetail, action: "final" };
+
     if (ep.videoSyncPending) return {text:"视频核实状态待同步" + count, tone:"review", detail:outputDetail,action:"shots"};
     if (review) return { text: `视频待核实${count}`, tone: "review", detail: outputDetail + " 当前输入或版本尚未核实，不代表执行失败。", action: "shots" };
     if (state?.dispatchable || state?.waitingRetry) {
@@ -115,10 +116,10 @@ export function episodeDisplayStatus(ep: StudioEpisode, observed?: EpisodeSchedu
         else if (ep.error || hint?.failed) status = { text: "需要处理", tone: "failed" };
         else if (hint?.rendering) status = { text: "合成成片", tone: "working" };
         else if (ep.episodeFinalStorageKey && ep.finalStale === false) status = { text: "成片已生成", tone: "done", action: "final" };
-        else if (ep.episodeFinalStorageKey && ep.finalStale) status = { text: "已修改 · 待重新合成", tone: "pending", action: "final" };
+        else if (total > 0 && ready === total) status = { text: "视频已齐 · 可连续审片", tone: "done", action: "final" };
+        else if (ep.episodeFinalStorageKey && ep.finalStale) status = { text: "已修改 · 查看当前分段", tone: "pending", action: "final" };
         else if (hint?.awaitingMedia) status = { text: "等待媒体放行", tone: "ready", action: "assets" };
         else if (hint?.reviewing) status = { text: "等待审阅", tone: "review" };
-        else if (total > 0 && ready === total) status = { text: "视频已齐 · 等待合成", tone: "pending", action: "final" };
         else if (ep.jobs?.running > 0) status = { text: "制作中", tone: "working", action: "queue" };
         else if (validCount(ep.videoReview,total) && ep.videoReview > 0) status = { text: `${ep.videoReview} 段视频待核实`, tone: "review", action: "shots" };
         else if (total > 0 && validCount(ep.promptReady,total) && ep.promptReady < total) status = { text: `提示词 ${ep.promptReady}/${total} · 待继续`, tone: "pending", action: "shots" };

@@ -316,7 +316,7 @@ async function startBackendHttpServer() {
   // 路由在编排器创建之后注册；局部操作唤醒状态对账，保留全剧暂停。
   episodeProduction = new EpisodeProductionService(runtime.db, runtime.events);
 
-  // 首次合成及重新合成共同消费已选段视频，并在任务和制作绑定收口后检查。
+  // 当前选片直接连续审片。后台自动合成仅显式开启；手动及明确交付任务仍可合成。
   const pipelineStore = new PipelineStore();
   const finalComposer = new FinalComposer({
     db: runtime.db,
@@ -328,6 +328,7 @@ async function startBackendHttpServer() {
   });
   const automaticFinal = startFinalComposition({
     db: runtime.db, pipeline: pipelineStore, composer: finalComposer, events: runtime.events,
+    enabled: process.env.IC_AUTO_FINAL_COMPOSE === "1",
     onError: (episodeId, error) => logger.warn("成片自动合成失败（不阻断生成）", {
       episodeId, error: error instanceof Error ? error.message : String(error),
     }),
@@ -687,6 +688,7 @@ async function startBackendHttpServer() {
     startPinnedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets) => canvasGeneration.start(
       canvasGenerationCommandSchema.parse(command), { expectedWorkflowRevisions, workflowProductionTargets }),
     commitRender: renderCommit(runtime.db, episodeProduction, pipelineStore),
+    autoFinalCompose: process.env.IC_AUTO_FINAL_COMPOSE === "1",
     concat: videoConcat,
     events: runtime.events,
     // 剧目运行期设置持久化：重载后仍能从 runtime_settings 恢复 hermes 模型等选项。

@@ -2279,7 +2279,7 @@ function DramaStudioInner() {
         });
     };
 
-    const completed = episodes.filter(ep => ep.archived || Boolean(ep.episodeFinalStorageKey && !ep.finalStale)).length;
+    const completed = episodes.filter(ep => ep.archived || Boolean(ep.episodeFinalStorageKey && !ep.finalStale) || (ep.segmentCount > 0 && ep.videoReady === ep.segmentCount)).length;
     const total = episodes.length;
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
     const queuePipeline = useMemo(() => pipeline ? { ...pipeline, segmentJobs: currentSegmentJobs } : null, [pipeline, currentSegmentJobs]);
@@ -3032,7 +3032,7 @@ function DramaStudioInner() {
                                         <span className="hidden h-1.5 w-16 min-[1700px]:block overflow-hidden rounded-full bg-muted">
                                             <span className="block h-full rounded-full bg-gradient-to-r from-emerald-500/70 to-emerald-400 transition-all" style={{ width: `${progressPct}%` }} />
                                         </span>
-                                        <span className="whitespace-nowrap tabular-nums">{completed}/{total} 集成片</span>
+                                        <span className="whitespace-nowrap tabular-nums">{completed}/{total} 集可审片</span>
                                         {sourceChapterTruth && sourceChapterTruth.count > total ? <span>· 原著 {sourceChapterTruth.count} 章</span> : null}
                                         {!connected ? <span className="text-amber-500">· 后台未连接</span> : null}
                                     </div>

@@ -86,7 +86,11 @@ export async function checkFinalCovers(page, origin, theme) {
     assert.equal(await final.locator("[data-studio-segment-resolution-probe]").count(), 0);
     const finalVideoSources = [...new Set(reads.slice(finalReadStart)
         .filter(r => r.kind === "video" && r.workspace !== "shots").map(r => r.key))];
-    assert.deepEqual(finalVideoSources, ["video:final"]);
+    assert.deepEqual(finalVideoSources, ["video:clip-0"]);
+    // Historical full-file preview is still accessible, but does not load until chosen.
+    await final.locator("[data-studio-preview-source-toggle]").click();
+    await page.waitForFunction(()=>document.querySelector('video[data-studio-video="final"]')?.readyState>=2);
+    await page.waitForFunction(()=>document.querySelector('video[data-studio-video="final"]')?.poster.includes("video%3Afinal"));
     assert.ok(reads.some(r => r.kind === "poster" && r.key === "video:final"));
     assert.ok(reads.some(r => r.kind === "poster" && r.key === "video:clip-0" && r.at === "2120"));
     assert.equal(await row(43).locator("img").count(), 0);

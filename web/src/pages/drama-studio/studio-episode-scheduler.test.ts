@@ -52,7 +52,7 @@ test("已生成成片与待合成/暂停/等待资源明确区分", () => {
     const scoped = episodeSchedulerLabel(unready,{...state,outsideScope:1},[{episodeId:unready.id,stage:"assets",status:"queued",waitKind:"scope"}]);
     assert.match(scoped?.text || "",/等待准备素材/);
     assert.match(scoped?.detail || "",/不在本轮授权范围/);
-    assert.equal(episodeSchedulerLabel({...ep,episodeFinalStorageKey:"video:test",finalStale:true},state)?.text,"已修改 · 待重新合成");
+    assert.equal(episodeSchedulerLabel({...ep,episodeFinalStorageKey:"video:test",finalStale:true},state)?.text,"已修改 · 查看当前分段");
     assert.equal(episodeSchedulerLabel(ep,{...state,paused:1})?.tone,"pending");
     assert.match(episodeSchedulerLabel(ep,{...state,waitingResource:1})?.text || "",/等待算力/);
     assert.match(episodeSchedulerLabel({...ep,segmentCount:64,promptReady:39},{...state,waitingUpstream:1})?.text || "",/39\/64/);
@@ -81,7 +81,7 @@ test("rail/header status separates immutable selected final composition and chan
     assert.equal(display.text,"成片已生成");
     assert.equal(display.changedCount,4);
     assert.match(display.detail || "", /修改前版本/);
-    assert.equal(episodeDisplayStatus({...assembled,finalStale:true}).text,"已修改 · 待重新合成");
+    assert.equal(episodeDisplayStatus({...assembled,finalStale:true}).text,"已修改 · 查看当前分段");
     assert.equal(episodeDisplayStatus({...assembled,inputOutdatedCount:15}).changedCount,undefined);
     assert.equal(episodeDisplayStatus({...assembled,archived:true}).changedCount,undefined);
 });
@@ -103,4 +103,12 @@ test("global media confirmation displays same explicit target IDs that it submit
         {...pending,id:"G",shotCount:0,segmentCount:0}];
     assert.deepEqual(studioMediaAdmissionTargets(rows).map(ep => ep.id),["A","B"]);
     assert.deepEqual(studioMediaAdmissionTargets(rows.slice(2)),[]);
+});
+
+
+test("all current clips allow review without a merged file, including after old final becomes stale",()=>{
+    const ep=episode({segmentCount:2,videoReady:2,videoReview:0,episodeFinalStorageKey:"video:old",finalStale:true});
+    assert.equal(episodeSchedulerLabel(ep)?.text,"视频已齐 · 可连续审片");
+    assert.equal(episodeDisplayStatus(ep).tone,"done");
+    assert.equal(episodeDisplayStatus({...ep,episodeFinalStorageKey:undefined,finalStale:false}).text,"视频已齐 · 可连续审片");
 });

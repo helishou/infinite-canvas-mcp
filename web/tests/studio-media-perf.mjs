@@ -115,8 +115,11 @@ export async function checkStudioMedia(page, origin, theme) {
         assert.equal(await page.locator("[data-studio-preview-row]").count(), shots.length);
     };
     const finalReads = await measure("final", final);
-    assert.deepEqual([...new Set(finalReads.filter(r => r.kind === "video").map(r => r.key))], ["video:final"]);
+    assert.deepEqual([...new Set(finalReads.filter(r => r.kind === "video").map(r => r.key))], ["video:clip-0"]);
     assert.ok(finalReads.filter(r => r.kind === "poster").length < count);
+    // Continue measuring the existing full-file review separately.
+    await page.locator("[data-studio-preview-source-toggle]").click();
+    await page.waitForFunction(()=>document.querySelector('video[data-studio-video="final"]')?.readyState>=2);
     await measure("play2s", async () => {
         const video = page.locator("[data-studio-player] video");
         await video.evaluate(v => v.play());

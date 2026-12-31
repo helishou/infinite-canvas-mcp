@@ -687,6 +687,8 @@ export type DramaPipelineOptions = {
     baseUrl?: string;
     segmentQueueReader?: StudioSegmentQueueReader;
     commitRender?: ReturnType<typeof renderCommit>;
+    /** Ordinary production may finish with selected clips; explicit frozen deliveries keep their render contract. */
+    autoFinalCompose?: boolean;
     /** Runs the versioned approval guard immediately before creating the actual H3 task. */
     startReviewedSegmentVideo?: (command: Record<string, unknown>, expectedWorkflowRevisions: WorkflowRevisionPins | undefined,
         targets: Readonly<Record<string, string>>, verify: () => void) => Promise<{taskId: string}>;
@@ -1138,6 +1140,7 @@ export class DramaPipeline {
     private readonly restoringResults = new Map<string, JobRow>();
     private readonly segmentQueueReader?: StudioSegmentQueueReader;
     private readonly commitRender?: DramaPipelineOptions["commitRender"];
+    private readonly autoFinalCompose: boolean;
     private readonly concat?: DramaPipelineOptions["concat"];
     private readonly events?: DramaPipelineOptions["events"];
     private readonly startPinnedSegmentVideo?: DramaPipelineOptions["startPinnedSegmentVideo"];
@@ -1147,6 +1150,7 @@ export class DramaPipeline {
         this.store = options.store;
         this.segmentQueueReader = options.segmentQueueReader;
         this.commitRender = options.commitRender;
+        this.autoFinalCompose = options.autoFinalCompose !== false;
         this.concat = options.concat;
         this.events = options.events;
         this.startPinnedSegmentVideo = options.startPinnedSegmentVideo;
@@ -2673,6 +2677,10 @@ export class DramaPipeline {
         })());
     }
 
+    private isPreviewOnlyRender(job: JobRow): boolean {
+        try { return JSON.parse(job.attempts_json).at(-1)?.result?.previewOnly === true; } catch { return false; }
+    }
+
     private notifyEpisodeJob(job: JobRow) {
         if (job.kind === "render") {
             const current = this.store.job(job.id);
@@ -2684,7 +2692,7 @@ export class DramaPipeline {
         if (row?.kind === "segment_video" && ["succeeded", "failed", "canceled"].includes(row.status)) {
             this.events.publish({ type: "production.segment-video.settled", entityId: job.episode_id, payload: { jobId: row.id } });
         }
-        if (row?.kind === "render" && row.status === "succeeded") {
+        if (row?.kind === "render" && row.status === "succeeded" && !this.isPreviewOnlyRender(row)) {
             this.events.publish({ type: "final-recomposed", entityId: job.episode_id, payload: { episodeId: job.episode_id, taskId: row.task_id } });
         }
         const plan = payload.episodeRun as EpisodeVideoRequest | undefined;
@@ -5762,6 +5770,15 @@ export class DramaPipeline {
     private async runRender(episodeId: string, job: JobRow): Promise<Record<string, unknown>> {
         if (!this.commitRender) throw new Error("RENDER_UNAVAILABLE: 成片写回服务未就绪");
         const payload = this.store.jobPayload(job);
+        // Ordinary production ends at a verified ordered selection, without encoding.
+        // A previously admitted concat, frozen delivery or explicit sample render
+        // retains its exact recovery/approval contract. Never invent a final file.
+        const sampleNeedsFinal = (this.store.get(job.drama_id)?.review_mode === "sample" || this.optionsOf(job.drama_id).sampleMode) && this.isSampleEpisode(job.drama_id, episodeId);
+        if (!this.autoFinalCompose && !payload.episodeRun && !sampleNeedsFinal && !hasSubmission(job, payload)) {
+            await this.assertNotPaused(job.drama_id);
+            const input = this.commitRender.readInputs(job);
+            return { taskId: job.task_id, previewOnly: true, clips: input.clips.length, mediaSubmitted: false };
+        }
         const priorInput = payload.renderInput as { taskId?: unknown; version?: unknown } | undefined;
         let taskId = String(payload.renderRecoveryTaskId || "");
         if (payload.renderSubmissionPending) throw new Error(RENDER_SUBMISSION_UNKNOWN);

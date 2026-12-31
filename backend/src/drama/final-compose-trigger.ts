@@ -10,12 +10,15 @@ type Ports = {
     composer: Pick<FinalComposer, "recomposeIfStale">;
     events: BackendEventBus;
     onError: (episodeId: string, error: unknown) => void;
+    /** Explicit opt-in for background assembly. Rendering an explicit delivery is separate. */
+    enabled?: boolean;
 };
 
 /** A task's completion event can precede its production binding writeback.
  * Coalesce synchronous events and inspect committed state on the next turn.
  * A second selection arriving during concat is checked again after it settles. */
-export function startFinalComposition({db, pipeline, composer, events, onError}: Ports) {
+export function startFinalComposition({db, pipeline, composer, events, onError, enabled = true}: Ports) {
+    if (!enabled) return { request(_episodeId: string) {}, stop() {} };
     const pending = new Set<string>();
     const active = new Set<string>();
     let stopped = false;

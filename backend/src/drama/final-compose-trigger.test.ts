@@ -56,3 +56,16 @@ test("连续采纳多个修正 take 只触发一次合成，并读取合并后�
     else process.env.IC_FINAL_COMPOSE_COALESCE_MS = prev;
   }
 });
+
+
+test("连续审片模式不因选片变化、完成事件或启动积压而自动合成", async () => {
+  const f = fixture();
+  const trigger = startFinalComposition({...f.ports, enabled:false} as never);
+  try {
+    f.emit(canvasUpdate("video:fix8"));
+    f.emit({type:"production.segment-video.settled",entityId:"ep"});
+    trigger.request("ep");
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(f.calls,[]);
+  } finally {trigger.stop();}
+});

@@ -5973,7 +5973,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const slots = useMemo(() => finalClipSlots(source, clipMedia, clipGroups), [source, clipMedia, clipGroups]);
     const clips = useMemo(() => slots.filter((clip): clip is StudioClipMedia => Boolean(clip)), [slots]);
     const [selectedSegmentId, setSelectedSegmentId] = useState("");
-    const [previewCurrentSegments, setPreviewCurrentSegments] = useState(false);
+    const [previewCurrentSegments, setPreviewCurrentSegments] = useState(true);
     const [qualityMedia,setQualityMedia]=useState<QualityCue|null>(null);
     const [cutpointSelection, setCutpointSelection] = useState<CutpointSelection | null>(null);
     const segmentId = useCallback((i: number) => str(segments[i]?.id || slots[i]?.id), [segments, slots]);
@@ -5995,7 +5995,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const videoRef = useRef<HTMLVideoElement>(null);
     // 视频播放器的进度按片源隔离；跨段 seek 只在目标片源 metadata 到齐之后执行。
     const [previewPosition, setPreviewPosition] = useState({ key: "", time: 0, duration: 0 });
-    const pendingSeekRef = useRef<{ key: string; seconds: number; duration: number; resume: boolean } | null>(null);
+    const pendingSeekRef = useRef<{ key: string; seconds: number; duration: number; resume: boolean; playback?: {muted:boolean;volume:number;rate:number} } | null>(null);
     const [followActiveShot, setFollowActiveShot] = useState(true);
     const previewListRef = useRef<HTMLDivElement>(null);
     const previewRowRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -6133,6 +6133,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
             pendingSeekRef.current = null;
             const start = duration && seek.duration ? seek.seconds * duration / seek.duration : seek.seconds;
             try { video.currentTime = Math.min(duration || Infinity, Math.max(0, start + 0.001)); } catch { /* 媒体不支持跳转 */ }
+            if (seek.playback) { video.muted = seek.playback.muted; video.volume = seek.playback.volume; video.playbackRate = seek.playback.rate; }
             if (seek.resume) void video.play().catch(() => { /* 浏览器拒绝自动续播时保留已定位画面 */ });
         }
         const time = Number.isFinite(video.currentTime) ? video.currentTime : 0;
@@ -6273,7 +6274,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         ? slots.findIndex((clip, index) => index > activeClip && playablePreviewClip(clip)) : -1;
     const nextPlayableShot = nextPlayableClip >= 0
         ? previewTimeline.shots.find(shot => shot.segmentIndex === nextPlayableClip && Boolean(shot.clipKey)) : undefined;
-    const seekPreviewShot = useCallback((shot: FinalPreviewShot) => {
+    const seekPreviewShot = useCallback((shot: FinalPreviewShot, playNext = false) => {
         const targetClip = slots[shot.segmentIndex];
         // Clicking a current shot explicitly leaves the historical full cut. Never seek
         // or review a new shot against a stale assembled file.
@@ -6282,17 +6283,22 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         const key = seekInFinal ? playerKey : clipPlayerKey(shot.segmentIndex, targetClip!,shot.segmentIndex===activeClip?qualityMediaSha:undefined);
         if (!key) return;
         const samePlayer = key === playerKey;
-        const resume = !samePlayer && ((videoRef.current && !videoRef.current.paused) || pendingSeekRef.current?.resume === true);
+        const resume = !samePlayer && (playNext || (videoRef.current && !videoRef.current.paused) || pendingSeekRef.current?.resume === true);
         if(!samePlayer)setQualityMedia(null);
         pendingSeekRef.current = {
             key, resume: Boolean(resume), seconds: seekInFinal ? shot.start : shot.clipStart,
             duration: seekInFinal ? previewTimeline.totalSec : shot.clipDuration,
+            playback: !samePlayer && videoRef.current ? {muted:videoRef.current.muted,volume:videoRef.current.volume,rate:videoRef.current.playbackRate} : undefined,
         };
         setFollowActiveShot(true);
         if (previewFinalIsStale) setPreviewCurrentSegments(true);
         if (samePlayer && videoRef.current) syncPreviewTime(videoRef.current, key);
         else setSelectedSegmentId(segmentId(shot.segmentIndex));
     }, [previewFinal, previewFinalIsStale, playerKey, slots, previewTimeline.totalSec, clipPlayerKey, segmentId, syncPreviewTime,activeClip,qualityMediaSha]);
+    const continuePreview = (event: SyntheticEvent<HTMLVideoElement>) => {
+        if (videoRef.current !== event.currentTarget || previewFinal || !nextPlayableShot) return;
+        seekPreviewShot(nextPlayableShot, true);
+    };
     const qualitySlots=useMemo<QualitySlot[]>(()=>segments.map((seg,index)=>{
         const clip=slots[index];
         const selected=clip&&clip.selectedStorageKey===clip.storageKey?clip:undefined;
@@ -6462,12 +6468,13 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     className="size-full object-contain"
                                     {...playerEvents}
                                     {...previewVideoEvents}
+                                    onEnded={continuePreview}
                                     data-studio-video="clip"
                                 />
                             ) : (
                                 <div className="text-center text-white/40">
                                     <Film className="mx-auto size-10" />
-                                    <p className="mt-2 text-xs">{STAGE_LABEL[ep.stage] || STAGE_LABEL.draft} · {rendering ? "正在合成成片…" : "全部段视频生成后，点右侧「合成成品」生成成片"}</p>
+                                    <p className="mt-2 text-xs">{STAGE_LABEL[ep.stage] || STAGE_LABEL.draft} · {rendering ? "正在合成成片…" : "当前分段暂无可播放的选片；已有历史成片可切换回看"}</p>
                                 </div>
                             )}
                             {playerView.error ? (
@@ -6549,7 +6556,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                     <div className="rounded-lg border border-border bg-card/50 p-3 text-xs">
                         <div className="text-sm font-semibold">第 {ep.no} 集 · {ep.title}</div>
                         <div className="mt-2 rounded-md bg-muted/50 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground" data-studio-final-status>
-                            {finalResource?.storageKey
+                            {previewFinal && finalResource?.storageKey
                                 ? [t(finalStale ? "studioLayout.finalPreviousAvailable" : "studioLayout.finalComposed"), finalResource.at && new Date(finalResource.at).toLocaleString("zh-CN", { hour12: false })].filter(Boolean).join(" · ")
                                 : composeReady && allCurrent
                                     ? t("studioLayout.finalReadyToCompose")
@@ -6565,16 +6572,19 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         {hasArchivedFinal && !finalStale && <p data-studio-final-acceptance className="mt-1 text-muted-foreground">{t("studioLayout.finalAcceptanceNote")}</p>}
                         {finalStale ? (
                             <p className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300" role="status" data-studio-final-stale>
-                                {rendering ? "正在重新合成成片…" : t("studioLayout.finalReviewByClip")}
+                                {rendering ? "正在重新合成成片…" : t(previewFinal ? "studioLayout.finalReviewByClip" : "studioLayout.finalHistoryOptional")}
                             </p>
                         ) : null}
-                        {hasArchivedFinal && (finalStale||previewCurrentSegments) ? (
+                        {hasArchivedFinal ? (
                             <button type="button" data-studio-preview-source-toggle
                                 onClick={() => {pendingSeekRef.current=null;setQualityMedia(null);setPreviewCurrentSegments((current) => !current);}}
                                 className="mt-2 inline-flex items-center rounded border border-border px-2 py-1 text-[11px] text-foreground hover:bg-muted">
                                 {previewFinal ? t("studioLayout.finalPreviewCurrentSegments") : t("studioLayout.finalPreviewArchivedFinal")}
                             </button>
                         ) : null}
+                        {!previewFinal && <p className="mt-2 text-muted-foreground" data-studio-continuous-preview>
+                            {t("studioLayout.finalContinuousPreview", { available: slots.filter(playablePreviewClip).length, total: segments.length })}
+                        </p>}
                         <div className="mt-2 text-muted-foreground" data-studio-final-duration>{t("studioLayout.finalTimelinePlannedTotal",{seconds:Math.round(totalSec*100)/100,count:segments.length})}{previewDuration>0 ? " · "+t(previewFinal?"studioLayout.finalTimelineActualTotal":"studioLayout.finalTimelineActualClip",{seconds:previewDuration.toFixed(2)}) : ""}</div>
                         {segments.length > 0 && <div className="mt-1 text-muted-foreground" data-studio-final-readiness>{[
                             t("studioLayout.finalReadyCount", { ready: readiness.ready, total: segments.length }),
@@ -6612,9 +6622,9 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             title={composeReady ? (rendering ? "正在合成成片" : allCurrent ? "按各段视频实测时长重新拼接成片" : `按各段当前选定视频拼接；${readiness.blockers.length} 段与当前输入不完全一致（见下方）`) : provenanceIssues.length ? t("studioLayout.finalProvenanceBlocked",{count:provenanceIssues.length,clips:provenanceIssues.map(row=>row.index+1).join(", ")}) : "每个剧情段都有成片后就能合成"}
                             data-studio-compose
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] transition hover:bg-muted disabled:opacity-50">
-                            {rendering ? <LoaderCircle className="size-3.5 animate-spin" /> : <Film className="size-3.5" />} {rendering ? "合成中…" : "合成成品"}
+                            {rendering ? <LoaderCircle className="size-3.5 animate-spin" /> : <Film className="size-3.5" />} {rendering ? "合成中…" : "按需合成 MP4"}
                         </button>
-                        <button type="button" disabled={!hasArchivedFinal} title={hasArchivedFinal ? (finalStale || finalUsesOldInput ? t("studioLayout.finalDownloadPrevious") : "下载成片") : "成片尚未合成，先点「合成成品」"}
+                        <button type="button" disabled={!hasArchivedFinal} title={hasArchivedFinal ? (finalStale || finalUsesOldInput ? t("studioLayout.finalDownloadPrevious") : "下载成片") : "尚未导出 MP4；不影响连续审片"}
                             onClick={() => { if (finalResource?.storageKey) { const a = document.createElement("a"); a.href = backendMediaUrl(finalResource.storageKey); a.download = `${ep.title || "成片"}-第${ep.no}集.mp4`; document.body.appendChild(a); a.click(); a.remove(); } }}
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-foreground transition hover:bg-muted disabled:opacity-40" data-studio-download-final>
                             <Download className="size-3.5" /> {finalStale || finalUsesOldInput ? t("studioLayout.finalDownloadPrevious") : "下载成片"}

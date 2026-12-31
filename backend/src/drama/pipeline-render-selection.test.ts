@@ -90,11 +90,11 @@ async function fixture(t: TestContext) {
     const submitted: Row[] = [];
     const state = { offline: false };
     const commit = renderCommit(db, production, store);
-    function runtime() {
+    function runtime(autoFinalCompose = true) {
         const connection = new PipelineStore(file);
         connections.push(connection);
         const pipeline = new DramaPipeline({ store: connection, token: "test", baseUrl: "http://127.0.0.1:9",
-            commitRender: renderCommit(db, production, connection) });
+            commitRender: renderCommit(db, production, connection), autoFinalCompose });
         pipeline.stop();
         const p = pipeline as unknown as { request(method: string, url: string, body?: Row): Promise<Row>;
             execute(job: JobRow): Promise<Row>; reconcileRunningJobs(id: string): Promise<void> };
@@ -326,4 +326,18 @@ test("already committed exact final reconciles queued ordinary row outside admis
     assert.equal(await f.commit.reconcileSelectedFinal(f.store.job("render-mismatch")!,()=>true),undefined);
     assert.equal(f.store.job("render-mismatch")?.status,"queued");
     assert.equal(f.submitted.length,1);
+});
+
+
+test("ordinary review-only completion preserves selected clips without submitting concat or pretending to have a final", async t=>{
+    const f=await fixture(t);
+    await f.runtime(false).execute();
+    const job=f.store.job("render")!;
+    assert.equal(job.status,"succeeded",job.error||"");
+    assert.equal(JSON.parse(job.attempts_json).at(-1).result.previewOnly,true);
+    assert.equal(job.task_id,null);
+    assert.deepEqual(f.submitted,[]);
+    assert.equal(f.final(),"");
+    assert.deepEqual(f.takes(),[]);
+    assert.equal(f.commit.selectedRenderReady("e"),true);
 });

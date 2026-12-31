@@ -250,6 +250,7 @@ export async function checkStudioFinal(page, origin, theme) {
     await timelineSegment(1).click();
     await expectShot(1,"video:first",0);
     assert.equal(await label.textContent(), "片段预览 · 第 1 段");
+    assert.match(await panel.locator("[data-studio-continuous-preview]").innerText(), /连续播放 2\/3 段/);
     const blockers = panel.locator("[data-studio-final-blockers]");
     await blockers.locator("summary").click();
     assert.deepEqual(await blockers.locator("[data-studio-final-blocker] > span").allTextContents(), [
@@ -261,6 +262,13 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.equal(await label.textContent(), "片段预览 · 第 3 段");
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1, "video:first", 0);
+    // Seek near actual end and let the real media play through the gap to segment 3.
+    await panel.locator("[data-studio-player] video").evaluate(async el=>{el.muted=true;el.currentTime=el.duration-0.15;await el.play();});
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused;});
+    await panel.locator("[data-studio-player] video").evaluate(el=>el.pause());
+    await row(1).locator("[data-studio-preview-action]").click();
+    await expectShot(1,"video:first",0);
+    assert.deepEqual(concat,[],"continuous playback does not create an MP4");
     if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + theme + "-partial.png" });
     assert.equal(await readiness.innerText(), "已核对 0/3 段 · 未核实 2 段 · 缺片 1 段");
     assert.equal(await compose.isDisabled(), true, "one genuinely missing Clip still blocks composition");
@@ -307,7 +315,7 @@ export async function checkStudioFinal(page, origin, theme) {
     await row(3).locator("[data-studio-preview-action]").click();
     await expectShot(3, "video:second", 0);
     assert.equal(await compose.isEnabled(), true, "a selected but unverified video is advisory, not a missing Clip");
-    assert.match(await panel.locator("[data-studio-final-status]").innerText(), /每段都有成片，可以合成；1 段与当前输入不完全一致/);
+    assert.match(await panel.locator("[data-studio-final-status]").innerText(), /每段都有成片，可连续审片；1 段与当前输入不完全一致/);
     assert.match(await compose.getAttribute("title"), /1 段与当前输入不完全一致/);
     assert.deepEqual(concat, [], "showing an advisory never starts composition automatically");
     // Missing archive is still a blocker, even when its video key and ownership match.
@@ -400,6 +408,10 @@ export async function checkStudioFinal(page, origin, theme) {
         assert.equal(await panel.locator("[data-studio-download-final]").isDisabled(), true);
     } finally { confirmFinal(); }
     assert.deepEqual(concat.map(c => [c.videos, c.durations]), [[["video:first", "video:second", "video:third"], [2, 2, 4]]]);
+    // Manual export does not interrupt current-Clip review; explicitly open the saved MP4.
+    await panel.locator("[data-studio-preview-source-toggle]").waitFor();
+    assert.equal(await panel.locator('video[data-studio-video="clip"]').count(),1);
+    await panel.locator("[data-studio-preview-source-toggle]").click();
     await page.waitForFunction(() => document.querySelector('video[data-studio-video="final"]')?.readyState >= 2);
     assert.equal(await label.textContent(), "第 1 集 · 整集成片");
     assert.equal(await blockers.count(), 0);
