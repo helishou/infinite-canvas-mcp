@@ -182,6 +182,24 @@ try{
  assert.equal(await page.locator("[data-studio-seg-checkbox]:checked").count(),2);
  await page.locator("[data-studio-segment-batch-rewrite]").click();
  await authorDialog.waitFor();assert.match(await taskText(),/"clipIds":\["c1","c2"\]/);await closeTask();
+ // Export through the original Asset Pack menu; the browser gets the
+ // existing MMX pack format with exact project Pictures, not a DB mirror.
+ await page.getByRole("button",{name:"资产包",exact:true}).click();
+ await page.getByText("一键打包全部资产",{exact:true}).click();
+ const assetPack=page.getByRole("dialog",{name:"一键打包全部资产"});
+ await assetPack.waitFor();
+ const downloadPromise=page.waitForEvent("download");
+ await assetPack.getByRole("button",{name:"确认打包",exact:true}).click();
+ const packDownload=await downloadPromise;
+ assert.match(packDownload.suggestedFilename(),/\.mmxpack\.zip$/);
+ const packFile=await packDownload.path();assert.ok(packFile);
+ const {unzipSync,strFromU8}=require("fflate");
+ const packed=unzipSync(fs.readFileSync(packFile));
+ const timeline=JSON.parse(strFromU8(packed["timeline.json"]));
+ assert.deepEqual(timeline.segments.map((s:any)=>s.id),["c1","c2"]);
+ assert.equal(timeline.segments[0].prompt,initialPrompt);
+ assert.deepEqual(Buffer.from(packed["asset_groups/01/Picture1.png"]),fs.readFileSync(path.join(root,"assets/scenes/room/ref.png")));
+ await assetPack.waitFor({state:"hidden"});
  await page.getByRole("button",{name:"项目资产",exact:true}).click();
  await page.locator("[data-folder-extract-assets]").click();
  await authorDialog.waitFor();assert.match(await taskText(),/不生成图片/);await closeTask();

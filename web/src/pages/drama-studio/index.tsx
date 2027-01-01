@@ -86,6 +86,7 @@ import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
 import { normalizeDraftRoot } from "@/lib/jianying-draft";
 import { StudioJianyingDelivery } from "./studio-jianying-delivery";
 import { buildPackFromProduction, importDirectorPackIntoEpisode } from "@/pages/drama/director-pack-bar";
+import { buildFolderDirectorPack } from "@/lib/folder-director-pack";
 import { packToZip, zipToPack } from "@/lib/director-pack-io";
 import type { DirectorPack } from "@/lib/director-pack";
 import { strFromU8, strToU8, zipSync } from "fflate";
@@ -114,7 +115,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
-import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, type FolderCatalogEntry } from "@/services/folder-project-api";
+import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, folderPackPreview, folderMedia, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, studioWorkspaceSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
@@ -1682,6 +1683,10 @@ function DramaStudioInner() {
 
     /** 影策成片页「导出剪映草稿 / 导出交付包」：剪映走后端真导出；交付包仍沿用浏览器内 fflate 打包。 */
     const exportJianying = async (variant: "jianying" | "delivery" = "jianying", opts?: { root?: string; captions?: boolean; revision?: string; allowIncomplete?: boolean; allowStale?: boolean; includeStoryboard?:boolean;includeReviewReport?:boolean;includeFinalPreview?:boolean }) => {
+        if(source.kind==="folder"){
+            if(variant==="delivery"){setPackPicked(current?new Set([current.id]):null);setPackMedia(true);setPackPrompts(true);setPackModalOpen(true);}else openWorkspace("clips");
+            return false;
+        }
         if (!current) { message.warning("请先选一集"); return false; }
         if (!production) { message.warning("本集制作稿尚未就绪，无法导出"); return false; }
         const canvasId = current.canvasId || "";
@@ -1773,6 +1778,7 @@ function DramaStudioInner() {
     };
     /** 打开后先确认本机草稿目录，再检查本集实际素材。 */
     const openJianyingModal = () => {
+        if(source.kind==="folder"){openWorkspace("clips");return;}
         if (!current) return void message.warning("请先选一集");
         if (!production) return void message.warning("本集制作稿尚未就绪，无法导出");
         invalidateJianying();
@@ -1858,7 +1864,6 @@ function DramaStudioInner() {
     };
     /** #5 一键打包全部资产：多选剧集（全选/取消）+ 媒体/提示词选项，选中集逐个产出真实 .mmxpack.zip。 */
     const exportPack = async (episodeIds: string[], opts: { media: boolean; prompts: boolean }) => {
-        if (folderBlock()) return;
         const chosen = episodes.filter((ep) => episodeIds.includes(ep.id) && ep.shotCount > 0);
         if (!chosen.length) return void message.warning("请先选择至少一个已拆分的剧集");
         if (!opts.media && !opts.prompts) return void message.warning("请至少选择媒体或提示词其中一项");
@@ -1867,7 +1872,29 @@ function DramaStudioInner() {
             const files: Record<string, Uint8Array> = {};
             let segmentTotal = 0;
             let refTotal = 0;
-            for (const ep of chosen) {
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot;
+                if(!snapshot||source.folder.loading||source.folder.conflict||source.folder.error)throw Error("请先核对文件工程");
+                const plan=await folderPackPreview(snapshot.sessionId,chosen.map(ep=>ep.id),opts.prompts);
+                if(plan.sessionId!==snapshot.sessionId||plan.projectId!==snapshot.project.id||plan.revision!==snapshot.revision)throw Error("文件工程已变化，请刷新后再打包");
+                const read=async(ref:{file:string;sha256:string})=>{
+                    const row=snapshot.media.find(m=>m.file===ref.file&&m.sha256===ref.sha256),url=row&&folderMedia(snapshot,ref.file);
+                    if(!url)throw Error("参考图未核对："+ref.file);
+                    const response=await fetch(url);
+                    if(!response.ok)throw Error("无法读取参考图："+ref.file);
+                    const buffer=await response.arrayBuffer(),actual=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",buffer)),b=>b.toString(16).padStart(2,"0")).join("");
+                    if(actual!==ref.sha256)throw Error("参考图已变化："+ref.file);
+                    return new Uint8Array(buffer);
+                };
+                for(const item of plan.episodes){
+                    const ep=chosen.find(row=>row.id===item.episodeId);
+                    if(!ep)throw Error("打包分集归属已变化");
+                    const pack=await buildFolderDirectorPack(item,opts,read);
+                    const fileName=`E${String(ep.no).padStart(2,"0")}-${ep.title.replace(/[^\p{L}\p{N}._-]+/gu,"_")}-${plan.revision.slice(0,12)}.mmxpack.zip`;
+                    files[fileName]=packToZip(pack);
+                    segmentTotal+=pack.timeline.segments.length;refTotal+=pack.groups.reduce((n,g)=>n+g.images.length,0);
+                }
+            }else for (const ep of chosen) {
                 const epProduction = (await fetchEpisodeProduction(ep.id as never)).production;
                 if (!epProduction) { message.warning(`第 ${ep.no} 集没有制作稿，已跳过`); continue; }
                 const canvasClips = ep.canvasId ? await collectPackClips(ep.canvasId) : null;
@@ -2818,7 +2845,7 @@ function DramaStudioInner() {
     const assetPackMenu: MenuProps = {
         items: [
             { key: "pack", label: "一键打包全部资产", onClick: () => setPackModalOpen(true) },
-            { key: "import", label: "导入资产包", onClick: () => packFileRef.current?.click() },
+            { key: "import", label: "导入资产包", onClick: () => {if(!folderBlock())packFileRef.current?.click();} },
             { type: "divider" },
             { key: "delivery", label: "导出导演资料包（创作稿）", onClick: () => void exportJianying("delivery") },
             { key: "jianying", label: <span title="检查可用剧情段、缺段与旧版本后，导出剪映草稿">导出剪映草稿</span>, onClick: () => openJianyingModal() },
@@ -4253,7 +4280,7 @@ function DramaStudioInner() {
                 }
             >
                 <div className="space-y-3 py-1 text-xs" data-studio-pack-modal>
-                    <p className="text-muted-foreground">全剧设定随每集包一起导出；剧集仅已拆解分镜的可选。选中多集时下载一个包含各集 .mmxpack.zip 的总包。</p>
+                    <p className="text-muted-foreground">{source.kind==="folder"?"按正式文件工程导出选中分集的实际段落、参考图与分镜；不包含未引用资产或历史视频。原文件不会改变。":"全剧设定随每集包一起导出；剧集仅已拆解分镜的可选。"}选中多集时下载一个包含各集 .mmxpack.zip 的总包。</p>
                     <div className="flex items-center gap-2">
                         <span className="font-medium">剧集</span>
                         <button type="button" disabled={!packSelectable.length} onClick={() => setPackPicked(packChosen.length === packSelectable.length ? new Set<string>() : new Set(packSelectable.map((ep) => ep.id)))} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">{packChosen.length === packSelectable.length && packSelectable.length ? "取消全选" : "全选"}</button>
@@ -4275,10 +4302,10 @@ function DramaStudioInner() {
                         {!episodes.length ? <p className="text-[11px] text-muted-foreground">还没有剧集。</p> : null}
                     </div>
                     <div className="space-y-1.5">
-                        <Checkbox checked={packMedia} onChange={(e) => setPackMedia(e.target.checked)}>媒体文件：段参考图（按画布 H3 段 &lt;Picture N&gt; 顺序下载）与段级引用</Checkbox>
-                        <Checkbox checked={packPrompts} onChange={(e) => setPackPrompts(e.target.checked)}>提示词：段视频提示词（画布 H3 优先，缺则取编译产物/镜头拼稿）与分镜画面结构（timeline.json）</Checkbox>
+                        <Checkbox checked={packMedia} onChange={(e) => setPackMedia(e.target.checked)}>媒体文件：段参考图（按{source.kind==="folder"?"正式文件工程":"画布 H3 段"} &lt;Picture N&gt; 顺序下载）与段级引用</Checkbox>
+                        <Checkbox checked={packPrompts} onChange={(e) => setPackPrompts(e.target.checked)}>提示词：{source.kind==="folder"?"正式编译后的段视频提示词":"段视频提示词（画布 H3 优先，缺则取编译产物/镜头拼稿）"}与分镜画面结构（timeline.json）</Checkbox>
                     </div>
-                    <p className="text-[11px] text-muted-foreground">包内 timeline.json / pack.json 记录真实分镜结构与提示词，可在其他作品里用「导入资产包」套用；导出不消耗积分。当前导演包不含角色声音样本、剧情段视频与成片文件，也不单独生成设定参考图 MD / 镜头运动 MD——这些请用顶栏「导出交付包（成片+SRT+提示词）」或剪映草稿导出。</p>
+                    <p className="text-[11px] text-muted-foreground">{source.kind==="folder"?"包内 timeline.json / pack.json 记录真实分镜与提示词。可在普通剧目中导入；文件工程导入尚未接通。视频另从审片与交付下载。":"包内 timeline.json / pack.json 记录真实分镜结构与提示词，可在其他作品里用「导入资产包」套用；导出不消耗积分。当前导演包不含角色声音样本、剧情段视频与成片文件，也不单独生成设定参考图 MD / 镜头运动 MD——这些请用顶栏「导出交付包（成片+SRT+提示词）」或剪映草稿导出。"}</p>
                 </div>
             </Modal>
 

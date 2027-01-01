@@ -43,6 +43,11 @@ export const batchCreateFolderEpisodes=(sessionId:string,input:FolderEpisodeBatc
 export type FolderEpisodeMembership={episodeId:string;expectedManifestHash:string;action:"retire"|"restore";confirmText?:string};
 export const changeFolderEpisodeMembership=(sessionId:string,input:FolderEpisodeMembership)=>request<FolderSnapshot&{receipt:{episodeId:string;action:"retire"|"restore";writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"episodes/membership"),input);
 export const folderModels=(sessionId:string)=>request<{models:{id:string;name:string}[]}>("GET",route(sessionId,"models"));
+export type FolderPackEpisode={episodeId:string;title:string;fpsNum:number;fpsDen:number;clips:Array<{
+    clipId:string;sceneId:string;shots:Array<Record<string,unknown>&{duration:number}>;prompt:string;
+    references:Array<Picture&{role:string}>;incomingBoundary?:{from:string;to:string;tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean};size?:string;
+}>};
+export const folderPackPreview=(sessionId:string,episodeIds:string[],prompts:boolean)=>request<{sessionId:string;projectId:string;revision:string;episodes:FolderPackEpisode[]}>("POST",route(sessionId,"director-pack-preview"),{episodeIds,prompts});
 export const setFolderSegmentArchive=(sessionId:string,input:{episodeId:string;segmentIds:string[];archived:boolean;expected:Record<string,boolean>})=>request<FolderSnapshot>("POST",route(sessionId,"segment-archive"),input);
 export const folderSegmentModels=(sessionId:string,episodeId:string)=>request<import("./backend-api").StudioClipVideoModels>("GET",route(sessionId,"segment-video-models")+"?"+new URLSearchParams({episodeId}));
 export const saveFolderSegmentModels=(sessionId:string,input:{episodeId:string;segmentIds:string[];model:string|null;expected:Record<string,string|null>})=>request<FolderSnapshot & import("./backend-api").StudioClipVideoModelReceipt>("POST",route(sessionId,"segment-video-models"),input);

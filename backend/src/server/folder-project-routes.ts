@@ -422,6 +422,32 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             try{const s=sessionOf(req),input=controlSchema.parse(req.body);res.json({ok:true,...production.control(productionIdentity(s.root,s.projectId),input.planId,input.action)});}catch(error){handle(res,error);}
         });
     }
+    // Read the formal authoring inputs once for the existing director-pack
+    // writer. No workflow/model request, and no guessed Picture order.
+    app.post(base+"/:sessionId/director-pack-preview",(req,res)=>{
+        try{
+            const input=z.object({episodeIds:z.array(folderIdSchema).min(1),prompts:z.boolean()}).strict().parse(req.body);
+            const s=sessionOf(req),p=load(s,true),ids=new Set(input.episodeIds);
+            if(ids.size!==input.episodeIds.length||[...ids].some(id=>!Object.hasOwn(p.episodes,id)))throw Error("Unknown or duplicate folder episode");
+            const resolved=resolveFolderReferences(p);
+            const episodes=p.project.episodes.filter(id=>ids.has(id)).map(episodeId=>{
+                const ep=p.episodes[episodeId],clips=ep.scenes.flatMap(sceneId=>ep.sceneRecords[sceneId].clips.map(clip=>{
+                    const row=resolved.find(r=>r.episodeId===episodeId&&r.clipId===clip.id);
+                    if(!row||row.issues.length)throw Error("Unresolved references: "+episodeId+"/"+clip.id);
+                    const compiled=input.prompts?folderClipInput(p,episodeId,clip.id,[row]):undefined;
+                    return {clipId:clip.id,sceneId,shots:clip.shotIds.map(id=>ep.sceneRecords[sceneId].shots.find(shot=>shot.id===id)!),
+                        prompt:compiled?.compiledPrompt??"",references:compiled?.references??row.references,
+                        incomingBoundary:ep.boundaries?.find(edge=>edge.to===clip.id),size:clip.videoSize??ep.defaults?.videoSize??p.project.videoSize};
+                }));
+                if(!clips.length)throw Error("Episode has no storyboard: "+episodeId);
+                return {episodeId,title:ep.title,fpsNum:ep.fps_num??24,fpsDen:ep.fps_den??1,clips};
+            });
+            // Refresh the media view to authorize exactly those digest-bound
+            // picture URLs; no file contents are returned in this JSON.
+            const view=snapshot(s,p);
+            res.json({ok:true,sessionId:s.token,projectId:p.project.id,revision:view.revision,episodes,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
     // Segment archive is a presentation flag only, just like ordinary
     // Studio: no execution gate, media change, or change to the clip input.
     app.post(base+"/:sessionId/segment-archive", (req,res)=>{

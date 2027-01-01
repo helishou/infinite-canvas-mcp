@@ -172,6 +172,13 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     assert.deepEqual(applied.data.episodes.ep.sceneRecords.sc.shots.map((r:any)=>r.visual),["local","external"]);
     assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");
     assert.equal(fs.readFileSync(path.join(root,asset.file),"utf8"),"dummy video");
+    const packed=await call("/"+id+"/director-pack-preview",{episodeIds:["ep"],prompts:true});
+    assert.equal(packed.status,200,JSON.stringify(packed.data));assert.equal(packed.data.mediaSubmitted,false);
+    assert.equal(packed.data.projectId,"show");assert.equal(packed.data.episodes[0].clips[0].prompt,"old");
+    assert.deepEqual(packed.data.episodes[0].clips[0].references.map((r:any)=>[r.picture,r.role,r.file]),[[1,"scene","assets/scenes/room/room.png"]]);
+    assert.deepEqual(packed.data.episodes[0].clips[0].shots.map((r:any)=>r.visual),["local","external"]);
+    assert.equal((await call("/"+id+"/director-pack-preview",{episodeIds:["ep","other"],prompts:true})).status,400);
+    assert.equal((await call("/"+id+"/director-pack-preview",{episodeIds:["ep"],prompts:false})).data.episodes[0].clips[0].prompt,"");
 });
 
 
