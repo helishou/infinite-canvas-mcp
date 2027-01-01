@@ -110,7 +110,7 @@ export class FolderProductionOrchestrator {
             const reviewed=verify(stored.plan);
             const rows=stored.targets.map((row,i)=>({...reviewed.plan.targets[i],...row,reason:row.reason??reviewed.plan.targets[i].reason,state:row.state as RowState}));
             const counts:Record<string,number>={};for(const row of rows)counts[row.state]=(counts[row.state]??0)+1;
-            return {planId:id,state:stored.state as RunState,rows,counts};
+            return {planId:id,state:stored.state as RunState,createdAt:stored.createdAt,rows,counts};
         };
         return planId?describe(planId):{runs:this.stores.tasks.listFolderProductionRuns(scope).map(describe)};
     }

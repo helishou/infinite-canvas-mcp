@@ -36,6 +36,8 @@ export type StudioInboxItem = {
     logId?: string;
     runtimeTaskId?: string;
     retryBlocked?: string;
+    /** A folder receipt is not a database pipeline job or a historical log. */
+    folderState?: string;
     observationOnly?: boolean;
     /** 流水线作业已达重试上限被熔断：只有用户显式确认的手动重试才会重排。 */
     retryExhausted?: boolean;
@@ -353,7 +355,7 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
         const reasonClass = reasonClassOf(item.detail);
         // 日志派生项与真作业失败同 kind+同因不得同卡：前者不可重排、后者可重排，
         // 混卡会让「全部重试 N 项」冒充日志项已被重排（2026-12-12 第4集 5 条预设下线日志实证）。
-        const key = `${kind}|${item.logOnly ? "logOnly" : "job"}|${item.segmentStep || ""}|${item.observationOnly ? "observation" : "execution"}|${reasonClass}`;
+        const key = `${kind}|${item.folderState ? "folder:"+item.folderState : item.logOnly ? "logOnly" : "job"}|${item.segmentStep || ""}|${item.observationOnly ? "observation" : "execution"}|${reasonClass}`;
         const existing = groups.get(key);
         if (existing) { existing.items.push(item); continue; }
         const reason = reasonClass === "EPISODE_GONE"
@@ -364,7 +366,7 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
                     ? "ComfyUI 连接或任务状态查询失败：请先核对原任务与引擎连接状态。"
                     : item.detail;
         groups.set(key, {
-            key, kind, severity: kind === "stage_gap" ? "warning" : "error",
+            key, kind, severity: kind === "stage_gap" || item.folderState && item.severity==="warning" ? "warning" : "error",
             title: item.title, detail: guidance(item),
             reason,
             items: [item], episodeId: item.episodeId, segmentId: item.segmentId,
@@ -377,7 +379,7 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
             : group.kind === "segment_failed" ? "剧情段视频生成失败"
                 : group.kind === "stage_gap" ? "阶段缺口" : "改编拆镜失败";
         // 日志派生组只报历史失败数，不冒充可重排的改编拆镜失败；真作业组标题才与按钮集合同口径。
-        group.title = group.items[0]?.observationOnly
+        group.title = group.items[0]?.folderState ? `${group.items.length} 项${group.items[0].title.split(" · ").at(-1)}` : group.items[0]?.observationOnly
             ? `${group.items.length} 项原任务待核对`
             : group.items[0]?.logOnly
             ? group.kind === "segment_failed"

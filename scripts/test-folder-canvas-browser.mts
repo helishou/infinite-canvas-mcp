@@ -240,11 +240,9 @@ try{
  }
  // Real local route + SQLite plan, without starting the worker or engine.
  const productionPanel=page.getByTestId("folder-production-panel");
- await productionPanel.getByRole("button",{name:"整集生产",exact:true}).click();
+ await page.locator("[data-studio-release-all]").click();
  const prodDialog=page.getByRole("dialog",{name:"后台生产"});await prodDialog.waitFor();
- await prodDialog.getByRole("combobox").first().click();
- await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content").filter({hasText:"Episode"}).click();
- await prodDialog.getByRole("combobox").first().press("Escape");
+ await prodDialog.getByText("Episode",{exact:true}).waitFor();
  await prodDialog.getByRole("combobox").nth(1).click();
  await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content").filter({hasText:"Fixture model"}).click();
  await prodDialog.getByRole("button",{name:"核对实际输入"}).click();
@@ -255,7 +253,7 @@ try{
  await prodDialog.getByRole("button",{name:"继续生产"}).click();
  await prodDialog.getByRole("button",{name:"暂停生产"}).waitFor();
  const status=await (await fetch(endpoint+"/folder-projects/production/status?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root})})).json();
- assert.equal(status.runs.length,1);assert.equal(status.runs[0].rows.length,2);
+ assert.equal(status.runs.length,1);assert.equal(status.runs[0].rows.length,2);assert.ok(Number.isFinite(Date.parse(status.runs[0].createdAt)));
  await prodDialog.getByRole("button",{name:"关闭"}).click();await prodDialog.waitFor({state:"hidden"});
  await productionPanel.locator('[data-studio-queue-toggle]').click();
  await productionPanel.locator('[data-studio-queue-row]').first().waitFor();
@@ -263,9 +261,18 @@ try{
  assert.equal((await productionPanel.locator('[data-studio-queue-count="waiting"] b').innerText()).trim(),"2");
  assert.equal(await page.locator('[data-studio-queue-bar]').count(),1);
  const planId=status.runs[0].planId;
+ // The original Inbox reads the same persistent queue, not the DB drama pipeline.
+ assert.ok(db.updateFolderProductionTarget(planId,0,status.runs[0].rows[0].state,{state:"failed",reason:"fixture engine failure"}));
+ await page.getByRole("button",{name:/待处理/}).first().click();
+ const inbox=page.locator("[data-studio-inbox]");
+ await inbox.getByText("fixture engine failure",{exact:true}).first().waitFor({timeout:15000});
+ await inbox.getByRole("button",{name:"查看本段视频与任务"}).first().click();
+ await page.getByTestId("folder-execution").waitFor();
+ await page.locator(".ant-modal-close:visible").first().click();
+ await page.getByTestId("folder-execution").waitFor({state:"hidden"});
  fs.unlinkSync(path.join(root,"episodes/ep/prompts/c2.md"));
  const cancellation=await (await fetch(endpoint+"/folder-projects/production/control?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root,planId,action:"cancel"})})).json();
- assert.equal(cancellation.state,"cancelled");assert.equal(cancellation.counts.cancelled,2);
+ assert.equal(cancellation.state,"cancelled");assert.equal(cancellation.counts.cancelled,1);assert.equal(cancellation.counts.failed,1);
  put("episodes/ep/prompts/c2.md","External prompt <Picture 1>");
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
  console.log(process.env.STUDIO_GENERATION_ONLY?"Whole episode production controls OK":"Folder canvas: Studio opening, prompt save, layout reload, scene replacement, file preview, external refresh, missing-prompt recovery and file quality review and durable production controls passed.");

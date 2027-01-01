@@ -38,7 +38,7 @@ type Group = InboxGroup;
 type GroupKind = Group["kind"];
 
 
-export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJob, onInspectTask, unlistedRetryJobs = 0, onReleaseMedia, onOpenAssets, onOpenSegment, bulkRetryableCount, onOpenChanged, onOpenFinal }: {
+export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJob, onInspectTask, unlistedRetryJobs = 0, onReleaseMedia, onOpenAssets, onOpenSegment, bulkRetryableCount, onOpenChanged, onOpenFinal, folderMode = false }: {
     inbox: StudioInboxItem[];
     scriptReviews?: readonly ScriptReviewTarget[];
     onScriptReview?: (episodeId: string) => void;
@@ -67,6 +67,7 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
     bulkRetryableCount?: number;
     onOpenChanged?: (episodeId:string) => void;
     onOpenFinal?: (episodeId:string) => void;
+    folderMode?: boolean;
 }) {
     const { modal } = App.useApp();
     const { t } = useTranslation();
@@ -101,7 +102,7 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
             });
         }
         // 2) 视频提示词待审阅：segments 已生成但还没发布成片 → 去审阅各段提示词与参考图
-        const reviewEps = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0);
+        const reviewEps = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0 && (!folderMode || (ep.videoReady??0)<ep.segmentCount));
         if (reviewEps.length) {
             for (const ep of reviewEps) out.push({
                 key: `review:${ep.id}`, kind: "review" as GroupKind, severity: "info",
@@ -133,7 +134,7 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
             });
         }
         return out;
-    }, [inbox, episodes, paused, pauseReason, scriptReviews, reviewEpisodeIds, t]);
+    }, [inbox, episodes, paused, pauseReason, scriptReviews, reviewEpisodeIds, t, folderMode]);
 
     const failCount = unlistedRetryJobs + inbox.filter((i) => ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
     // 可重试口径与按钮入参同一集合：仅真作业行（job_failed 或带 jobId 且非 logOnly）；
@@ -144,7 +145,7 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
     // 同口径取失败组（episode_error/cast_failed/segment_failed）的 items，不用 inbox.kind 计数，避免两处打架。
     const listedRetryableCount = inboxBulkRetryableCount(groups.flatMap(g=>expanded.has(g.key)?g.items:g.items.slice(0,8)));
     // 对齐影策统计头「M 集待审阅」：仅计视频提示词待审阅（已就绪待开始生成的单列一类）
-    const reviewCount = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
+    const reviewCount = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0 && (!folderMode || (ep.videoReady??0)<ep.segmentCount)).length;
     const sections: InboxSection[] = ["decision", "generation", "review"];
     const sectionGroups = sections.map(kind => ({ kind, groups: groups.filter(group => inboxSectionOf(group) === kind) }));
 
@@ -267,6 +268,7 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
         const ep = it.episodeId ? byEpisode.get(it.episodeId) : undefined;
         const prefix = it.episodeNo ? `第${it.episodeNo}集` : ep ? `第${ep.no}集` : "剧目";
         const number = ep?.segmentNumbers?.[it.currentSegmentId || it.segmentId || ""];
+        if (it.folderState) return it.title;
         if (it.kind === "segment_failed") return `${prefix} · ${number ? `第${number}段` : "段落" + (index === undefined ? "" : "记录 " + (index + 1))}${it.segmentStep === "prompt" ? "提示词撰写失败" : it.observationOnly ? "视频任务待核对" : "视频生成失败"}`;
         if (it.kind === "cast_failed") return `${prefix} · 参考图生成失败${index === undefined ? "" : "（" + (index + 1) + "）"}`;
         return it.title;
@@ -292,7 +294,7 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
                     ) : null}
                     {!statsPending && failCount ? (
                         <span className="inline-flex h-6 items-center gap-1 rounded-full border border-transparent bg-destructive/10 px-2 text-xs text-destructive">
-                            <CircleAlert className="size-3.5" /> {retryableCount} 项失败可重试{logOnlyCount ? ` · ${logOnlyCount} 项历史日志不可重试` : ""}
+                            <CircleAlert className="size-3.5" /> {folderMode ? `${failCount} 项生产异常待处理` : <>{retryableCount} 项失败可重试{logOnlyCount ? ` · ${logOnlyCount} 项历史日志不可重试` : ""}</>}
                         </span>
                     ) : null}
                     {scriptReviews.length ? <span className="inline-flex h-6 items-center gap-1 rounded-full bg-amber-500/10 px-2 text-xs text-foreground"><Eye className="size-3.5" />{t("studioScriptReview.inboxCount", { count: reviewEpisodeIds.size })}</span> : null}
@@ -323,11 +325,11 @@ export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, epis
                         <Unlock className="size-3" /> 放行媒体
                     </button>
                 ) : null}
-                <button type="button" disabled={isRefreshing || retryableCount === 0} onClick={onRetryAll}
+                {!folderMode&&<button type="button" disabled={isRefreshing || retryableCount === 0} onClick={onRetryAll}
                     title={retryableCount ? "重试后端可重排的失败作业" : "没有可批量重试的作业"}
                     className={`flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50 ${onReleaseMedia ? "" : "ml-auto"}`}>
                     <RotateCcw className="size-3" /> {unlistedRetryJobs > 0 ? "重试已确认项" : "全部重试"}
-                </button>
+                </button>}
             </div>
 
             <div className="flex shrink-0 flex-wrap gap-2 border-b border-border px-5 py-2" data-studio-inbox-sections>

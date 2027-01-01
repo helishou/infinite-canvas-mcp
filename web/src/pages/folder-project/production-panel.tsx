@@ -1,17 +1,15 @@
 import {useEffect,useMemo,useRef,useState} from "react";
 import {Alert,Button,Input,Modal,Progress,Select,Tag} from "antd";
 import {useTranslation} from "react-i18next";
-import {folderModels,folderProductionPreview,folderProductionStart,folderQueue,folderProductionControl,type FolderSnapshot,type FolderReviewedProductionPlan,type FolderQueueSnapshot} from "@/services/folder-project-api";
+import {folderModels,folderProductionPreview,folderProductionStart,folderProductionControl,type FolderSnapshot,type FolderReviewedProductionPlan,type FolderQueueSnapshot} from "@/services/folder-project-api";
 
 import {folderQueueRows,folderQueueCounts,queueActive,queueException,type FolderQueueRow} from "./queue-model";
 
-export function FolderProductionPanel({snapshot,blocked,onInspect}:{snapshot:FolderSnapshot;blocked:boolean;onInspect:(row:FolderQueueRow)=>void}){
+export function FolderProductionPanel({snapshot,blocked,onInspect,queue,queueError,refresh,requestOpen}:{snapshot:FolderSnapshot;blocked:boolean;onInspect:(row:FolderQueueRow)=>void;queue:FolderQueueSnapshot|null;queueError:string;refresh:()=>Promise<unknown>;requestOpen:{id:number;episodes:string[]}|null}){
     const {t}=useTranslation(),label=(key:string)=>t("folderProject."+key);
-    const [open,setOpen]=useState(false),[models,setModels]=useState<{id:string;name:string}[]>([]),[model,setModel]=useState(""),[size,setSize]=useState(""),[episodes,setEpisodes]=useState<string[]>([]),[plan,setPlan]=useState<FolderReviewedProductionPlan|null>(null),[queue,setQueue]=useState<FolderQueueSnapshot|null>(null),[queueError,setQueueError]=useState(""),[queueOpen,setQueueOpen]=useState(false),[filter,setFilter]=useState<"all"|"active"|"failed">("all"),[chosen,setChosen]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
-    const live=useRef(true),locked=useRef(false),epoch=useRef(0);
-    useEffect(()=>{live.current=true;return()=>{live.current=false;epoch.current++;};},[]);
-    const refresh=async(signal?:AbortSignal)=>{const current=++epoch.current;try{const result=await folderQueue(snapshot.sessionId,signal);if(live.current&&current===epoch.current&&!signal?.aborted){setQueue(result);setQueueError("");}}catch(e){if(live.current&&current===epoch.current&&!signal?.aborted )setQueueError(e instanceof Error?e.message:String(e));}};
-    useEffect(()=>{const controller=new AbortController();let pending=false;const tick=()=>{if(pending||locked.current||document.hidden)return;pending=true;void refresh(controller.signal).finally(()=>{pending=false;});};tick();const timer=window.setInterval(tick,open||queueOpen?2500:6000);return()=>{controller.abort();window.clearInterval(timer);};},[snapshot.sessionId,open,queueOpen]);
+    const [open,setOpen]=useState(false),[models,setModels]=useState<{id:string;name:string}[]>([]),[model,setModel]=useState(""),[size,setSize]=useState(""),[episodes,setEpisodes]=useState<string[]>([]),[plan,setPlan]=useState<FolderReviewedProductionPlan|null>(null),[queueOpen,setQueueOpen]=useState(false),[filter,setFilter]=useState<"all"|"active"|"failed">("all"),[chosen,setChosen]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
+    const live=useRef(true),locked=useRef(false);
+    useEffect(()=>{live.current=true;return()=>{live.current=false;};},[]);
     const act=async(work:()=>Promise<void>)=>{if(locked.current)return;locked.current=true;setBusy(true);setError("");try{await work();}catch(e){if(live.current)setError(e instanceof Error?e.message:String(e));}finally{locked.current=false;if(live.current)setBusy(false);}};
     const runs=queue?.runs??[];
     const allRows=useMemo(()=>queue?folderQueueRows(queue):[],[queue]);
@@ -21,7 +19,9 @@ export function FolderProductionPanel({snapshot,blocked,onInspect}:{snapshot:Fol
     const rowLabel=(row:FolderQueueRow)=>`${snapshot.episodes[row.episodeId]?.title??row.episodeId} · ${ordinal.get(JSON.stringify([row.episodeId,row.clipId]))??row.clipId}`;
     const stateLabel=(state:string)=>label(state==="registered"||state==="queued"?"status_"+state:state==="selection-skipped"?"capture_selection-skipped":"production_row_"+state);
     const active=runs.find(r=>r.state==="running"||r.state==="paused"),current=runs.find(r=>r.planId===chosen)??active??runs[0];
-    const show=()=>{setOpen(true);setPlan(null);setEpisodes([]);void act(async()=>{const result=await folderModels(snapshot.sessionId);if(live.current)setModels(result.models);await refresh();});};
+    const show=(preselected:string[]=[])=>{setOpen(true);setPlan(null);setEpisodes(preselected);void act(async()=>{const result=await folderModels(snapshot.sessionId);if(live.current)setModels(result.models);await refresh();});};
+    const shown=useRef(0);
+    useEffect(()=>{if(requestOpen&&requestOpen.id!==shown.current){shown.current=requestOpen.id;show(requestOpen.episodes);}},[requestOpen]);
     const preview=()=>void act(async()=>{if(blocked)return;const targets=episodes.flatMap(episodeId=>snapshot.episodes[episodeId].scenes.flatMap(sceneId=>snapshot.episodes[episodeId].sceneRecords[sceneId].clips.map(clip=>({episodeId,clipId:clip.id}))));const result=await folderProductionPreview(snapshot.sessionId,{targets,...(model?{model}:{}),...(size.trim()?{size:size.trim()}:{}),skipCurrentSelected:true});if(live.current)setPlan(result.plan);});
     const start=()=>void act(async()=>{if(!plan||blocked)return;const next=await folderProductionStart(snapshot.sessionId,plan);if(live.current){setChosen(next.planId);setPlan(null);await refresh();}});
     const control=(action:"pause"|"resume"|"cancel")=>void act(async()=>{if(!current)return;await folderProductionControl(snapshot.sessionId,current.planId,action);await refresh();});
@@ -40,7 +40,7 @@ export function FolderProductionPanel({snapshot,blocked,onInspect}:{snapshot:Fol
         <div data-studio-global-queue-summary role="region" aria-label={t("studioLayout.dramaQueue")} className="studio-queue-summary text-xs tabular-nums">
             {queue&&!queueError?<div className="studio-queue-counts" data-studio-global-counts>{([['running','queueRunning'],['waiting','queueWaiting'],['done','queueDone']] as const).map(([id,key])=><span key={id} data-studio-queue-count={id}>{t("studioLayout."+key)} <b>{counts[id]}</b></span>)}</div>:<span data-studio-queue-unavailable>{t(queueError?"studioLayout.queueUnavailable":"studioLayout.queueNoData")}</span>}
             <Button data-studio-global-failures type="text" size="small" onClick={()=>{setFilter("failed");setQueueOpen(true);}}>{label("productionExceptions")} {queue&&!queueError?counts.exceptions:"—"}</Button>
-            <Button data-studio-queue-retry type="text" size="small" onClick={show}>{label(active?"productionProgress":"productionOpen")}</Button>
+            <Button data-studio-queue-retry type="text" size="small" onClick={()=>show()}>{label(active?"productionProgress":"productionOpen")}</Button>
             {active&&<span data-studio-last-tick>{label("production_state_"+active.state)} {(active.counts.completed??0)+(active.counts.skipped??0)}/{active.rows.length}</span>}
         </div>
         <Modal open={open} title={label("productionTitle")} width={850} onCancel={()=>{if(!busy)setOpen(false);}} footer={<Button disabled={busy} onClick={()=>setOpen(false)}>{label("batchClose")}</Button>}>

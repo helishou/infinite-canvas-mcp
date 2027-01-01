@@ -3194,7 +3194,7 @@ export class BackendDatabase {
     /** A compact queue projection; filter by exact original scope before joins. */
     listFolderCaptureIntents(scope:string) {
         return this.db.prepare(`SELECT c.task_id,c.root,c.project_id,c.episode_id,c.clip_id,c.attempt_id,c.input_hash,c.state,c.reason,
-            a.scope admission_scope,a.attempt_id admission_attempt_id,a.input_hash admission_input_hash,a.state admission_state,
+            a.scope admission_scope,a.attempt_id admission_attempt_id,a.input_hash admission_input_hash,a.state admission_state,a.created_at admission_created_at,
             t.kind task_kind,t.status task_status,t.model,t.progress,t.error,t.updated_at task_updated_at,h.terminal_status pruned_status
             FROM folder_capture_intents c
             LEFT JOIN folder_execution_admissions a ON a.task_id=c.task_id
@@ -3202,7 +3202,7 @@ export class BackendDatabase {
             WHERE c.scope=? ORDER BY c.updated_at DESC,c.task_id`).all(scope).map(row=>({
                 taskId:String(row.task_id),root:String(row.root),projectId:String(row.project_id),episodeId:String(row.episode_id),clipId:String(row.clip_id),attemptId:String(row.attempt_id),inputHash:String(row.input_hash),
                 state:String(row.state),reason:row.reason?String(row.reason):undefined,admissionScope:row.admission_scope,admissionAttemptId:row.admission_attempt_id,admissionInputHash:row.admission_input_hash,admissionState:row.admission_state,
-                taskKind:row.task_kind,taskStatus:row.task_status?String(row.task_status):undefined,model:row.model?String(row.model):undefined,progress:Number(row.progress??0),error:row.error?String(row.error):undefined,updatedAt:row.task_updated_at?String(row.task_updated_at):undefined,prunedStatus:row.pruned_status
+                taskKind:row.task_kind,taskStatus:row.task_status?String(row.task_status):undefined,model:row.model?String(row.model):undefined,progress:Number(row.progress??0),error:row.error?String(row.error):undefined,updatedAt:row.task_updated_at?String(row.task_updated_at):undefined,prunedStatus:row.pruned_status,createdAt:row.admission_created_at?String(row.admission_created_at):undefined
             }));
     }
     listFolderCapturePending(limit:number) {
@@ -3244,7 +3244,7 @@ export class BackendDatabase {
         if(!row)return null;
         const targets=this.db.prepare("SELECT * FROM folder_production_targets WHERE plan_id=? ORDER BY ordinal").all(planId).map(r=>({
             ordinal:Number(r.ordinal),state:String(r.state),attemptId:String(r.attempt_id),taskId:r.task_id?String(r.task_id):undefined,expectedHash:r.expected_hash?String(r.expected_hash):undefined,reason:r.reason?String(r.reason):undefined}));
-        return {planId:String(row.plan_id),root:String(row.root),scope:String(row.scope),projectId:String(row.project_id),state:String(row.state),plan:JSON.parse(String(row.plan_json)) as unknown,targets};
+        return {planId:String(row.plan_id),root:String(row.root),scope:String(row.scope),projectId:String(row.project_id),state:String(row.state),createdAt:String(row.created_at),plan:JSON.parse(String(row.plan_json)) as unknown,targets};
     }
     listFolderProductionRuns(scope?:string){
         const rows=scope===undefined?this.db.prepare("SELECT plan_id FROM folder_production_runs r WHERE state IN ('running','paused') OR (state='cancelled' AND EXISTS(SELECT 1 FROM folder_production_targets t WHERE t.plan_id=r.plan_id AND t.state NOT IN ('completed','skipped','blocked','failed','cancelled'))) ORDER BY updated_at,plan_id").all():

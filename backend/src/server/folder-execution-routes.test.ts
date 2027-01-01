@@ -93,7 +93,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     allowExecution=false;assert.equal((await plan()).status,400);allowExecution=true;
     hold=true;const run=await action("run",initial);assert.equal(run.status,201,JSON.stringify(run.data));const taskId=run.data.attempt.taskId;
     const replay=await action("run",initial);assert.equal(replay.data.attempt.taskId,taskId);
-    const live=(await queue()).find((r:any)=>r.taskId===taskId);assert.ok(["queued","running"].includes(live.state));assert.equal(live.clipId,"c");assert.equal(live.episodeId,"ep");assert.equal(live.attemptId,initial.attemptId);
+    const live=(await queue()).find((r:any)=>r.taskId===taskId);assert.ok(["queued","running"].includes(live.state));assert.equal(live.clipId,"c");assert.equal(live.episodeId,"ep");assert.equal(live.attemptId,initial.attemptId);assert.ok(Number.isFinite(Date.parse(live.createdAt)));
     assert.equal((await queue()).length,1);
     assert.equal((await action("run",{...initial,attemptId:randomUUID()})).status,400);
     assert.equal((await action("capture",{...target,attemptId:initial.attemptId})).status,400);

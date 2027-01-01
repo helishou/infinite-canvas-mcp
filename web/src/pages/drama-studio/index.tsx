@@ -3,6 +3,8 @@ import { FolderExecutionPanel } from "../folder-project/execution-panel";
 import {StudioDirectingRules} from "./studio-directing-rules";
 import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
 import {FolderProductionPanel} from "@/pages/folder-project/production-panel";
+import {folderInboxItems,folderEpisodeQueueStatuses,folderCurrentQueue} from "./folder-studio-queue";
+import {folderQueueCounts} from "@/pages/folder-project/queue-model";
 import {FolderRecoveryPanel} from "@/pages/folder-project/recovery-panel";
 import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
 import "./studio-queue-bar.css";
@@ -65,7 +67,7 @@ import { currentStudioBlocker, episodeSchedulerLabel, episodeDisplayStatus, stud
 import { composeClipSeconds } from "./studio-final-preview";
 import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { studioEpisodeCanvasQuery, studioProductionQuery } from "./studio-queries";
 import { requireStudioLiveClip, studioLiveClipIndex } from "./studio-live-clips";
 import { Dropdown, Modal, Popover, Tooltip, type MenuProps } from "antd";
@@ -110,7 +112,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
-import { fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, type FolderCatalogEntry } from "@/services/folder-project-api";
+import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
@@ -592,7 +594,17 @@ function DramaStudioInner() {
     const [query, updateQuery] = useStudioQueryNavigation();
     const folders = useCanvasStore((state) => state.folders);
     const hydrated = useCanvasStore((state) => state.hydrated);
+    const backendUrl = useBackendStore((state) => state.url);
     const folderSnapshot = source.kind === "folder" ? source.folder.snapshot : null;
+    const folderQueueRead=useQuery({queryKey:["folder-studio-queue",backendUrl,folderSnapshot?.sessionId],enabled:!!folderSnapshot,
+        queryFn:({signal})=>folderQueue(folderSnapshot!.sessionId,signal),refetchInterval:query=>query.state.data?.runs.some(r=>r.state==="running")||query.state.data?.tasks.some(t=>["running","queued","capturing"].includes(t.state))?2500:6000,refetchIntervalInBackground:false,retry:false});
+    const folderQueueData=folderQueueRead.data??null;
+    const folderQueueError=folderQueueRead.isError?String(folderQueueRead.error instanceof Error?folderQueueRead.error.message:folderQueueRead.error):"";
+    const folderInbox=useMemo(()=>folderSnapshot&&folderQueueData?folderInboxItems(folderSnapshot,folderQueueData):[],[folderSnapshot,folderQueueData]);
+    const folderCurrent=useMemo(()=>folderSnapshot&&folderQueueData?folderCurrentQueue(folderSnapshot,folderQueueData).rows:[],[folderSnapshot,folderQueueData]);
+    const folderCounts=useMemo(()=>folderQueueCounts(folderCurrent),[folderCurrent]);
+    const [folderProductionOpen,setFolderProductionOpen]=useState<{id:number;sessionId:string;episodes:string[]}|null>(null);
+    const requestFolderProduction=(episodes:string[])=>{if(folderSnapshot)setFolderProductionOpen(previous=>({id:(previous?.id??0)+1,sessionId:folderSnapshot.sessionId,episodes}));};
 
     const dbDramaFolders = useMemo(
         () => folders.filter((folder) => folder.isDrama).slice().sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)),
@@ -630,7 +642,6 @@ function DramaStudioInner() {
 
     // 全自动流水线状态（影策服务端自动编排的本地等价物），运行时每 3s 轮询。
     // 提前到 useStudioData 之前声明：数据 hook 需要「流水线是否在跑」来决定是否轮询制作稿/成片。
-    const backendUrl = useBackendStore((state) => state.url);
     const pipelineOwner = JSON.stringify([backendUrl, dramaId]);
     const retryOwnerRef = useRef(pipelineOwner);
     retryOwnerRef.current = pipelineOwner;
@@ -693,10 +704,12 @@ function DramaStudioInner() {
     }, [data.assets]);
     const {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
-        inbox: hookInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, currentSegmentJobs, prodByEpisodeId,
+        inbox: databaseInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, currentSegmentJobs, prodByEpisodeId,
         sourceChapterTruth, firstSampleReady,
         loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, renameEpisode,
     } = data;
+
+    const hookInbox=source.kind==="folder"?folderInbox:databaseInbox;
 
     // 强一致分集游标：plan_done=true 后设置页的分集方式/结果一律锁写。
     const [planningState, setPlanningState] = useState<{ planDone: boolean; planCursor: number; lastChapterIndex: number }>({ planDone: false, planCursor: 0, lastChapterIndex: 0 });
@@ -1296,6 +1309,7 @@ function DramaStudioInner() {
 
     /** Show and freeze the exact admission list. This API starts the drama pipeline, not an exclusive per-episode run. */
     const confirmReleaseAll = () => {
+        if(source.kind==="folder"){requestFolderProduction(studioMediaAdmissionTargets(episodes).map(ep=>ep.id));return;}
         if (folderBlock() || cannotToggle) return;
         const targets = studioMediaAdmissionTargets(episodes);
         if (!targets.length) return void message.info("当前没有可加入制作的分集");
@@ -1391,6 +1405,7 @@ function DramaStudioInner() {
     }, [hookInbox, pipeline?.jobs]);
 
     const episodeScheduler = useMemo(() => {
+        if(folderSnapshot&&folderQueueData)return folderEpisodeQueueStatuses(folderSnapshot,folderQueueData);
         const rowsByEpisode = new Map<string, Array<Record<string, unknown>>>();
         for (const row of [...(pipeline?.jobs || []), ...(pipeline?.segmentJobs || [])]) {
             const id = String(row.episodeId || "");
@@ -1400,7 +1415,7 @@ function DramaStudioInner() {
             rowsByEpisode.set(id, group);
         }
         return new Map(episodes.map(ep => [ep.id, episodeSchedulerLabel(ep, pipeline?.episodeExecution?.[ep.id], rowsByEpisode.get(ep.id))]));
-    }, [episodes, pipeline?.episodeExecution, pipeline?.jobs, pipeline?.segmentJobs]);
+    }, [episodes, pipeline?.episodeExecution, pipeline?.jobs, pipeline?.segmentJobs,folderSnapshot,folderQueueData]);
     const studioBlocker = useMemo(() => currentStudioBlocker(episodes, episodeScheduler, pipeline), [episodes, episodeScheduler, pipeline]);
     const visibleEpisodes = useMemo(() => {
         const q = deferredSearch.trim();
@@ -1980,6 +1995,12 @@ function DramaStudioInner() {
         });
     };
 
+    const openFolderTask=(episodeId?:string,clipId?:string)=>{
+        if(!episodeId||!clipId||!folderSnapshot?.episodes[episodeId]?.scenes.some(scene=>folderSnapshot.episodes[episodeId].sceneRecords[scene].clips.some(c=>c.id===clipId)))return void message.warning("原分段已不在当前文件工程，未提交新任务");
+        openEpisodeWorkspace(episodeId,"shots");
+        setFolderRun({sessionId:folderSnapshot.sessionId,episodeId,clipId});
+    };
+
     /** 待处理 cast_failed：跳项目资产页并选中出错集（真实导航）。 */
     const openAssetsFor = (episodeId?: string) => {
         updateQuery(latest => {
@@ -2363,7 +2384,16 @@ function DramaStudioInner() {
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
     const queuePipeline = useMemo(() => pipeline ? { ...pipeline, segmentJobs: currentSegmentJobs } : null, [pipeline, currentSegmentJobs]);
     const bottom = useMemo(() => studioProgressCounts(queuePipeline, clipTaskIndex, pipeline), [queuePipeline, clipTaskIndex, pipeline]);
-    const progress = deriveStudioProgress({
+    const folderPaused=folderQueueData?.runs.some(r=>r.state==="paused")??false;
+    const folderProgressState = folderQueueError ? {state:"unavailable" as const,label:"状态不可用",heading:"状态不可用",description:folderQueueError}
+        : !folderQueueData ? {state:"checking" as const,label:"查询中",heading:"读取文件工程任务",description:"正在读取原任务队列。"}
+        : folderCounts.running ? {state:"active" as const,label:"制作中",heading:"后台生产",description:`${folderCounts.running} 项正在执行或归档。`}
+        : folderPaused ? {state:"paused" as const,label:"已暂停",heading:"后台生产已暂停",description:"在整集生产中继续或取消。"}
+        : folderCounts.exceptions ? {state:"failed" as const,label:"有待处理项",heading:"存在生产异常",description:`${folderCounts.exceptions} 项需要检查原任务或选片。`}
+        : folderCounts.waiting ? {state:"queued" as const,label:"等待中",heading:"后台生产等待",description:`${folderCounts.waiting} 项等待执行或依赖。`}
+        : total&&completed===total ? {state:"done" as const,label:"可审片",heading:"当前选片已齐",description:"可以连续审片，无需整集合成。"}
+        : {state:"ready" as const,label:"待生成",heading:"文件工程已打开",description:"选择分集、核对输入后提交后台生产。"};
+    const progress = source.kind==="folder"?{...folderProgressState,bible:"idle" as const,plan:"idle" as const,failedJobId:undefined}:deriveStudioProgress({
         pipeline, counts: bottom, request: pipelineRequest, unavailable: !connected || pipelineReadFailed,
         pauseReason: pauseReasonLabel(backendPauseReason), awaitingMedia, completed: pipelineAllDone,
     });
@@ -2399,7 +2429,7 @@ function DramaStudioInner() {
                 ? { ...item, observationOnly: true } : item);
         return [...formalRecoveryItems, ...history];
     }, [hookInbox, formalRecoveryItems]);
-    const bulkRetryableCount = batchRecoveryJobs.size;
+    const bulkRetryableCount = source.kind==="folder"?0:batchRecoveryJobs.size;
 
     // 底部队列失败项：覆盖 inbox 全部真实失败 kind（cast_failed 参考图 / segment_failed 段视频 /
     // episode_error 分集错误 / job_failed 任务失败），排除 stage_gap（规划缺口非生成失败）。
@@ -2410,7 +2440,7 @@ function DramaStudioInner() {
     // 单独提交失败没有流水线作业行；保留 state 派生的 logOnly 段失败，流水线段行按段和操作去重。
     const errorInbox = useMemo(() => inbox.filter((item) => {
         if (item.kind === "stage_gap") return false;
-        if (item.kind === "segment_failed") return Boolean(item.logOnly && item.segmentId);
+        if (item.kind === "segment_failed") return Boolean((item.logOnly||item.folderState) && item.segmentId);
         if (item.kind === "job_failed") return true;
         return Boolean((item as { jobId?: string }).jobId);
     }), [inbox]);
@@ -3211,7 +3241,7 @@ function DramaStudioInner() {
                                 </button>
                             ) : null}
                             {progress.state === "unavailable" && (current || topTab !== "制作") ? (
-                                <button type="button" onClick={readPipeline} disabled={!dramaId}
+                                <button type="button" onClick={()=>source.kind==="folder"?void folderQueueRead.refetch():void readPipeline()} disabled={!dramaId}
                                     className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs hover:bg-muted">
                                     <RefreshCw className="size-3.5" /> 刷新状态
                                 </button>
@@ -3917,11 +3947,12 @@ function DramaStudioInner() {
                             scriptReviews={scriptReviews}
                             onScriptReview={id => openEpisodeWorkspace(id, "story")}
                             episodes={episodes}
-                            loading={inboxLoading || Boolean(dramaId && connected && !pipeline && !pipelineReadFailed)}
-                            unavailable={inboxUnavailable || pipelineReadFailed}
+                            loading={source.kind==="folder"?folderQueueRead.isPending:inboxLoading || Boolean(dramaId && connected && !pipeline && !pipelineReadFailed)}
+                            unavailable={source.kind==="folder"?!!folderQueueError:inboxUnavailable || pipelineReadFailed}
+                            folderMode={source.kind==="folder"}
                             busy={Boolean(busy)}
-                            paused={paused}
-                            pauseReason={pauseReasonLabel(backendPauseReason)}
+                            paused={source.kind==="folder"?folderPaused:paused}
+                            pauseReason={source.kind==="folder"?"后台生产已暂停，可在整集生产中继续或取消。":pauseReasonLabel(backendPauseReason)}
                             onOpenEpisode={(id) => openEpisodeWorkspace(id, "shots")}
                             onReview={(id) => openEpisodeWorkspace(id, "shots")}
                             onOpenFinal={id => openEpisodeWorkspace(id, "clips")}
@@ -3931,11 +3962,11 @@ function DramaStudioInner() {
                             onRetryAll={() => void handleRetryAll()}
                             onRetryJob={confirmRetryJob}
                             unlistedRetryJobs={unlistedRetryJobs}
-                            onInspectTask={(item) => void inspectInboxTask(item)}
-                            onReleaseMedia={handleReleaseMedia}
-                            onOpenAssets={openAssetsFor}
+                            onInspectTask={(item) => source.kind==="folder"?openFolderTask(item.episodeId,item.segmentId):void inspectInboxTask(item)}
+                            onReleaseMedia={source.kind==="folder"?undefined:handleReleaseMedia}
+                            onOpenAssets={source.kind==="folder"?undefined:openAssetsFor}
                             bulkRetryableCount={bulkRetryableCount}
-                            onOpenSegment={(item) => void openStudioSegment(item, "inbox")}
+                            onOpenSegment={(item) => source.kind==="folder"?openFolderTask(item.episodeId,item.segmentId):void openStudioSegment(item, "inbox")}
                         />
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
@@ -3965,11 +3996,7 @@ function DramaStudioInner() {
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
             {source.kind === "folder" ? (folderSnapshot && <FolderProductionPanel key={folderSnapshot.sessionId} snapshot={folderSnapshot}
-                blocked={!!source.folder.error||source.folder.loading||!!source.folder.conflict} onInspect={row=>{
-                    if(!folderSnapshot.episodes[row.episodeId])return;
-                    openEpisodeWorkspace(row.episodeId,"shots");
-                    setFolderRun({sessionId:folderSnapshot.sessionId,episodeId:row.episodeId,clipId:row.clipId});
-                }}/>) : (
+                blocked={!!source.folder.error||source.folder.loading||!!source.folder.conflict} queue={folderQueueData} queueError={folderQueueError} refresh={()=>folderQueueRead.refetch()} requestOpen={folderProductionOpen?.sessionId===folderSnapshot.sessionId?folderProductionOpen:null} onInspect={row=>openFolderTask(row.episodeId,row.clipId)}/>) : (
             <div className="studio-queue-bar relative shrink-0 border-t border-border bg-card" data-studio-queue-bar data-open={queueOpen} data-short={shortQueue}>
                 <div className="studio-queue-anchor" data-studio-short-queue={shortQueue || undefined}>{queueToggle}</div>
                 <div id="studio-queue-content" data-expanded={queueOpen}>

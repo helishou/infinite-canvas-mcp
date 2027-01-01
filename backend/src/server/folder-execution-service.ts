@@ -87,7 +87,7 @@ export class FolderExecutionService {
             else if(row.prunedStatus==="succeeded"&&["captured","selected","selection-skipped"].includes(row.state))state=row.state==="selection-skipped"?"selection-skipped":"completed";
             else if(!row.prunedStatus&&row.admissionState==="reserved"){state="registered";reason="Original attempt registered; resume or close the same receipt";}
             else reason="Original admitted task is unavailable; reconcile the receipt";
-            return {episodeId:row.episodeId,clipId:row.clipId,attemptId:row.attemptId,taskId:row.taskId,state,reason,model:exact?row.model:undefined,progress:exact?row.progress:0,updatedAt:exact?row.updatedAt:undefined};
+            return {episodeId:row.episodeId,clipId:row.clipId,attemptId:row.attemptId,taskId:row.taskId,state,reason,model:exact?row.model:undefined,progress:exact?row.progress:0,updatedAt:exact?row.updatedAt:undefined,createdAt:exact?row.createdAt:undefined};
         });
     }
 
