@@ -277,7 +277,7 @@ try{
  await finalPanel.getByRole("button",{name:"按需合成 MP4",exact:true}).click();
  const finalDialog=page.getByRole("dialog",{name:"按需合成 MP4"});
  await finalDialog.waitFor();assert.equal(await finalDialog.getByRole("button",{name:"按需合成 MP4",exact:true}).isEnabled(),false);
- await finalDialog.getByRole("button",{name:"取消",exact:true}).click();await finalDialog.waitFor({state:"hidden"});
+ await finalDialog.getByRole("button",{name:/^取\s*消$/}).click();await finalDialog.waitFor({state:"hidden"});
  // Complete the isolated selection list with the existing synthetic media.
  // No model call, no production worker.
  const sourceSelection=JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"));
