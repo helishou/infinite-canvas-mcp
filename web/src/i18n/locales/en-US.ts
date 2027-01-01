@@ -1691,6 +1691,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         deleteCastFailed: "Delete failed: {{reason}}",
 
         boardCounts: "{{segments}} clips · {{shots}} shots",
+        boardShotCount: "{{shots}} shots",
         showEpisodeProgress: "View episode progress",
         promptReady: "Prompts ready",
         currentVideos: "Current valid videos",

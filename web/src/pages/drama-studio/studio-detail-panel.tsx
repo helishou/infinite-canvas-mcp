@@ -10,7 +10,6 @@ import {auditStoryboardRhythm} from "@basketikun/canvas-agent/drama/folder-rhyth
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { authorFps, authorDurationSeconds, authorDurationFrames } from "@basketikun/canvas-agent/drama/author-timing";
 import type { EpisodeReviewReadiness } from "./studio-review-banner";
-import { createPortal } from "react-dom";
 import { Fragment, memo, useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -2700,11 +2699,11 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
 
 type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
-function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onDiscussShot, onOpenShotContinuity, segmentFilter = "all", onSegmentFilterChange }: {
+function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onDiscussShot, onOpenShotContinuity, segmentFilter = "all", onSegmentFilterChange }: {
     ep: StudioEpisode;
     segmentFilter?: "all" | "outdated";
     onSegmentFilterChange?: (filter: "all" | "outdated") => void;
-    issues: EpisodeIssue[]; shotToolbarHost?: HTMLElement | null; production: EpisodeProduction | undefined; reviewReadiness?: EpisodeReviewReadiness; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
+    issues: EpisodeIssue[]; production: EpisodeProduction | undefined; reviewReadiness?: EpisodeReviewReadiness; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
     /** 资产真名表：参考图绑定缺 name 时用它兜底显示「角色 参考图 2 · 崇良」。 */
@@ -4453,7 +4452,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const boardLandscape = !boardW || !boardH ? true : boardW >= boardH;
 
     const toolbar = (
-            <div className={cn("min-w-0 shrink-0", selected.size ? "border-b border-border px-2 py-1 md:px-4" : "")} data-studio-progress>
+            <div className={cn("min-w-0", selected.size ? "shrink-0 border-b border-border px-2 py-1 md:px-4" : "ml-auto min-w-0 max-w-full flex-none")} data-studio-progress>
                 <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
                     {selected.size ? (
                         <>
@@ -4603,6 +4602,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                             <Popover trigger={["click"]} placement="bottomLeft" content={
                                 <div data-studio-progress-details className="max-w-[min(72vw,22rem)] space-y-2 text-xs">
                                     <dl className="grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 tabular-nums">
+                                        <dt>{t("studioLayout.boardCounts", { segments: segments.length, shots: shots.length })}</dt><dd />
                                         <dt>{t("studioLayout.promptReady")}</dt><dd>{promptReady}/{segments.length}</dd>
                                         <dt>{t("studioLayout.currentVideos")}</dt><dd>{videoReady}/{segments.length}</dd>
                                         <dt>{t("studioLayout.playableVideos")}</dt><dd>{cards.filter(c => c.videoUrl).length}/{segments.length}</dd>
@@ -4616,7 +4616,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                             }>
                                 <button type="button" data-studio-progress-toggle aria-label={t("studioLayout.showEpisodeProgress")}
                                     className="inline-flex min-h-10 shrink-0 items-center gap-1 rounded px-1 text-xs tabular-nums hover:bg-muted lg:min-h-8">
-                                    {t("studioLayout.boardCounts", { segments: segments.length, shots: shots.length })}<ChevronDown className="size-3 text-muted-foreground" />
+                                    {t("studioLayout.boardShotCount", { shots: shots.length })}<ChevronDown className="size-3 text-muted-foreground" />
                                 </button>
                             </Popover>
                         </>
@@ -4638,7 +4638,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     );
     return (
         <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
-            {shotToolbarHost && !selected.size ? createPortal(toolbar, shotToolbarHost) : toolbar}
+            {selected.size > 0 && toolbar}
             <div className="flex flex-wrap items-center gap-2 px-2 py-1.5 text-xs" data-studio-segment-filter>
                 {(["all", "outdated"] as const).map(filter => <button key={filter} type="button" aria-pressed={!showArchived && effectiveFilter === filter}
                     className="rounded-md border border-border px-2.5 py-1.5 aria-pressed:border-primary aria-pressed:bg-primary/10 aria-pressed:text-primary"
@@ -4662,7 +4662,8 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                         全部恢复（{archivedCards.length}）
                     </button>
                 ) : null}
-                <button type="button" aria-pressed={wideCardDetails} onClick={() => setWideCardDetails(value => !value)} className="ml-auto rounded-md border border-border px-2.5 py-1.5">{wideCardDetails ? "紧凑卡片" : "展开参考与镜头"}</button>
+                <button type="button" aria-pressed={wideCardDetails} onClick={() => setWideCardDetails(value => !value)} className="rounded-md border border-border px-2.5 py-1.5">{wideCardDetails ? "紧凑卡片" : "展开参考与镜头"}</button>
+                {!selected.size && toolbar}
                 {showArchived
                     ? <span className="text-muted-foreground">已归档段已从主列表与批量选择中隐藏；不影响画布与已生成视频，可单段恢复或点「全部恢复」</span>
                     : effectiveFilter === "outdated" && <span className="text-muted-foreground">当前选片仍保留，仅显示输入已变化的段</span>}
@@ -7033,11 +7034,10 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment, segmentFilter, onSegmentFilterChange }: {
+export function StudioDetailPanel({ tab, episode, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment, segmentFilter, onSegmentFilterChange }: {
     tab: DetailTab;
     segmentFilter?: "all" | "outdated";
     onSegmentFilterChange?: (filter: "all" | "outdated") => void;
-    shotToolbarHost?: HTMLElement | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
     episode: StudioEpisode;
@@ -7086,6 +7086,6 @@ export function StudioDetailPanel({ tab, episode, shotToolbarHost, production, r
     const source = useStudioProjectSource();
     if (tab === "clips" && source.kind === "folder") return <FolderFinalPanel key={episode.id} episodeId={episode.id} />;
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptReview={scriptReview} onScriptReviewChanged={onScriptReviewChanged} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel key={JSON.stringify([episode.id, episode.canvasId, dramaId])} segmentFilter={segmentFilter} onSegmentFilterChange={onSegmentFilterChange} issues={issues} shotToolbarHost={shotToolbarHost} ep={episode} production={production} reviewReadiness={reviewReadiness} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
+    if (tab === "shots") return <ShotsPanel key={JSON.stringify([episode.id, episode.canvasId, dramaId])} segmentFilter={segmentFilter} onSegmentFilterChange={onSegmentFilterChange} issues={issues} ep={episode} production={production} reviewReadiness={reviewReadiness} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
     return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

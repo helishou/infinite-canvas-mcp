@@ -827,7 +827,6 @@ function DramaStudioInner() {
             : reason;
     const pauseExplanation = pauseReasonLabel(backendPauseReason) || t("studioLayout.pauseExplanation");
     const [queueOpen, setQueueOpen] = useState(false);
-    const [shotToolbarHost, setShotToolbarHost] = useState<HTMLDivElement | null>(null);
     const shortQueue = useSyncExternalStore(subscribeStudioViewport, shortStudioViewport, () => false);
     const [queueFocusEpisode, setQueueFocusEpisode] = useState<string | null>(null);
     const [queueFilter, setQueueFilter] = useState<"all" | "active" | "failed">("all");
@@ -3459,21 +3458,21 @@ function DramaStudioInner() {
                 {/* 右栏：详情 */}
                 <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：显示本集信息和制作工作区页签 */}
-                    {topTab === "制作" ? <div data-studio-episode-header className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4">
-                        <div className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:flex-wrap lg:gap-x-3 lg:gap-y-2">
+                    {topTab === "制作" ? <div data-studio-episode-header className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4",activeStudioTab==="shots"&&"lg:flex-nowrap")}>
+                        <div className={cn("grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:gap-x-2",activeStudioTab==="shots"?"lg:flex-nowrap":"lg:flex-wrap")}>
                             <button type="button" data-studio-open-episodes aria-controls="studio-episodes" aria-expanded={episodeRailOpen}
                                 onClick={() => { setEpisodeRailOpen(true); setControlsOpen(false); }}
                                 className="row-span-2 flex h-10 min-w-10 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-primary max-[375px]:px-1.5 lg:hidden">
                                 <List className="hidden size-4 min-[375px]:block" /> {t("studioLayout.episodes")}
                             </button>
-                            <span className="col-start-2 row-start-1 shrink-0 text-xs text-muted-foreground max-[375px]:text-[11px]">
-                                {current ? (current.title.trim() === `第 ${current.no} 集` || current.title.trim() === `第${current.no}集` ? currentStatusText : `第 ${current.no} 集 · ${currentStatusText}`) : "未选择剧集"}
+                            <span className={cn("col-start-2 row-start-1 min-w-0 truncate text-xs text-muted-foreground max-[375px]:text-[11px]",activeStudioTab==="shots" && "shrink-0")} title={currentStatusText}>
+                                {current ? (activeStudioTab === "shots" ? `第 ${current.no} 集` : (current.title.trim() === `第 ${current.no} 集` || current.title.trim() === `第${current.no}集` ? currentStatusText : `第 ${current.no} 集 · ${currentStatusText}`)) : "未选择剧集"}
                             </span>
                             {/* 影策 detail.tsx:602-633 的 eyebrow（集号·阶段）与标题是两行；本地并排在同一行，
                                 用极细分隔线断开，避免「第1集·排队中 第1集·标题」读起来像连成一串。 */}
                             {current ? <span aria-hidden className="hidden h-3.5 w-px shrink-0 bg-border lg:block" /> : null}
                             {current && renaming ? (
-                                <span className="col-span-3 col-start-2 row-start-2 flex min-w-0 items-center gap-2">
+                                <span className="col-span-3 col-start-2 row-start-2 flex min-w-0 items-center gap-2 lg:flex-1">
                                     <input
                                         autoFocus
                                         aria-label="集标题"
@@ -3490,12 +3489,12 @@ function DramaStudioInner() {
                                                 e.currentTarget.blur();
                                             }
                                         }}
-                                        className="h-10 w-56 min-w-0 rounded-md border border-primary bg-background px-2 text-base font-semibold outline-none lg:h-7 lg:text-sm"
+                                        className="h-10 w-56 min-w-0 max-w-full rounded-md border border-primary bg-background px-2 text-base font-semibold outline-none lg:h-7 lg:text-sm"
                                     />
-                                    <span className="shrink-0 text-[10px] text-muted-foreground">回车保存 · Esc 取消</span>
+                                    <span className="shrink-0 text-[10px] text-muted-foreground lg:hidden 2xl:inline">回车保存 · Esc 取消</span>
                                 </span>
                             ) : (
-                                <h2 className="col-start-2 row-start-2 min-w-0 max-w-[46ch] truncate text-sm font-semibold" title={current?.title || undefined}>{current?.title || "—"}</h2>
+                                <h2 className="col-start-2 row-start-2 min-w-0 max-w-[46ch] truncate text-sm font-semibold lg:flex-auto" title={current?.title || undefined}>{current?.title || "—"}</h2>
                             )}
                             {current && !renaming ? (
                                 <button
@@ -3514,15 +3513,13 @@ function DramaStudioInner() {
                                 {headDurationSec > 0 && `${Math.floor(Math.round(headDurationSec) / 60)}:${String(Math.round(headDurationSec) % 60).padStart(2, "0")}`}
                             </span>}
                             {current && activeStudioTab !== "shots" ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds, episodeScheduler)} /></span> : null}
-                            {current && currentChanged > 0 ? <button type="button" className="col-span-full flex w-fit items-center rounded px-1.5 py-0.5 text-xs text-amber-600 hover:bg-amber-500/10 dark:text-amber-400" title={currentDisplayStatus?.detail}
+                            {current && activeStudioTab !== "shots" && currentChanged > 0 ? <button type="button" className="col-span-full flex w-fit shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 text-xs text-amber-600 hover:bg-amber-500/10 dark:text-amber-400" title={currentDisplayStatus?.detail}
                                 onClick={() => openEpisodeWorkspace(current.id, "shots", "outdated")}>{t("studioLayout.viewChangedInputs", { count: currentChanged })}</button> : null}
-                            {activeStudioTab === "shots" && <div ref={setShotToolbarHost} data-studio-shot-toolbar-slot className="col-span-full min-w-0 empty:hidden lg:ml-1 lg:flex-1" />}
                             {activeStudioTab !== "shots" && <StudioEpisodeIssues key={current?.id} issues={currentIssues} />}
                         </div>
-                        {/* 右组：分页 + 「…」+ 主操作。shrink-0 保证按钮自身不被压缩；整组放不下时由外层
-                            flex-wrap 换行，且组内也允许换行——任何宽度都不会把按钮推出可视区。 */}
-                        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:gap-2">
-                            <div className="flex max-w-full flex-wrap items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:p-1" aria-label="制作工作台">
+                        {/* 分集导航与段落工具分属两条已有的工作区域；桌面分集导航保持单行。 */}
+                        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:flex-nowrap lg:gap-1.5">
+                            <div className="flex max-w-full flex-wrap items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:flex-nowrap lg:p-1" aria-label="制作工作台">
                                 {WORKSPACE_TABS.map((tab) => {
                                     /* 影策 .drama-tab：高 30 / 左右内边距 16 / 图标 14 + 8 间距，整枚按钮可点；
                                        本地原先只有 8px 内边距且无图标，热区比影策窄一截。 */
@@ -3535,7 +3532,7 @@ function DramaStudioInner() {
                                         aria-pressed={activeStudioTab === tab.key}
                                         onClick={() => openWorkspace(tab.key)}
                                         className={cn(
-                                            "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-1 text-xs transition lg:h-[30px] lg:flex-none lg:gap-2 lg:px-4 lg:text-[11px]",
+                                            "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-1 text-xs transition lg:h-[30px] lg:flex-none lg:gap-1 lg:px-2 lg:text-[11px] 2xl:gap-2 2xl:px-4",
                                             activeStudioTab === tab.key ? "bg-accent font-medium text-accent-foreground" : "text-muted-foreground hover:text-foreground",
                                         )}
                                     >
@@ -3697,7 +3694,6 @@ function DramaStudioInner() {
                                     clipFailureByTarget={clipFailureByTarget}
                                     dramaId={dramaId}
                                     issues={currentIssues}
-                                    shotToolbarHost={shotToolbarHost}
                                     composing={composingIds.has(current.id)}
                                     paused={paused}
 

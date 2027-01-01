@@ -117,11 +117,23 @@ try {
         await goto("A");
         const issue=page.locator("[data-studio-episode-issues]"), board=page.locator("[data-studio-progress]"), footer=page.locator("[data-studio-global-queue-summary]");
         await issue.waitFor({timeout:240000}).catch(async(e)=>{console.log("URL",page.url(),"body",(await page.locator("body").innerText()).slice(0,3500),"requests",reads.slice(-20));throw e;});
-        assert.match(await board.locator("[data-studio-progress-toggle]").innerText(),/14 段 · 44 镜/);assert.equal(await issue.count(),1);assert.match(await issue.innerText(),/10 段失败/);
+        assert.match(await board.locator("[data-studio-progress-toggle]").innerText(),/^44 镜$/);assert.equal(await issue.count(),1);assert.match(await issue.innerText(),/10 段失败/);
         assert.equal(await board.locator("[data-studio-episode-issues]").count(),1);
         assert.equal(await page.locator('[data-studio-banner="paused"],[data-studio-error-banner],[data-studio-current-error]').count(),0);
         assert.doesNotMatch(await board.innerText(),/H3SLAAttention/);
-        assert.equal(await page.locator("[data-studio-episode-header] [data-studio-progress]").count(),1);
+        assert.equal(await page.locator("[data-studio-episode-header] [data-studio-progress]").count(),0);
+        assert.equal(await page.locator("[data-studio-segment-filter] [data-studio-progress]").count(),1);
+        assert.equal(await page.locator("[data-studio-episode-header]").getByText(/查看.*段输入变化/).count(),0);
+        if(width>=1280) {
+            const metrics=await page.locator("[data-studio-episode-header]").evaluate(el=>{
+                const rect=el.getBoundingClientRect();
+                const controls=[...el.querySelectorAll("h2,[data-studio-workspace],[data-studio-detail-more]")].map(n=>n.getBoundingClientRect());
+                return {height:rect.height,left:rect.left,right:rect.right,slots:controls.map(r=>({left:r.left,right:r.right,cy:r.y+r.height/2}))};
+            });
+            assert.ok(metrics.height<=52,"desktop episode header is one line: "+JSON.stringify(metrics));
+            assert.ok(metrics.slots.every(r=>r.left>=metrics.left-1&&r.right<=metrics.right+1),"all controls remain inside header");
+            assert.ok(Math.max(...metrics.slots.map(r=>r.cy))-Math.min(...metrics.slots.map(r=>r.cy))<=3,"title and navigation are on one line");
+        }
         assert.equal(await page.locator("[data-studio-board-list] [data-studio-progress]").count(),0);
         assert.doesNotMatch(await board.innerText(),/14\/14|视频|已过期/);
         const wide=width>=1280;
@@ -290,6 +302,7 @@ try {
         const toggle=board.locator("[data-studio-progress-toggle]"); await press(toggle);
         const details=page.locator("[data-studio-progress-details]:visible"); await details.waitFor();
         assert.match(await details.locator('[data-studio-episode-count="waiting"]').innerText(),/3/);
+        assert.match(await details.innerText(),/14 段 · 44 镜/);
         assert.equal(await details.getByText("当前有效视频",{exact:true}).locator("xpath=following-sibling::dd[1]").textContent(),"0/14");
         assert.equal(await details.getByText("已选可播放视频（含历史版）",{exact:true}).locator("xpath=following-sibling::dd[1]").textContent(),"1/14");
         await press(toggle); await details.waitFor({state:"hidden"});

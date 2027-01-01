@@ -1694,6 +1694,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         deleteCastFailed: "删除失败：{{reason}}",
 
         boardCounts: "{{segments}} 段 · {{shots}} 镜",
+        boardShotCount: "{{shots}} 镜",
         showEpisodeProgress: "查看本集进度",
         promptReady: "提示词就绪",
         currentVideos: "当前有效视频",
