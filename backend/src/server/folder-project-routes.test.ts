@@ -111,8 +111,19 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     put(file,"invalid json");assert.equal((await call("/"+id)).status,422);
     // A previously admitted media URL still streams with unrelated authoring
     // source invalid. This proves range requests no longer scan the project.
-    const range=()=>fetch(url+"/"+id+"/media?"+new URLSearchParams({file:asset.file,sha256:asset.sha256,token:"test"}),{headers:{range:"bytes=0-4"}});
-    assert.equal((await range()).status,206);
+    const mediaUrl=url+"/"+id+"/media?"+new URLSearchParams({file:asset.file,sha256:asset.sha256,token:"test"});
+    const range=()=>fetch(mediaUrl,{headers:{range:"bytes=0-4"}});
+    const ranged=await range();
+    assert.equal(ranged.status,206);
+    assert.equal(ranged.headers.get("accept-ranges"),"bytes");
+    assert.equal(ranged.headers.get("content-range"),`bytes 0-4/${Buffer.byteLength("dummy video")}`);
+    assert.equal(ranged.headers.get("etag"),`"${asset.sha256}"`);
+    assert.equal(ranged.headers.get("cache-control"),"private, max-age=86400, immutable");
+    assert.equal(await ranged.text(),"dummy");
+    const cached=await fetch(mediaUrl,{headers:{"if-none-match":`"${asset.sha256}"`}});
+    assert.equal(cached.status,304);
+    const full=await fetch(mediaUrl,{headers:{range:"bytes=0-4","if-range":"\"stale\""}});
+    assert.equal(full.status,200);assert.equal(await full.text(),"dummy video");
     put(asset.file,"other video");assert.equal((await range()).status,404);
     put(asset.file,"dummy video");
     assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");assert.equal(fs.readFileSync(path.join(root,asset.file),"utf8"),"dummy video");

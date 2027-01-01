@@ -414,8 +414,21 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 const fdSignature=[exact.dev,exact.ino,exact.size,exact.mtimeNs,exact.ctimeNs].join(":");
                 if(!st.isFile()||fdSignature!==signature(resolveFolderPath(s.root,file))||fdSignature!==s.cachedMedia.get(file)?.stat)throw Error("Media changed before stream");
                 res.type(mime[path.extname(file).toLowerCase()]).setHeader("Content-Security-Policy","default-src 'none'; sandbox");
+                // The URL is bound to this verified SHA. Let the browser cache
+                // range responses for this immutable media version; the folder
+                // API's default no-store policy is for mutable project JSON.
+                const etag=`"${expected}"`;
+                res.setHeader("Cache-Control","private, max-age=86400, immutable");
+                res.setHeader("ETag",etag);
                 res.setHeader("Accept-Ranges","bytes");
-                const bytes=st.size,range=req.headers.range;let start=0,end=bytes-1;
+                const bytes=st.size,requestedRange=req.headers.range;
+                if(!requestedRange&&String(req.headers["if-none-match"]??"").split(",").some(tag=>tag.trim()==="*"||tag.trim()===etag||tag.trim()===`W/${etag}`)){
+                    res.status(304).end();return;
+                }
+                // An If-Range validator for a different version means send the
+                // full current representation, as required by HTTP range semantics.
+                const range=requestedRange&&(!req.headers["if-range"]||req.headers["if-range"]===etag)?requestedRange:undefined;
+                let start=0,end=bytes-1;
                 if(range){
                     const m=/^bytes=(\d*)-(\d*)$/.exec(range.trim());
                     if(m&& (m[1]||m[2])){start=m[1]?Number(m[1]):Math.max(0,bytes-Number(m[2]));end=m[1]&&m[2]?Math.min(Number(m[2]),bytes-1):bytes-1;}

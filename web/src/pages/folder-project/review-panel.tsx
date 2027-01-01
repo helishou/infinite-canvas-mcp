@@ -52,7 +52,7 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
         <section className="space-y-3" data-testid="folder-continuous-review">
             <p className="text-sm text-muted-foreground">{t("studioLayout.finalContinuousPreview",{available:slots.filter(s=>!!s.src).length,total:slots.length})}</p>
             <div className="relative flex aspect-video max-h-[55vh] items-center justify-center overflow-hidden rounded-md bg-black">
-                {slot?.src ? <video key={key} ref={videoRef} src={slot.src} controls playsInline preload="metadata" className="size-full object-contain"
+                {slot?.src ? <video key={key} ref={videoRef} src={slot.src} controls playsInline preload="auto" className="size-full object-contain"
                     onLoadedMetadata={e=>loaded(e.currentTarget)} onPlaying={()=>{setBlockedKey("");setFailedKey("");}} onError={()=>setFailedKey(key)}
                     onEnded={e=>{if(videoRef.current===e.currentTarget)select(nextPlayablePreviewIndex(slots,currentIndex,slot=>!!slot.src),true);}}
                     data-testid="folder-review-video"/> : <div className="text-center text-white/70"><Film className="mx-auto size-10"/><p>{t("folderProject.noVideo")}</p></div>}
