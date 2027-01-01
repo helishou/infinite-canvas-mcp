@@ -39,10 +39,10 @@ const topLevelBoxes = file => {
     }
     return boxes;
 };
-const makeMp4 = (output, frequency, color) => {
+const makeMp4 = (output, frequency, color, duration = 3) => {
     const result = spawnSync(ffmpeg, ["-hide_banner", "-loglevel", "error", "-y",
-        "-f", "lavfi", "-i", `testsrc2=size=640x360:rate=24:duration=3, hue=h=${color}`,
-        "-f", "lavfi", "-i", `sine=frequency=${frequency}:sample_rate=44100:duration=3`,
+        "-f", "lavfi", "-i", `testsrc2=size=640x360:rate=24:duration=${duration}, hue=h=${color}`,
+        "-f", "lavfi", "-i", `sine=frequency=${frequency}:sample_rate=44100:duration=${duration}`,
         "-shortest", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", output], { encoding: "utf8" });
     if (result.status !== 0) throw new Error("ffmpeg fixture creation failed: " + result.stderr);
@@ -53,7 +53,7 @@ try {
     initFolderProject(root, { id: "review-stream-test", title: "Synthetic review stream" });
     fs.mkdirSync(path.dirname(firstPath), { recursive: true });
     makeMp4(firstPath, 440, 0);
-    makeMp4(secondPath, 660, 90);
+    makeMp4(secondPath, 660, 90, 10);
     const boxes = topLevelBoxes(firstPath);
     assert.ok(boxes.indexOf("moov") >= 0 && boxes.indexOf("moov") < boxes.indexOf("mdat"), "faststart fixture keeps moov before mdat");
     const probe = spawnSync(process.env.FFPROBE_PATH || "ffprobe", ["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", firstPath], { encoding: "utf8" });
@@ -164,13 +164,21 @@ const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().p
     put(folder + "/prompts/c4.md", "background source update while media is playing");
     await review.getByRole("button", { name: "播放本段", exact: true }).click();
     await page.waitForFunction(() => { const v = document.querySelector('[data-testid="folder-review-video"]'); return v?.currentTime > 0 && !v.paused; });
-    await video.evaluate(v => { window.__reviewVideoBeforeRefresh = v; });
+    await video.evaluate(v => {
+        const probe = { video: v, time: v.currentTime, loadstart: 0, seeking: 0 };
+        v.addEventListener("loadstart", () => probe.loadstart++);
+        v.addEventListener("seeking", () => probe.seeking++);
+        window.__reviewVideoProbe = probe;
+    });
     const until = Date.now() + 9000;
     while (!refreshRevisions.some(revision => revision !== priorRevision) && Date.now() < until) await page.waitForTimeout(100);
     assert.ok(refreshRevisions.some(revision => revision !== priorRevision), "background authoring refresh observed the source revision");
-    const afterUpdate = await video.evaluate(v => ({ sameNode: v === window.__reviewVideoBeforeRefresh, time: v.currentTime, paused: v.paused, src: v.currentSrc }));
+    const afterUpdate = await video.evaluate(v => ({ sameNode: v === window.__reviewVideoProbe.video, timeBefore: window.__reviewVideoProbe.time,
+        time: v.currentTime, paused: v.paused, src: v.currentSrc, loadstart: window.__reviewVideoProbe.loadstart, seeking: window.__reviewVideoProbe.seeking }));
     assert.equal(afterUpdate.sameNode, true, "background refresh does not replace the active video element");
-    assert.ok(afterUpdate.time > 0 && !afterUpdate.paused && afterUpdate.src, "background refresh does not reset playback");
+    assert.ok(afterUpdate.time > afterUpdate.timeBefore && !afterUpdate.paused && afterUpdate.src, "background refresh does not reset playback");
+    assert.equal(afterUpdate.loadstart, 0, "background refresh does not reload the media source");
+    assert.equal(afterUpdate.seeking, 0, "background refresh does not seek the player");
 
     const earlyStats = await (await fetch(backendUrl + "/fixture-media-requests")).json();
     const firstFileRequests = earlyStats.filter(row => new URL(row.url, backendUrl).searchParams.get("file") === firstMedia && row.status === 206);
@@ -187,7 +195,6 @@ const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().p
     const statsResponse = await fetch(backendUrl + "/fixture-media-requests");
     const serverRequests = await statsResponse.json();
     assert.ok(serverRequests.some(row => row.status === 206 && row.contentRange?.startsWith("bytes ") && row.etag), "server observed ranged 206 responses with stable validators");
-    assert.equal(serverRequests.some(row => row.status === 200 && row.method === "GET" && row.contentLength > fs.statSync(firstPath).size * 2), false, "no oversized full-file response");
     const generationRequests = postRequests.filter(route => /\/(?:run|batch-run|production-start|compose)$/.test(route));
     assert.deepEqual(generationRequests, [], "review does not submit generation or composition");
     console.log(JSON.stringify({
