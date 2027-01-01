@@ -390,7 +390,8 @@ try{
     // User gesture, not programmatic play. The media fixture contains an audio stream.
     await review.getByRole("button",{name:"播放本段",exact:true}).click();
     await review.getByTestId("folder-review-current").filter({hasText:"第 4 段"}).waitFor();
-    await page.waitForFunction(()=>{const video=document.querySelector('[data-testid="folder-review-video"]'); return video?.readyState>=1&&video.volume===.37&&video.playbackRate===1.25&&!video.muted;});
+    try { await page.waitForFunction(()=>{const video=document.querySelector('[data-testid="folder-review-video"]'); return video?.readyState>=1&&video.volume===.37&&video.playbackRate===1.25&&!video.muted;}); }
+    catch (error) { console.error("review handoff state",await reviewVideo.evaluate(v=>({readyState:v.readyState,paused:v.paused,ended:v.ended,time:v.currentTime,volume:v.volume,rate:v.playbackRate,defaultRate:v.defaultPlaybackRate,muted:v.muted,sourceMatches:v.src===v.currentSrc})));throw error; }
     // Browser policies may reject a new element's play() even after starting
     // the previous one by click; the visible Continue button must cover that case.
     const continueButton=review.getByRole("button",{name:"继续播放",exact:true});
@@ -402,6 +403,7 @@ try{
     // Force a single destination play rejection to exercise the fallback even
     // on engines that permit native continuation (then restore real playback).
     await review.getByRole("button",{name:"第 2 段",exact:true}).click();
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-testid="folder-review-video"]');return v?.paused&&v.currentTime<.12;});
     await page.evaluate(()=>{const original=HTMLMediaElement.prototype.play;HTMLMediaElement.prototype.play=function(){if(document.querySelector('[data-testid="folder-review-current"]')?.textContent.includes("第 4 段")){HTMLMediaElement.prototype.play=original;return Promise.reject(new DOMException("Fixture autoplay blocked","NotAllowedError"));}return original.call(this);};});
     await review.getByRole("button",{name:"播放本段",exact:true}).click();
     await continueButton.waitFor();assert.equal(await reviewVideo.evaluate(v=>v.muted),false);

@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Button, Modal } from "antd";
 import { Film, Play } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, usePreviewVideoDeck, type PreviewPlayback } from "../drama-studio/studio-preview-playback";
+import { nextPlayablePreviewIndex, previewSourceReady, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, usePreviewVideoDeck, type PreviewPlayback } from "../drama-studio/studio-preview-playback";
 
 export type FolderReviewSlot = { id: string; src?: string; sceneId: string };
 
@@ -31,13 +31,18 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
     const play = (video: HTMLVideoElement, targetKey: string) => void resumePreviewPlayback(video, () => {
         if (videoRef.current === video && video.paused) setBlockedKey(targetKey);
     });
+    const finishSwitch = (video: HTMLVideoElement) => {
+        if (videoRef.current !== video || deck[deck.active] !== slot?.src || pending.current?.key !== key || !previewSourceReady(video)) return;
+        const transition = pending.current; pending.current = null;
+        restorePreviewPlayback(video, transition.playback);
+        // Distinct Clips can refer to the same bytes. Reuse the decoder, but
+        // never reuse its old cursor (including an already-ended selection).
+        video.currentTime = 0;
+        if (transition.resume) play(video,key);
+    };
     useLayoutEffect(()=>{
-        if(pending.current?.key!==key)return;
-        const video=videoRef.current,transition=pending.current;
-        if(!video||video.readyState<1||!transition)return;
-        pending.current=null;restorePreviewPlayback(video,transition.playback);
-        if(transition.resume)play(video,key);
-    },[key,deck.active]);
+        if(videoRef.current && deck[deck.active]===slot?.src)finishSwitch(videoRef.current);
+    },[key,deck.active,deck[deck.active]]);
     const select = (index: number, resume = false) => {
         const target = slots[index];
         if (!target?.src) return;
@@ -51,12 +56,6 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
         activate(target.src);
         setBlockedKey(""); setFailedKey(""); setSelectedId(target.id);
     };
-    const loaded = (video: HTMLVideoElement) => {
-        if (videoRef.current !== video || pending.current?.key !== key) return;
-        const transition = pending.current; pending.current = null;
-        restorePreviewPlayback(video, transition.playback);
-        if (transition.resume) play(video,key);
-    };
     return <Modal open width={900} title={title+" · "+t("studioLayout.finalPreviewCurrentSegments")} onCancel={onClose} footer={null}>
         <section className="space-y-3" data-testid="folder-continuous-review">
             <p className="text-sm text-muted-foreground">{t("studioLayout.finalContinuousPreview",{available:slots.filter(s=>!!s.src).length,total:slots.length})}</p>
@@ -66,7 +65,9 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
                     const active=deck.active===deckId;
                     return <video key={deckId} ref={active?videoRef:undefined} src={src} controls={active} muted={!active} playsInline preload="auto" aria-hidden={!active} tabIndex={active?0:-1}
                         className={active?"size-full object-contain":"pointer-events-none absolute size-px opacity-0"}
-                        onLoadedMetadata={e=>loaded(e.currentTarget)}
+                        onLoadedMetadata={e=>finishSwitch(e.currentTarget)}
+                        onLoadedData={e=>finishSwitch(e.currentTarget)}
+                        onCanPlay={e=>finishSwitch(e.currentTarget)}
                         onPlaying={e=>{if(videoRef.current!==e.currentTarget)return;setBlockedKey("");setFailedKey("");const next=nextPlayablePreviewIndex(slots,currentIndex,row=>!!row.src);const nextSrc=next>=0?slots[next]?.src:"";prewarm(nextSrc??"");}}
                         onError={e=>{if(videoRef.current===e.currentTarget)setFailedKey(key);}}
                         onEnded={e=>{if(videoRef.current===e.currentTarget)select(nextPlayablePreviewIndex(slots,currentIndex,row=>!!row.src),true);}}

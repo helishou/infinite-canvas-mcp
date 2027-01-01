@@ -61,7 +61,7 @@ import { StudioQualityReview, type QualityCue, type QualitySlot } from "./studio
 import { studioEditorVisibleSegments } from "./studio-editor-filter";
 import { studioPromptDrafts } from "./studio-prompt-drafts";
 import { SegmentEditorSplit } from "./studio-segment-editor-layout";
-import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, usePreviewVideoDeck, type PreviewPlayback } from "./studio-preview-playback";
+import { nextPlayablePreviewIndex, previewSourceReady, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, usePreviewVideoDeck, type PreviewPlayback } from "./studio-preview-playback";
 import { StudioTakeComparison } from "./studio-take-comparison";
 import { listPlayableSegmentVersions, shouldFetchSegmentVersionHistory } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
@@ -6492,7 +6492,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
         const seek = pendingSeekRef.current;
         if (seek?.key === key) {
-            if (video.readyState < 1) return;
+            if (!previewSourceReady(video)) return;
             pendingSeekRef.current = null;
             const start = duration && seek.duration ? seek.seconds * duration / seek.duration : seek.seconds;
             try { video.currentTime = Math.min(duration || Infinity, Math.max(0, start + 0.001)); } catch { /* 媒体不支持跳转 */ }
@@ -6502,11 +6502,11 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         const time = Number.isFinite(video.currentTime) ? video.currentTime : 0;
         setPreviewPosition(previous => previous.key === key && previous.time === time && previous.duration === duration ? previous : { key, time, duration });
     }, []);
-    useEffect(() => {
+    useLayoutEffect(() => {
         const video=videoRef.current;
-        if(video && video.readyState>=1)syncPreviewTime(video,playerKey);
-    },[playerKey,syncPreviewTime]);
-    const onPreviewTime = (e: SyntheticEvent<HTMLVideoElement>) => syncPreviewTime(e.currentTarget, playerKey);
+        if(video && previewDeck[previewDeck.active]===desiredPreviewSrc && previewSourceReady(video))syncPreviewTime(video,playerKey);
+    },[playerKey,syncPreviewTime,previewDeck.active,previewDeck[previewDeck.active],desiredPreviewSrc]);
+    const onPreviewTime = (e: SyntheticEvent<HTMLVideoElement>) => { if(previewDeck[previewDeck.active]===desiredPreviewSrc && previewSourceReady(e.currentTarget))syncPreviewTime(e.currentTarget, playerKey); };
     const previewVideoEvents = {
         onLoadedMetadata: onPreviewTime,
         onLoadedData: onPreviewTime,
@@ -6652,6 +6652,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
             playback: !samePlayer && videoRef.current ? readPreviewPlayback(videoRef.current) : undefined,
         };
         if(!samePlayer){
+            videoRef.current?.pause();
             const targetSha=shot.segmentIndex===activeClip?qualityMediaSha:undefined;
             activatePreviewSource(seekInFinal?backendMediaUrl(finalResource!.storageKey!):targetClip!.folderVideoUrl||(backendMediaUrl(targetClip!.storageKey)+(targetSha?`&reviewSha256=${targetSha}`:"")));
         }

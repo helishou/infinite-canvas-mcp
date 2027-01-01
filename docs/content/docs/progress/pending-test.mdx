@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Continuous review: two Clips sharing the same selected media must play from their own beginning, including a manual return to a finished Clip; a newly loaded deck must preserve the chosen volume, mute state and rate.
+
 - File Studio asset-pack export uses the selected episodes, exact compiled prompts and digest-verified ordered Pictures in the existing MMX director-pack format. No source modification or model calls. Unsupported fractional FPS, mixed output sizes or non-frame-aligned shot timings are reported rather than silently converted; folder pack import is not yet supported.
 
 - Folder Studio segment archive and restore use the formal file project, including batch actions. Archived Clips are hidden from the normal list, remain in the episode and preview, and do not invalidate selected video inputs.

@@ -6,10 +6,17 @@ export type PreviewPlayback = { muted: boolean; volume: number; rate: number };
 export function readPreviewPlayback(video: Pick<HTMLVideoElement, "muted" | "volume" | "playbackRate">): PreviewPlayback {
     return { muted: video.muted, volume: video.volume, rate: video.playbackRate };
 }
-export function restorePreviewPlayback(video: Pick<HTMLVideoElement, "muted" | "volume" | "playbackRate">, playback: PreviewPlayback) {
+export function restorePreviewPlayback(video: Pick<HTMLVideoElement, "muted" | "volume" | "playbackRate" | "defaultPlaybackRate">, playback: PreviewPlayback) {
     video.muted = playback.muted;
     video.volume = playback.volume;
+    // The media load algorithm resets playbackRate to defaultPlaybackRate.
+    // A deck reused while a new resource is loading must retain the chosen speed.
+    video.defaultPlaybackRate = playback.rate;
     video.playbackRate = playback.rate;
+}
+/** Metadata may still describe the previous resource on a reused deck. */
+export function previewSourceReady(video: Pick<HTMLVideoElement, "src" | "currentSrc" | "readyState">) {
+    return video.readyState >= 1 && !!video.currentSrc && video.currentSrc === video.src;
 }
 export async function resumePreviewPlayback(video: Pick<HTMLVideoElement, "play">, onBlocked: () => void) {
     try { await video.play(); }
