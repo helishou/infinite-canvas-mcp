@@ -207,7 +207,7 @@ export class CanvasEngineClient {
         }
     }
 
-    async registerCanvasBatch(manifest:{id:string;segments:{key:string;label:string;model:string;dependsOn?:string}[]}):Promise<boolean>{
+    async registerCanvasBatch(manifest:import("./engine-batch-journal.js").EngineBatchManifest):Promise<boolean>{
         await this.request("/api/canvas-video-batches",{method:"POST",headers:{"x-comfyui2api-local-engine":"1"},body:JSON.stringify(manifest)});return true;
     }
     async reportCanvasBatch(id:string,report:{key:string;state:string;error?:string}):Promise<boolean>{

@@ -25,6 +25,7 @@ export function createTaskStore(db: BackendDatabase): Stores["tasks"] {
         reserveFolderAdmission: (...args)=>db.reserveFolderAdmission(...args),
         closeFolderAdmission: (...args)=>db.closeFolderAdmission(...args),
         list: (filter) => db.listTasks(filter),
+        listPendingEngineBatchJournalIds: (afterId,limit) => db.listPendingEngineBatchJournalIds(afterId,limit),
         listParkedVideoReviewIds: (afterId, limit) => db.listParkedVideoReviewIds(afterId, limit),
         modelUsage: () => db.listCanvasTaskModelUsage(),
         listSummaries: (filter) => db.listTaskSummaries(filter),

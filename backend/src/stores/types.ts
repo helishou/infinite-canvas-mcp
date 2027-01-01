@@ -123,7 +123,7 @@ export type Stores = {
     canvasFolders: CanvasFolderStore;
     assets: AssetStore;
     media: MediaStore;
-    tasks: TaskStore & { listParkedVideoReviewIds(afterId: string, limit: number): string[];
+    tasks: TaskStore & { listPendingEngineBatchJournalIds(afterId:string,limit:number):string[]; listParkedVideoReviewIds(afterId: string, limit: number): string[];
         createFolderProductionRun: import("../db.js").BackendDatabase["createFolderProductionRun"];
         folderProductionRun: import("../db.js").BackendDatabase["folderProductionRun"];
         listFolderProductionRuns: import("../db.js").BackendDatabase["listFolderProductionRuns"];

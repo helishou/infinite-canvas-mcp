@@ -1521,3 +1521,64 @@ test("multi-clip gateway journal registers the entire plan before dispatch and r
     for(const child of children)assert.equal((child.input.canvasBatch as any).id,registrations[0].id);
     assert.equal(new Set(children.map(c=>(c.input.canvasBatch as any).key)).size,3);
 });
+
+test("batch journal recovers missing registration and per-clip reports without redispatching", async t => {
+    const { CanvasEngineClient } = await import("./engine-client.js");
+    const { replayEngineBatchJournal } = await import("./engine-batch-journal.js");
+    const model="engine-local::film";
+    const f=skipFixture(t,["a","b","c"].map(id=>({...pendingClip(id),selectedVideoModel:model})));
+    f.stores.settings.set("ai.config",{videoModel:model,channels:[{id:"engine-local",kind:"api",apiFormat:"openai",baseUrl:"http://127.0.0.1:9",models:[{name:"film"}]}]});
+    const registrations:any[]=[],reports:any[]=[];
+    let available=false;
+    t.mock.method(CanvasEngineClient.prototype,"registerCanvasBatch",async manifest=>{
+        registrations.push(manifest);return available;
+    });
+    t.mock.method(CanvasEngineClient.prototype,"reportCanvasBatch",async (_id,report)=>{
+        reports.push(report);return available;
+    });
+    const service=new CanvasGenerationService({} as never,f.stores,f.events,undefined,undefined,f.runner);
+    const original=await service.start({mode:"video",operation:"h3-run",projectId:"p",nodeId:"n",segmentIds:["a","b","c"]});
+    const done=await f.settle(original.taskId);
+    assert.equal(done.status,"succeeded",done.error||"");
+    assert.deepEqual(f.submitted,["a","b","c"]);
+    assert.equal(done.params.engineBatchJournalPending,true);
+    assert.ok(f.stores.tasks.listPendingEngineBatchJournalIds("",8).includes(done.id));
+    assert.equal(reports.length,0);
+    available=true;
+    await replayEngineBatchJournal(f.stores,new H3RunPlanner(f.stores),f.stores.tasks.get(done.id)!);
+    assert.deepEqual(registrations[0],registrations[1]);
+    assert.deepEqual(reports.map(r=>r.state),["written_back","written_back","written_back"]);
+    assert.deepEqual(f.submitted,["a","b","c"]);
+    assert.equal(f.stores.tasks.get(done.id)!.params.engineBatchJournalPending,false);
+    for(const id of ["a","b","c"])assert.ok(f.segment(id).resultStorageKey);
+    assert.ok(!f.stores.tasks.listPendingEngineBatchJournalIds("",8).includes(done.id));
+});
+
+test("batch journal preserves an external tail dependency and retries a lost writeback report", async t => {
+    const { CanvasEngineClient } = await import("./engine-client.js");
+    const { registerEngineBatch, replayEngineBatchJournal, batchSegmentKey } = await import("./engine-batch-journal.js");
+    const model="engine-local::film";
+    const f=skipFixture(t,[{...completedClip("outside"),tailFrameContinuation:true,selectedVideoModel:model},...["a","b"].map(id=>({...pendingClip(id),selectedVideoModel:model}))]);
+    f.stores.settings.set("ai.config",{videoModel:model,channels:[{id:"engine-local",kind:"api",apiFormat:"openai",baseUrl:"http://127.0.0.1:9",models:[{name:"film"}]}]});
+    const manifests:any[]=[],reports:any[]=[];
+    t.mock.method(CanvasEngineClient.prototype,"registerCanvasBatch",async manifest=>{manifests.push(manifest);return true;});
+    let available=false;
+    t.mock.method(CanvasEngineClient.prototype,"reportCanvasBatch",async (_id,report)=>{reports.push(report);return available;});
+    const planner=new H3RunPlanner(f.stores);
+    const input={projectId:"p",nodeId:"n",segmentIds:["a","b"]};
+    const plans=[{nodeId:"n",segmentId:"a",segmentIndex:1},{nodeId:"n",segmentId:"b",segmentIndex:2}];
+    const task=f.stores.tasks.create("journal-external","canvas-h3-run",{...input,runPlan:{version:1,plans,project:{...f.db.getCanvasProject("p")!,referenceCatalog:[]},defaults:{selectedVideoModel:model,selectedVideoModelEnabled:true}}},{});
+    await registerEngineBatch(f.stores,planner,task,task.input as never,plans);
+    assert.deepEqual(manifests[0].segments[0].externalDependency,{key:batchSegmentKey("n","outside"),kind:"tail_frame",label:"前置片段"});
+    assert.equal(manifests[0].segments[0].dependsOn,undefined);
+    f.stores.tasks.addEvent(task.id,"clip_completed",{nodeId:"n",segmentId:"a",output:{storageKey:"a-file"}});
+    f.stores.tasks.update(task.id,{status:"failed",error:"independent clip failed"});
+    await replayEngineBatchJournal(f.stores,planner,f.stores.tasks.get(task.id)!);
+    assert.equal(f.stores.tasks.get(task.id)!.params.engineBatchJournalPending,true);
+    available=true;
+    await replayEngineBatchJournal(f.stores,planner,f.stores.tasks.get(task.id)!);
+    assert.equal(f.stores.tasks.get(task.id)!.params.engineBatchJournalPending,false);
+    assert.deepEqual(reports.slice(-2).map(r=>r.state),["written_back","blocked"]);
+    assert.deepEqual(f.submitted,[]);
+    assert.ok(manifests.every(m=>JSON.stringify(m)===JSON.stringify(manifests[0])));
+});

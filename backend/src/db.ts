@@ -3689,6 +3689,12 @@ export class BackendDatabase {
 
     /** Keyset cursor over just the stopped reviews; do not decode prompt/plan/history
      * or let a permanently unavailable old receipt starve a later one. */
+    listPendingEngineBatchJournalIds(afterId: string, limit: number): string[] {
+        return (this.db.prepare(`SELECT id FROM tasks t WHERE kind='canvas-h3-run'
+            AND status IN ('succeeded','failed','cancelled') AND id>?
+            AND json_extract(stored_json_text(params_json),'$.engineBatchJournalPending')=1 ORDER BY id LIMIT ?`).all(afterId,limit) as Array<{id:string}>).map(row=>row.id);
+    }
+
     listParkedVideoReviewIds(afterId: string, limit: number): string[] {
         return (this.db.prepare(`SELECT id FROM tasks t WHERE status IN ('failed','cancelled') AND id>?
             AND (result_json IS NULL OR json_valid(result_json))

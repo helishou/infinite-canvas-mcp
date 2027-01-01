@@ -6,7 +6,7 @@ import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, VIDEO_RECEIPT_ARCHIVED_PHASE, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowPinFor, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
-import { registerEngineBatch,reportEngineBatch,batchSegmentKey } from "./engine-batch-journal.js";
+import { registerEngineBatch,reportEngineBatch,batchSegmentKey,replayEngineBatchJournal } from "./engine-batch-journal.js";
 import { acquireLocalBatchHolds } from "./engine-batch-hold.js";
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
@@ -675,7 +675,7 @@ export class CanvasH3Runner {
      * 同时收敛「父 running + 无当前子任务 + updated_at 长期不动」的僵尸（见 reconcileNoChildStale）。
      */
     startOrphanSweep(intervalMs = 30_000): () => void {
-        let reviewCursor = "", sweeping = false;
+        let reviewCursor = "", journalCursor="", sweeping = false;
         const timer = setInterval(async () => {
             if (sweeping) return;
             sweeping = true;
@@ -693,6 +693,16 @@ export class CanvasH3Runner {
                         if (!await this.reconcileOrphanedRunning(task)) this.reconcileNoChildStale(task);
                     }
                 }
+                const journalIds=this.stores.tasks.listPendingEngineBatchJournalIds(journalCursor,8);
+                journalCursor=journalIds.length===8?journalIds[journalIds.length-1]:"";
+                await Promise.allSettled(journalIds.map(async id=>{
+                    if(this.executing.has(id))return;
+                    const task=this.stores.tasks.get(id);
+                    if(task && ["succeeded","failed","cancelled"].includes(task.status)){
+                        this.executing.add(id);
+                        try{await replayEngineBatchJournal(this.stores,this.planner,task);}finally{this.executing.delete(id);}
+                    }
+                }));
                 if (this.videoDispatcher) {
                     // One small rotating batch per tick, and at most one outstanding
                     // sweep. Only a verified original task can start an observer.
@@ -812,8 +822,8 @@ export class CanvasH3Runner {
         let batchBindings:Awaited<ReturnType<typeof registerEngineBatch>>=new Map();
         let journalPlans:H3Plan[]=[];
         const journalReported=new Set<string>();
-        const report=async(plan:H3Plan,state:Parameters<typeof reportEngineBatch>[2],error?:string)=>{
-            await reportEngineBatch(batchBindings,plan,state,error);
+        const report=async(plan:H3Plan,state:Parameters<typeof reportEngineBatch>[4],error?:string)=>{
+            await reportEngineBatch(this.stores,initial.id,batchBindings,plan,state,error);
             if(state!=="awaiting_confirmation"&&state!=="reconciling")journalReported.add(batchSegmentKey(plan.nodeId,plan.segmentId));
         };
         try {
@@ -1106,15 +1116,15 @@ export class CanvasH3Runner {
             throw error;
         } finally {
             this.currentChildren.delete(initial.id);
-            this.executing.delete(initial.id);
             const latest = this.stores.tasks.get(initial.id);
-            if (latest?.status === "running" && ["second_pass", "remaining"].includes(String(latest.result?.phase || "")) && latest.updatedAt !== initial.updatedAt && confirmationOf(latest).pending.length) {
-                // 决议与上一轮执行退出竞态：上一轮释放互斥后再次唤醒。
-                queueMicrotask(() => void this.runWithSlot(latest).catch((error) => this.fail(latest.id, error)));
-            }
             if(latest?.status==="cancelled"||latest?.status==="failed"){
                 for(const plan of journalPlans)if(!journalReported.has(batchSegmentKey(plan.nodeId,plan.segmentId)))
                     await report(plan,latest.status==="cancelled"?"cancelled":"blocked",latest.error||undefined);
+            }
+            this.executing.delete(initial.id);
+            if (latest?.status === "running" && ["second_pass", "remaining"].includes(String(latest.result?.phase || "")) && latest.updatedAt !== initial.updatedAt && confirmationOf(latest).pending.length) {
+                // 决议与上一轮执行退出竞态：上一轮释放互斥后再次唤醒。
+                queueMicrotask(() => void this.runWithSlot(latest).catch((error) => this.fail(latest.id, error)));
             }
             await releaseBatchHolds?.();
         }
