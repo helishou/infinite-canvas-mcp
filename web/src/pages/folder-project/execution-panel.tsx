@@ -46,7 +46,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
     });
     const blocked=history?.attempts.some(a=>a.pending||["queued","running","awaiting_confirmation"].includes(a.status)||a.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id));
     const showTake=(take:FolderTake)=>{setPreviewTake(take);};
-    return <section className="rounded-lg border border-border bg-card p-3 space-y-2" data-testid="folder-execution">
+    return <section className="rounded-lg border border-border bg-card p-3 space-y-2" data-testid="folder-execution" data-enabled={enabled} data-history-ready={!!history} data-blocked={!!blocked} data-has-draft={hasDraft} data-busy={busy}>
         <h3 className="font-semibold">{label("execution")}</h3>
         {error&&<Alert type="warning" showIcon title={error} closable onClose={()=>setError("")}/>}
         <div className="flex flex-wrap gap-2">

@@ -73,7 +73,22 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         writeSegmentPrompt: unsupported("后台撰写提示词"),
         saveSegmentPrompt,
         saveFinalResource: unsupported("归档成片"),
-        renameEpisode: unsupported("重命名分集"),
+        renameEpisode: async (episodeId: string, title: string) => {
+            const clean = title.trim();
+            if (!clean) throw Error("标题不能为空");
+            if (!snapshot?.episodes[episodeId]) throw Error("分集不存在");
+            const file = `episodes/${episodeId}/episode.json`;
+            const row = snapshot.files.find(entry => entry.file === file);
+            if (!row) throw Error("正式分集文件不存在");
+            const manifest = JSON.parse(row.text);
+            if (manifest.id !== episodeId) throw Error("分集身份已变化");
+            if (manifest.title === clean) return;
+            // Save the consumed manifest, not the projected episode with its
+            // derived shots and selections. The existing three-way merge
+            // preserves independent canvas layout and directing-rule edits.
+            await folder.saveFile({file,baseline:row.text,baselineHash:row.sha256,
+                text:JSON.stringify({...manifest,title:clean},null,2)+"\n"});
+        },
         listSegmentVideoVersions: async (episodeId:string,clipId:string):Promise<StudioSegmentVersion[]> => {
             if(!snapshot)throw Error("文件工程尚未打开");
             const target={episodeId,clipId},history=await folderHistory(snapshot.sessionId,target);

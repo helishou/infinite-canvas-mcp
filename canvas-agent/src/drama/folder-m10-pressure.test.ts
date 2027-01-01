@@ -100,10 +100,12 @@ test("10 processes selecting different takes for one Clip with same CAS version 
     });
     const results=await workers(t,f.root,f.tmp,requests);
     const winners=results.flatMap((r,i)=>r.ok?[i]:[]);
-    assert.equal(winners.length,1,JSON.stringify(results));
-    assert.equal(results[winners[0]].result?.writes,1);
-    assert.equal(results.filter(r=>r.name==="FolderEditConflict").length,9);
     const current=readFolderProject(f.root);
+    const diagnostics=JSON.stringify({results,selected:current.episodes.first.selections.clip,
+        pending:pendingFolderJournals(f.root),mediaCount:fs.readdirSync(path.join(f.root,"media/videos")).length});
+    assert.equal(winners.length,1,diagnostics);
+    assert.equal(results[winners[0]].result?.writes,1,diagnostics);
+    assert.equal(results.filter(r=>r.name==="FolderEditConflict").length,9,diagnostics);
     assert.equal(current.episodes.first.selections.clip.file,requests[winners[0]].selection.file);
     assert.equal(current.episodes.second.selections.clip.file,"media/videos/original.mp4");
     assert.equal(fs.readdirSync(path.join(f.root,"media/videos")).length,11);

@@ -2208,7 +2208,6 @@ function DramaStudioInner() {
 
     /** 内联保存集标题（对齐影策：失焦/回车保存，Esc 取消）。 */
     const saveEpisodeTitle = async (ep: StudioEpisode, raw: string) => {
-        if (folderBlock()) return;
         const next = raw.trim();
         setRenaming(false);
         if (!next || next === ep.title) return;

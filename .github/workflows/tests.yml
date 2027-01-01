@@ -115,6 +115,10 @@ jobs:
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-tela-live-preview.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-video-live-state.mjs --production
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-draft-mode-check.mjs
+      - name: Verify folder Studio title, saved model and cross-shot dialogue
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        working-directory: web
+        run: node tests/folder-project-browser.mjs --speech
       - name: Test Backend
         if: ${{ !cancelled() && steps.backend_build.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test

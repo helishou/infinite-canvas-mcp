@@ -59,6 +59,17 @@ try{
     const origin="http://127.0.0.1:"+server.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
     const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
+    const historyResponses=[];
+    page.on("response",async response=>{
+        if(!/\/folder-projects\/[^/]+\/history\?/.test(response.url()))return;
+        const datum={status:response.status()};
+        try{
+            const body=await response.json();
+            Object.assign(datum,{error:body.error,code:body.code,attempts:body.attempts?.map(a=>({status:a.status,pending:a.pending})),takes:body.takes?.length});
+        }catch{}
+        historyResponses.push(datum);
+        if(historyResponses.length>10)historyResponses.shift();
+    });
     page.on("pageerror",e=>errors.push(e.message));
     page.on("console",message=>{if(message.type()==="error"&&message.text().includes("Encountered two children with the same key"))errors.push(message.text());});
     await page.addInitScript(({url,root})=>{sessionStorage.setItem("backend-connection",JSON.stringify({url,token:"fixture"}));localStorage.setItem("folder-project:recent",root);},{url:"http://127.0.0.1:"+port,root});
@@ -67,6 +78,13 @@ try{
     page.setDefaultTimeout(15000);
     try{
         await page.goto(url);await page.getByText("原镜头A",{exact:true}).first().waitFor();await page.getByText("分镜",{exact:true}).first().click();
+        await page.getByRole("button",{name:"重命名本集",exact:true}).click();
+        const titleEditor=page.getByRole("textbox",{name:"集标题",exact:true});
+        await titleEditor.fill("第六集 · 文件工程重命名");
+        await titleEditor.press("Enter");
+        await page.getByRole("heading",{name:"第六集 · 文件工程重命名",exact:true}).waitFor();
+        assert.equal(JSON.parse(fs.readFileSync(path.join(root,base+"/episode.json"),"utf8")).title,"第六集 · 文件工程重命名");
+        assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,base+"/selections.json"),"utf8")),{});
         await page.locator("[data-studio-open-segment-title]").first().click();
         const savedModel=page.locator("[data-studio-seg-model]");
         await savedModel.locator('option[value="fixture::alternate"]').waitFor({state:"attached"});
@@ -196,7 +214,14 @@ try{
     // Restore through the normal external-file refresh path before recomputing
     // the real-input preview; the fixture writes outside the editor event loop.
     await page.getByRole("button",{name:"刷新",exact:true}).click();
-    await section.getByRole("button",{name:"核对实际输入",exact:true}).and(page.locator(":not([disabled])")).waitFor();
+    try {
+        await section.getByRole("button",{name:"核对实际输入",exact:true}).and(page.locator(":not([disabled])")).waitFor();
+    } catch(error) {
+        const guards=await section.evaluate(el=>({...el.dataset}));
+        console.error("Folder preflight recovery diagnostics",JSON.stringify({guards,historyResponses,errors,
+            panel:await section.innerText(),alerts:await page.getByRole("alert").allTextContents()}));
+        throw error;
+    }
     await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
     const modal=page.getByRole("dialog",{name:"核对与生成当前段"});await modal.waitFor();
     assert.match(await modal.innerText(),/刷新后恢复草稿/);

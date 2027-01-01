@@ -86,10 +86,24 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     assert.deepEqual(moved.data.episodes.ep.selections,opened.data.episodes.ep.selections);
     assert.deepEqual(moved.data.references,opened.data.references);
     assert.equal(moved.data.mediaSubmitted,false);
-    const invalid=await call("/"+id+"/save",{file:manifestFile,baseline:movedFile.text,baselineHash:movedFile.sha256,
+    // The original Studio title editor only submits the manifest title. A
+    // concurrently moved canvas node must survive; a competing title must not.
+    const renameBase=JSON.parse(movedFile.text);
+    put(manifestFile,{...renameBase,canvasLayout:{version:1,positions:{[nodeId]:{x:56,y:78}}}});
+    const renameDraft={file:manifestFile,baseline:movedFile.text,baselineHash:movedFile.sha256,
+        text:JSON.stringify({...renameBase,title:"New title"})};
+    const renamed=await call("/"+id+"/save",renameDraft);
+    assert.equal(renamed.status,200,JSON.stringify(renamed.data));
+    assert.equal(renamed.data.episodes.ep.title,"New title");
+    const renamedFile=renamed.data.files.find((r:any)=>r.file===manifestFile);
+    assert.deepEqual(JSON.parse(renamedFile.text).canvasLayout.positions[nodeId],{x:56,y:78});
+    assert.deepEqual(renamed.data.episodes.ep.selections,opened.data.episodes.ep.selections);
+    assert.equal((await call("/"+id+"/save",{...renameDraft,text:JSON.stringify({...renameBase,title:"Competing title"})})).status,409);
+    assert.equal((await call("/open",{directory:root})).data.episodes.ep.title,"New title");
+    const invalid=await call("/"+id+"/save",{file:manifestFile,baseline:renamedFile.text,baselineHash:renamedFile.sha256,
         text:JSON.stringify({...concurrent,canvasLayout:{version:1,positions:{[nodeId]:{x:1000001,y:0}}}})});
     assert.notEqual(invalid.status,200);
-    assert.equal(fs.readFileSync(path.join(root,manifestFile),"utf8"),movedFile.text);
+    assert.equal(fs.readFileSync(path.join(root,manifestFile),"utf8"),renamedFile.text);
     const external=structuredClone(scene);external.shots[1].visual="external";put(file,external);
     const refreshed=await call("/"+id+"?revision="+opened.data.revision);
     assert.notEqual(refreshed.data.revision,opened.data.revision);
