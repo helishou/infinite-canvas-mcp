@@ -18,11 +18,17 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
             })),
         },
     }] };
+    const single = [];
     const submissions = [], checks = [], resolutionSaves = [], calls = [];
     const savedTiers = new Map();
     await page.route("**/*", async route => {
         const request = route.request();
         const url = new URL(request.url());
+        assert.ok(!url.pathname.match(/\/folder-projects\/[^/]+\/(?:preview|run|batch-preview|batch-run|production\/start)$/), "database projects must not call file execution");
+        if (url.pathname.endsWith("/segments/generate")) {
+            single.push(request.postDataJSON());
+            return route.fulfill({ json: { ok: true, requested: 1, created: 1, reused: 0 } });
+        }
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
         const data = { ok: true, projects: [], assets: [], tasks: [], versions: [], folders: [{ id: "demo", name: "Studio Demo", isDrama: true }],
             lease: { active: true, owned: true, expiresAt: Date.now() + 60_000 } };
@@ -74,8 +80,12 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
         return route.fulfill({ json: data });
     });
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0&theme=" + theme);
-    await page.locator('[data-studio-panel="script"]').waitFor();
+    await page.locator('[data-studio-panel="script"]').waitFor({timeout:60000});
     await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.getByTitle("提交本段视频生成", { exact: true }).first().click();
+    await page.getByText(/已提交本段视频生成/).waitFor();
+    assert.deepEqual(single, [{ episodeId: "ep0", segmentIds: ["unfinished"], manualSavedInput: true }]);
+    await page.locator("[data-studio-segment-clear-selection]").click();
     const select = async () => {
         await page.getByRole("checkbox", { name: "选择第 1 段" }).check();
         await page.locator("[data-studio-segment-select-all]").click();

@@ -92,3 +92,22 @@ export const folderProductionPreview=(sessionId:string,input:{targets:FolderTarg
 export const folderProductionStart=(sessionId:string,plan:FolderReviewedProductionPlan)=>request<FolderProductionStatus>("POST",route(sessionId,"production/start"),plan);
 export const folderProductionStatus=(sessionId:string,signal?:AbortSignal)=>request<{runs:FolderProductionStatus[]}>("GET",route(sessionId,"production/status"),undefined,{signal});
 export const folderProductionControl=(sessionId:string,planId:string,action:"pause"|"resume"|"cancel")=>request<FolderProductionStatus>("POST",route(sessionId,"production/control"),{planId,action});
+
+export type RefinementTarget = { assetId: string; lookId: string };
+export type RefinementCandidate = { nodeId: string; storageKey: string; sha256: string; mimeType: string; title: string };
+export type RefinementWorkspace = RefinementTarget & {
+    workspaceId: string;
+    source: Pick<RefinementCandidate, "storageKey" | "sha256" | "mimeType"> & { width: number; height: number; bytes: number };
+    currentSha256: string;
+    canRestore: boolean;
+};
+type WorkspaceTarget = RefinementTarget & { workspaceId: string };
+type RefinementChange = WorkspaceTarget & { expectedSha256: string; operationId: string };
+export const openRefinement = (session: string, target: RefinementTarget) =>
+    request<RefinementWorkspace>("POST", route(session, "refinement/open"), target);
+export const refinementCandidates = (session: string, target: WorkspaceTarget) =>
+    request<{ candidates: RefinementCandidate[] }>("POST", route(session, "refinement/candidates"), target);
+export const adoptRefinement = (session: string, change: RefinementChange, { nodeId, storageKey, sha256 }: RefinementCandidate) =>
+    request<RefinementWorkspace>("POST", route(session, "refinement/adopt"), { ...change, nodeId, storageKey, sha256 });
+export const restoreRefinement = (session: string, change: RefinementChange) =>
+    request<RefinementWorkspace>("POST", route(session, "refinement/restore"), change);

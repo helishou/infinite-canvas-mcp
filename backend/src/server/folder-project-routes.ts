@@ -1,3 +1,5 @@
+import { FolderRefinement } from "./folder-refinement.js";
+import type { Stores } from "../stores/index.js";
 import {resolveDirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
 import {auditFolderRhythm} from "@basketikun/canvas-agent/drama/folder-rhythm-audit";
 import fs from "node:fs";
@@ -36,7 +38,7 @@ class FolderSessionExpired extends Error {}
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
  * arbitrary file read/write endpoint. The explicit local open is the scope;
  * all subsequent paths must be consumed by the validated folder manifest. */
-export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF,production?:FolderProductionOrchestrator) {
+export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF,production?:FolderProductionOrchestrator,stores?:Stores) {
     const sessions=new Map<string,Session>();
     const base="/folder-projects";
     const catalogRoot=()=>path.join(DATA_DIR,"folder-projects");
@@ -124,6 +126,15 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         if(!s)throw new FolderSessionExpired("Folder session expired; reopen the project directory");
         return s;
     };
+    const refinement=stores?new FolderRefinement(stores):undefined;
+    if(refinement){
+        for(const action of ["open","candidates","adopt","restore"] as const){
+            app.post(base+"/:sessionId/refinement/"+action,async(req,res)=>{
+                try{res.json({ok:true,...await refinement.run(sessionOf(req),action,req.body)});}
+                catch(error){handle(res,error);}
+            });
+        }
+    }
     if(migration){
         const migrationSource=z.object({dramaId:key,episodeIds:z.array(key).min(1).optional()}).strict();
         app.post(base+"/migration/preview",(req,res)=>{
@@ -173,6 +184,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         try{
             const input=openInput.parse(req.body),root=directory(input.directory,!!input.title);
             if(input.title)initFolderProject(root,{title:input.title});
+            refinement?.recover(root);
             const p=readFolderProject(root,{includeSourceFiles:true});
             const checkpoint=checkpointFolderEditSnapshot(root,p);
             const existing=[...sessions.values()].find(s=>s.root===root&&s.projectId===p.project.id);

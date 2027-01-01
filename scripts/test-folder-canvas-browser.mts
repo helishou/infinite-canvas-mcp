@@ -38,8 +38,14 @@ put("episodes/ep/prompts/c2.md","Second <Picture 1>");
 fs.mkdirSync(path.join(root,"media/videos"),{recursive:true});
 fs.writeFileSync(path.join(root,"media/videos/selected.webm"),Buffer.from(fs.readFileSync(new URL("../web/tests/folder-project-review.webm.base64",import.meta.url),"utf8"),"base64"));
 put("episodes/ep/selections.json",process.env.STUDIO_GENERATION_ONLY?{}:{c1:{file:"media/videos/selected.webm"}});
+const refine=!!process.env.STUDIO_REFINEMENT_ONLY;
+if(refine){
+ const sharp=require("sharp");
+ put("assets/characters/hero/asset.json",{id:"hero",kind:"character",name:"Hero",defaultLook:"main",looks:{main:{portrait:"base.png"}}});
+ fs.writeFileSync(path.join(root,"assets/characters/hero/base.png"),await sharp({create:{width:64,height:64,channels:3,background:"#398351"}}).png().toBuffer());
+}
 const app=express();
-app.use((req:any,res:any,next:any)=>{res.setHeader("Access-Control-Allow-Origin",new URL(web).origin);res.setHeader("Access-Control-Allow-Headers","content-type,authorization");res.setHeader("Access-Control-Allow-Methods","GET,POST,OPTIONS");if(req.method==="OPTIONS")res.sendStatus(204);else next();});
+app.use((req:any,res:any,next:any)=>{res.setHeader("Access-Control-Allow-Origin",new URL(web).origin);res.setHeader("Access-Control-Allow-Headers","*");res.setHeader("Access-Control-Allow-Methods","GET,POST,PUT,PATCH,DELETE,OPTIONS");if(req.method==="OPTIONS")res.sendStatus(204);else next();});
 const [{BackendDatabase},{createStores},{FolderProductionOrchestrator},{folderClipInput,folderExecutionHash},{folderSelectionVersion}]=await Promise.all([
  import("../backend/src/db.js"),import("../backend/src/stores/index.js"),import("../backend/src/server/folder-orchestrator.js"),import("@basketikun/canvas-agent/drama/folder-execution"),import("@basketikun/canvas-agent/drama/folder-transactions")]);
 const db=new BackendDatabase(path.join(temp,"production.sqlite"));
@@ -51,7 +57,8 @@ const orchestrator=new FolderProductionOrchestrator(createStores(db),{
 } as never);
 const submitted:any[]=[];
 const proof={inputHash:"h",selectionVersion:"v",input:{engineModel:"fixture-fixed",workflowRevision:"fixed",clip:{seconds:4,references:[],warnings:[],compiledPrompt:"fixture"}}};
-app.use(express.json());
+app.use(express.json({limit:"4mb"}));
+if(process.env.STUDIO_GENERATION_ONLY){
 app.post("/folder-projects/:sessionId/preview",(_req:any,res:any)=>res.json(proof));
 app.post("/folder-projects/:sessionId/run",(req:any,res:any)=>{submitted.push(req.body);res.json({attempt:{taskId:"fixture"},status:"queued"});});
 app.post("/folder-projects/:sessionId/batch-preview",(req:any,res:any)=>{
@@ -61,7 +68,16 @@ app.post("/folder-projects/:sessionId/batch-preview",(req:any,res:any)=>{
 app.post("/folder-projects/:sessionId/batch-run",(req:any,res:any)=>{
  submitted.push(req.body);res.json({rows:req.body.requests.map((r:any)=>({...r,result:{attempt:{taskId:r.clipId},status:"queued"}}))});
 });
-app.use(express.json({limit:"2mb"}));registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,orchestrator);
+}
+registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,orchestrator,refine?createStores(db):undefined);
+if(refine){
+ const stores=createStores(db);
+ const {BackendEventBus}=await import("../backend/src/events.js"),events=new BackendEventBus();
+ const {createLogger}=await import("../backend/src/logger.js");
+ (await import("../backend/src/server/canvas-project-http-routes.js")).registerCanvasProjectHttpRoutes(app,{stores,db,events,logger:createLogger("fixture"),getSelectionRealtime:()=>undefined});
+ (await import("../backend/src/server/media-file-http-routes.js")).registerMediaFileHttpRoutes(app,{stores,events});
+ (await import("../backend/src/server/draft-session-http-routes.js")).registerDraftSessionHttpRoutes(app);
+}
 const forbidden:string[]=[];
 app.get("/folder-projects/:sessionId/models",(_req:any,res:any)=>res.json({models:[{id:"fixture-fixed",name:"Fixture model"}]}));
 app.get("/folder-projects/:sessionId/history",(_req:any,res:any)=>res.json({attempts:[],takes:[],selectionHash:"a".repeat(64)}));
@@ -73,6 +89,10 @@ try{
  const page=await browser.newPage({viewport:{width:1600,height:900}});
  page.on("pageerror",e=>console.log("PAGE",e.message));
  await page.addInitScript(({endpoint})=>{localStorage.setItem("backend-url",endpoint);localStorage.setItem("backend-token","test");}, {endpoint});
+ if(refine){
+    const {checkRefinement}=await import("./check-folder-refinement.mts");
+    await checkRefinement(page,web,root,db);
+ }else{
  await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(root)+"&episodeId=ep&workspace=shots",{waitUntil:"domcontentloaded"});
  await page.getByRole("button",{name:"在画布中打开本集"}).waitFor({timeout:90000});
  if(process.env.STUDIO_GENERATION_ONLY){
@@ -122,25 +142,26 @@ try{
  const canvas=page.getByTestId("folder-canvas-view");
  await canvas.waitFor({timeout:20000});
  await page.locator('[data-testid="folder-canvas-view"][data-drafts-ready="true"]').waitFor();
- assert.equal(await canvas.locator("[data-folder-node-kind=clip]").count(),2);
- assert.equal(await canvas.locator("[data-folder-node-kind=asset]").count(),2);
+ assert.equal(await canvas.locator(`[data-node-id^='["clip"']`).count(),2);
+ assert.equal(await canvas.locator(`[data-node-id^='["asset"']`).count(),2);
  assert.equal(await canvas.locator("[data-connection-id]").count(),2);
- const target=canvas.locator("[data-folder-node-kind=clip]").first();
- await target.getByRole("button",{name:"编辑分段"}).click();
+ const target=canvas.locator(`[data-node-id^='["clip"']`).first();
+ await target.click({position:{x:12,y:12}});
  await page.getByRole("textbox",{name:"视频提示词"}).fill("Edited prompt <Picture 1>");
  await canvas.getByRole("button",{name:/保\s*存/}).click();
 
  for(let i=0;i<30&&fs.readFileSync(path.join(root,"episodes/ep/prompts/c1.md"),"utf8")!=="Edited prompt <Picture 1>";i++)await new Promise(r=>setTimeout(r,100));
  assert.equal(fs.readFileSync(path.join(root,"episodes/ep/prompts/c1.md"),"utf8"),"Edited prompt <Picture 1>");
  await canvas.getByRole("button",{name:/保\s*存/}).waitFor({state:"detached"});
- const node=canvas.locator("[data-folder-node-kind=asset]").filter({hasText:"room"}).locator("header"), rect=await node.boundingBox();
+ const node=canvas.locator(`[data-node-id^='["asset","room"']`), rect=await node.boundingBox();
  assert.ok(rect);
  await page.mouse.move(rect.x+25,rect.y+10);await page.mouse.down();await page.mouse.move(rect.x+80,rect.y+50,{steps:5});await page.mouse.up();
  for(let i=0;i<30&&!JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/episode.json"),"utf8")).canvasLayout;i++)await new Promise(r=>setTimeout(r,100));
  assert.ok(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/episode.json"),"utf8")).canvasLayout);
- const candidate=canvas.locator("[data-folder-node-kind=asset]").filter({hasText:"other"});
- const currentClip=canvas.locator("[data-folder-node-kind=clip]").first();
- await candidate.getByRole("button",{name:/拖到分段改绑/}).dragTo(currentClip);
+ const candidate=canvas.locator(`[data-node-id^='["asset","other"']`);
+ await candidate.click({position:{x:12,y:12}});
+ await canvas.locator("aside").getByRole("combobox").click();
+ await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content").filter({hasText:"#1"}).click();
  const dialog=page.getByRole("dialog",{name:"本场环境替换"});
  await dialog.waitFor();
  await dialog.getByRole("button",{name:"应用改绑"}).click();
@@ -158,11 +179,12 @@ try{
  await canvas.waitFor();
  await page.locator('[data-testid="folder-canvas-view"][data-drafts-ready="true"]').waitFor();
  const positions=JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/episode.json"),"utf8")).canvasLayout.positions;
- const reopenedRoom=canvas.locator("[data-folder-node-kind=asset]").filter({hasText:"room"});
- const actual=await reopenedRoom.evaluate(el=>({x:parseFloat((el as HTMLElement).style.left),y:parseFloat((el as HTMLElement).style.top)}));
+ const reopenedRoom=canvas.locator(`[data-node-id^='["asset","room"']`);
+ const actual=await reopenedRoom.evaluate(el=>{const m=new DOMMatrix(getComputedStyle(el).transform);return {x:m.e,y:m.f};});
  const roomID=await reopenedRoom.getAttribute("data-node-id");
  assert.deepEqual(actual,positions[roomID!]);
- assert.ok((await canvas.locator("[data-folder-node-kind=clip]").first().innerText()).includes("Edited prompt"));
+ await target.click({position:{x:12,y:12}});
+ assert.equal(await canvas.getByRole("textbox",{name:"视频提示词"}).inputValue(),"Edited prompt <Picture 1>");
  await canvas.getByRole("button",{name:/连续预览当前分段/}).click();
  const review=page.getByTestId("folder-continuous-review");
  await review.waitFor();
@@ -170,7 +192,8 @@ try{
  await page.locator(".ant-modal-close").last().click();
  // Read a change made externally while the canvas remains open.
  put("episodes/ep/prompts/c2.md","External prompt <Picture 1>");
- await canvas.locator("[data-folder-node-kind=clip]").nth(1).getByText("External prompt <Picture 1>").waitFor({timeout:15000});
+ await canvas.locator(`[data-node-id^='["clip"']`).nth(1).click({position:{x:12,y:12}});
+ await page.waitForFunction(()=>document.querySelector<HTMLTextAreaElement>('[data-testid="folder-canvas-view"] aside textarea')?.value==="External prompt <Picture 1>",null,{timeout:15000});
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
  // A destroyed prompt prevents complete open; Studio must still expose a
  // recoverable missing file from the previously published exact checkpoint.
@@ -231,5 +254,6 @@ try{
  assert.equal(cancellation.state,"cancelled");assert.equal(cancellation.counts.cancelled,2);
  put("episodes/ep/prompts/c2.md","External prompt <Picture 1>");
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
- console.log(process.env.STUDIO_GENERATION_ONLY?"Whole episode production controls OK":"Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh, missing-prompt recovery and file quality review and durable production controls passed.");
+ console.log(process.env.STUDIO_GENERATION_ONLY?"Whole episode production controls OK":"Folder canvas: Studio opening, prompt save, layout reload, scene replacement, file preview, external refresh, missing-prompt recovery and file quality review and durable production controls passed.");
+ }
 }catch(e){console.log(await browser.contexts()[0]?.pages()[0]?.locator("body").innerText());throw e;}finally{await browser.close();await dev?.close();await preview?.close();db.close();server.closeAllConnections();server.close();fs.rmSync(path.dirname(root),{recursive:true,force:true});}

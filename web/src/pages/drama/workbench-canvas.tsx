@@ -33,7 +33,7 @@ function readStoredCanvasState(storageKey?: string): StoredCanvasState | null {
     } catch { return null; }
 }
 
-export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode; storageKey?: string }) {
+export function WorkbenchCanvas({ children, storageKey, studio = storageKey === "drama-studio" }: { children: ReactNode; storageKey?: string; studio?: boolean }) {
     const navigate = useNavigate(), { t } = useTranslation();
     const [parentSearch] = useSearchParams();
     // 画布位置会话级持久化：刷新后仍记得上次定位的节点，但不会自动把浮层重新盖到工作台上。
@@ -129,14 +129,14 @@ export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode;
     return <WorkbenchCanvasContext.Provider value={canvasContextValue}>
         <div ref={workbench} className="h-full" data-workbench-underlay>{children}</div>
         {host && createPortal(<CanvasHostContext.Provider value={host}>
-            <div ref={overlay} hidden={!visible} className={storageKey === "drama-studio" ? "fixed inset-0 z-[900] bg-background" : "fixed inset-0 z-[900] bg-background/60 p-0 sm:p-3"} data-workbench-canvas>
+            <div ref={overlay} hidden={!visible} className={studio ? "fixed inset-0 z-[900] bg-background" : "fixed inset-0 z-[900] bg-background/60 p-0 sm:p-3"} data-workbench-canvas>
                 <div ref={panel} role="dialog" aria-modal="true" aria-label={t("director.canvasOverlay.title")} tabIndex={-1} onClickCapture={event => {
                     const link = (event.target as Element).closest?.("a[href]");
                     if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
                     const href = link.getAttribute("href");
                     if (href?.startsWith("/")) { event.preventDefault(); event.stopPropagation(); canvasNavigate(href); }
                 }} className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background outline-none sm:rounded-xl sm:border sm:border-border">
-                    <div data-workspace-floating-host data-studio-floating-host={storageKey === "drama-studio" ? "" : undefined} className="contents" />
+                    <div data-workspace-floating-host data-studio-floating-host={studio ? "" : undefined} className="contents" />
                     <ConfigProvider getPopupContainer={() => panel.current || document.body}><div className="min-h-0 flex-1"><Suspense fallback={<p className="p-6 text-sm text-muted-foreground">{t("director.atomic.loading")}</p>}><CanvasSurface key={host.projectId} projectId={host.projectId} /></Suspense></div></ConfigProvider>
                 </div>
             </div>

@@ -1,3 +1,4 @@
+import { FolderAssets } from "./folder-assets";
 import { FolderExecutionPanel } from "../folder-project/execution-panel";
 import {StudioDirectingRules} from "./studio-directing-rules";
 import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
@@ -498,7 +499,7 @@ export default function DramaStudioPage() {
     const migrated = migrateSeriesLocation(search);
     if (migrated && !folderSource) return <Navigate replace to={{ pathname: location.pathname, search: migrated.toString(), hash: location.hash }} />;
     return <StudioProjectProvider kind={folderSource ? "folder" : "database"} directory={directory}>
-        <WorkbenchCanvas storageKey="drama-studio"><DramaStudioInner /></WorkbenchCanvas>
+        <WorkbenchCanvas key={folderSource ? "folder:" + directory : "drama-studio"} studio storageKey={folderSource ? undefined : "drama-studio"}><DramaStudioInner /></WorkbenchCanvas>
     </StudioProjectProvider>;
 }
 
@@ -3047,8 +3048,8 @@ function DramaStudioInner() {
                         {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher
                             studioAnchor
-                            mode={source.kind === "folder" ? (folderCanvas ? "canvas" : "production") : canvasHost?.visible ? "canvas" : "production"}
-                            onSelect={(next) => { if (next === "canvas") openInCanvas(); else if (source.kind === "folder") setFolderCanvasCloseRequest(n => n + 1); else canvasHost?.collapse?.(); }}
+                            mode={folderCanvas || canvasHost?.visible ? "canvas" : "production"}
+                            onSelect={(next) => { if (next === "canvas") openInCanvas(); else if (folderCanvas) setFolderCanvasCloseRequest(n => n + 1); else canvasHost?.collapse?.(); }}
                         />
                         <button type="button" aria-controls="studio-progress-controls studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
                             onClick={() => { setProgressDetailsOpen(false); setControlsOpen(open => !open); }}
@@ -3847,6 +3848,8 @@ function DramaStudioInner() {
                                 />
                             )}
                         </>
+                    ) : topTab === "项目资产" && source.kind === "folder" ? (
+                        folderSnapshot && <FolderAssets key={folderSnapshot.sessionId} snapshot={folderSnapshot} />
                     ) : topTab === "项目资产" ? (
                         <Suspense fallback={<TabChunkFallback />}><StudioAssetsTab
                             key={pipelineOwner}

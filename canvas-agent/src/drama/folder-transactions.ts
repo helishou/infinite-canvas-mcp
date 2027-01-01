@@ -617,6 +617,12 @@ function assetImageRecord(root:string,operationId:string):AssetImageRecord|null 
     return record;
 }
 
+/** Recovery is authorized only for an already journaled image operation. */
+export function pendingFolderAssetImage(root:string,operationId:string){
+    const saved=assetImageRecord(root,operationId);
+    return saved&&readJournal(root,saved.receipt.planId)?saved.receipt:null;
+}
+
 export function readFolderAssetImageReceipt(root:string,operationId:string):FolderAssetImageReceipt|null {
     const record=assetImageRecord(root,operationId);
     return record?.committed&&!readJournal(root,record.receipt.planId)?record.receipt:null;

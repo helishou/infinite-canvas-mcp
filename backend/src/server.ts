@@ -272,7 +272,7 @@ export function startServer(
   const stopFolderCapture=folderExecution?.startCaptureWorker();
   const folderProduction=folderExecution&&!config.requireNetworkToken?new FolderProductionOrchestrator(stores,folderExecution):undefined;
   const stopFolderProduction=folderProduction?.startWorker();
-  registerFolderProjectRoutes(app, config, folderExecution, new FolderMigrationService(db),undefined,folderProduction);
+  registerFolderProjectRoutes(app, config, folderExecution, new FolderMigrationService(db),undefined,folderProduction,stores);
   registerLocalModelProxyRoutes(app);
   registerCameraLibraryRoutes(app);
   registerAchengSkillsRoutes(app);
