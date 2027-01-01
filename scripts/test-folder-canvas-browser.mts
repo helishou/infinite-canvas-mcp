@@ -169,8 +169,10 @@ try{
  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/scenes/sc.json"),"utf8")).shots.map(s=>s.scene.assetId),["other","room"]);
  await dialog.waitFor({state:"hidden"});
 
- await canvas.getByRole("button",{name:"返回制作台",exact:true}).click();
+ await page.getByTestId("workspace-view-canvas").getAttribute("aria-pressed").then(v=>assert.equal(v,"true"));
+ await page.getByTestId("workspace-view-production").click();
  await canvas.waitFor({state:"detached"});
+ assert.equal(await page.getByTestId("workspace-view-production").getAttribute("aria-pressed"),"true");
  assert.ok(page.url().includes("source=folder"));
  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8")),{c1:{file:"media/videos/selected.webm"}});
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));

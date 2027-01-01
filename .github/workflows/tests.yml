@@ -119,6 +119,9 @@ jobs:
         if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         working-directory: web
         run: node tests/folder-project-browser.mjs --speech
+      - name: Verify file Studio original Canvas refinement switch and adoption
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: STUDIO_REFINEMENT_ONLY=1 node --import ./backend/node_modules/tsx/dist/loader.mjs scripts/test-folder-canvas-browser.mts
       - name: Test Backend
         if: ${{ !cancelled() && steps.backend_build.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test

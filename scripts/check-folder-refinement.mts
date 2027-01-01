@@ -42,9 +42,10 @@ export async function checkRefinement(page:Page,web:string,root:string,db:Backen
  for(let i=0;i<100&&db.getCanvasProject(workspace.workspaceId)?.nodes.length!==2;i++)await new Promise(done=>setTimeout(done,100));
  assert.equal(db.getCanvasProject(workspace.workspaceId)?.nodes.length,2);
  assert.deepEqual(files(),baseline);
- await host.getByRole("button",{name:"打开画布菜单"}).click();
- await page.getByText("返回制作首页",{exact:true}).click();
+ assert.equal(await page.getByTestId("workspace-view-canvas").getAttribute("aria-pressed"),"true");
+ await page.getByTestId("workspace-view-production").click();
  await host.waitFor({state:"hidden"});
+ assert.equal(await page.getByTestId("workspace-view-production").getAttribute("aria-pressed"),"true");
  await asset.getByText("刷新候选").click();
  await asset.getByText("采纳此图").first().click();
  assert.deepEqual(files(),baseline);

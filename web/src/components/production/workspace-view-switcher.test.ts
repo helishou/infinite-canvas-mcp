@@ -31,8 +31,8 @@ test("clicking the current view is a no-op, switching views is not", () => {
 test("the switcher is the single production/canvas entry point", () => {
     const studio = read("../../pages/drama-studio/index.tsx");
     assert.equal((studio.match(/<WorkspaceViewSwitcher\b/g) || []).length, 1, "exactly one switcher on the production desk");
-    assert.match(studio, /mode=\{source\.kind === "folder" \? \(folderCanvas \? "canvas" : "production"\) : canvasHost\?\.visible \? "canvas" : "production"\}/, "文件工程和数据库工程均应反映实际画布开启状态");
-    assert.match(studio, /if \(next === "canvas"\) openInCanvas\(\); else if \(source\.kind === "folder"\) setFolderCanvasCloseRequest\(n => n \+ 1\); else canvasHost\?\.collapse\?\.\(\);/, "文件画布须经保存关闭请求；数据库画布继续使用原有收起机制");
+    assert.match(studio, /mode=\{folderCanvas \|\| canvasHost\?\.visible \? "canvas" : "production"\}/, "文件工程和数据库工程均应反映实际画布开启状态");
+    assert.match(studio, /if \(next === "canvas"\) openInCanvas\(\); else if \(folderCanvas\) setFolderCanvasCloseRequest\(n => n \+ 1\); else canvasHost\?\.collapse\?\.\(\);/, "文件派生画布须经保存关闭；原版画布（含文件工程精修实验）使用原 host 收起");
     assert.match(studio, /if \(source\.kind === "folder"\) \{\s*setFolderCanvas\(\{ episodeId: current\.id, focus: [^}]+\}\);\s*return;/, "文件工程不得回落到数据库画布路由");
     assert.match(studio, /studioAnchor/, "Studio uses the accessible labeled floating switcher");
 

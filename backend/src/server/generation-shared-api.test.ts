@@ -52,13 +52,17 @@ test("MCP selected batch and Web HTTP share exact command, local receipt and can
         assert.notEqual(result.isError,true,JSON.stringify(result.content)); return JSON.parse(String((result.content as any[])[0].text));
     };
     const body = { command: { mode:"video",operation:"h3-run",projectId:"p",idempotencyKey:"batch-key",params:{seed:12345,width:1920,height:1088,steps:8} }, targets:[{nodeId:"a",segmentId:"s1"},{nodeId:"b",segmentId:"s2"}] };
-    const web = await fetch(url+CANVAS_GENERATION_BATCH_PATH,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+    // The Web client's startCanvasGenerationBatch explicitly marks saved H3
+    // inputs, just as BackendClient does for MCP. Test the actual wire intent,
+    // not an artificial unmarked HTTP request that must remain distinct.
+    const webBody = { ...body, command: { ...body.command, manualSavedInput: true } };
+    const web = await fetch(url+CANVAS_GENERATION_BATCH_PATH,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(webBody)});
     assert.equal(web.status,201); const receipt=await web.json();
     const mcp = await call("canvas_generate_video_batch",body);
     assert.deepEqual(mcp.tasks,receipt.tasks);
-    assert.deepEqual(calls[0],calls[1]); assert.equal(submissions,1);
+    assert.deepEqual(calls[0],calls[1]); assert.equal(calls[0].command.manualSavedInput,true); assert.equal(submissions,1);
     const rejectedBody = { ...body, command: { ...body.command, idempotencyKey: "blocked-key" } };
-    const rejectedWeb = await fetch(url+CANVAS_GENERATION_BATCH_PATH,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(rejectedBody)});
+    const rejectedWeb = await fetch(url+CANVAS_GENERATION_BATCH_PATH,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({...rejectedBody,command:{...rejectedBody.command,manualSavedInput:true}})});
     assert.equal(rejectedWeb.status,400);
     const rejectedMcp = await call("canvas_generate_video_batch",rejectedBody);
     const { traceId: _trace, ...rejectedReceipt } = rejectedMcp;

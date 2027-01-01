@@ -15,6 +15,7 @@ import { EpisodeProductionService } from "../drama/production.js";
 import { registerDramaPrerunRoutes } from "./drama-prerun-routes.js";
 import { registerCanvasGenerationRoutes } from "./canvas-generation-routes.js";
 import { CanvasH3Runner } from "../canvas/h3-runner.js";
+import { H3_DEFAULT_SELECTED_VIDEO_MODEL } from "../canvas/h3-run-input.js";
 import { CanvasGenerationService } from "../canvas/generation-service.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
@@ -129,7 +130,10 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     assert.equal(report.items[5].status, "warning", "an untagged image can still be sent");
     assert.equal(report.items[6].status, "ok", "the capped-out missing image is not a submission dependency");
     assert.equal(report.items[6].referenceCount, 1);
-    assert.match(report.items[0].spec || "", /engine-local::H3 展开流/);
+    // The legacy read-only model hint cannot override the effective Clip
+    // default. Keep the display tied to the model actually queried.
+    assert.equal(report.items[0].spec, H3_DEFAULT_SELECTED_VIDEO_MODEL + " · 5秒");
+    assert.equal(report.items[0].engineCheck?.model,H3_DEFAULT_SELECTED_VIDEO_MODEL);
     assert.ok(report.notes.some((note: string) => note.includes("跳过")));
     assert.ok(report.notes.some((note: string) => note.includes("1 段已有成功结果")));
 
