@@ -1,3 +1,4 @@
+import { FolderExecutionPanel } from "../folder-project/execution-panel";
 import {StudioDirectingRules} from "./studio-directing-rules";
 import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
 import {FolderProductionPanel} from "@/pages/folder-project/production-panel";
@@ -1621,7 +1622,14 @@ function DramaStudioInner() {
     };
 
     /** 段卡「生成」：直接在当前集画布提交本段视频任务，不再先打开画布浮层等用户二次点击。 */
+    const [folderRun, setFolderRun] = useState<{sessionId:string; episodeId:string; clipId:string} | null>(null);
     const generateSegment = async (segmentId: string) => {
+        if (source.kind === "folder") {
+            if (!current || !folderSnapshot || source.folder.loading || source.folder.conflict || source.folder.error)
+                return void message.warning(source.folder.error || "请先刷新文件工程并解决冲突");
+            setFolderRun({sessionId:folderSnapshot.sessionId, episodeId:current.id, clipId:segmentId});
+            return;
+        }
         if (!current?.canvasId) return void message.warning("本集还没有绑定画布，无法生成视频");
         const clip = clipMedia.find((item) => item.targetId === segmentId);
         if (!clip?.nodeId) return void message.warning("没有找到该段对应的画布节点，请先在画布中打开本集");
@@ -3234,6 +3242,12 @@ function DramaStudioInner() {
             </div>
 
             {source.kind === "folder" && source.folder.error && source.folder.directory && <FolderRecoveryPanel key={source.folder.directory} directory={source.folder.directory} error={source.folder.error} reopen={() => source.folder.open(source.folder.directory)} />}
+            {folderRun && folderSnapshot?.sessionId === folderRun.sessionId && current?.id === folderRun.episodeId &&
+                <Modal open footer={null} onCancel={() => setFolderRun(null)} width={760}>
+                    <FolderExecutionPanel key={JSON.stringify(folderRun)} snapshot={folderSnapshot} episodeId={folderRun.episodeId}
+                        clipId={folderRun.clipId} hasDraft={false} selected={!!folderSnapshot.episodes[folderRun.episodeId]?.selections[folderRun.clipId]}
+                        accept={source.folder.acceptSnapshot} enabled={!source.folder.loading && !source.folder.error && !source.folder.conflict}/>
+                </Modal>}
             {source.kind === "folder" && folderSnapshot && <FolderProductionPanel key={folderSnapshot.sessionId} snapshot={folderSnapshot} blocked={!!source.folder.error||source.folder.loading} />}
             {/* The original Studio stays mounted while the folder canvas is open. */}
             {source.kind === "folder" && folderCanvas && <FolderCanvasView key={JSON.stringify([source.folder.directory, folderCanvas.episodeId])} episodeId={folderCanvas.episodeId} focus={folderCanvas.focus} closeRequest={folderCanvasCloseRequest} onClose={() => setFolderCanvas(null)} />}

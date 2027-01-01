@@ -37,7 +37,7 @@ put("episodes/ep/prompts/c1.md","Original prompt <Picture 1>");
 put("episodes/ep/prompts/c2.md","Second <Picture 1>");
 fs.mkdirSync(path.join(root,"media/videos"),{recursive:true});
 fs.writeFileSync(path.join(root,"media/videos/selected.webm"),Buffer.from(fs.readFileSync(new URL("../web/tests/folder-project-review.webm.base64",import.meta.url),"utf8"),"base64"));
-put("episodes/ep/selections.json",{c1:{file:"media/videos/selected.webm"}});
+put("episodes/ep/selections.json",process.env.STUDIO_GENERATION_ONLY?{}:{c1:{file:"media/videos/selected.webm"}});
 const app=express();
 app.use((req:any,res:any,next:any)=>{res.setHeader("Access-Control-Allow-Origin",new URL(web).origin);res.setHeader("Access-Control-Allow-Headers","content-type,authorization");res.setHeader("Access-Control-Allow-Methods","GET,POST,OPTIONS");if(req.method==="OPTIONS")res.sendStatus(204);else next();});
 const [{BackendDatabase},{createStores},{FolderProductionOrchestrator},{folderClipInput,folderExecutionHash},{folderSelectionVersion}]=await Promise.all([
@@ -49,6 +49,18 @@ const orchestrator=new FolderProductionOrchestrator(createStores(db),{
  verifySelectedForProduction:()=>{throw Error("Fixture unverified selection");},
  run:()=>{throw Error("Browser fixture must not submit media");}
 } as never);
+const submitted:any[]=[];
+const proof={inputHash:"h",selectionVersion:"v",input:{engineModel:"fixture-fixed",workflowRevision:"fixed",clip:{seconds:4,references:[],warnings:[],compiledPrompt:"fixture"}}};
+app.use(express.json());
+app.post("/folder-projects/:sessionId/preview",(_req:any,res:any)=>res.json(proof));
+app.post("/folder-projects/:sessionId/run",(req:any,res:any)=>{submitted.push(req.body);res.json({attempt:{taskId:"fixture"},status:"queued"});});
+app.post("/folder-projects/:sessionId/batch-preview",(req:any,res:any)=>{
+ const rows=req.body.clipIds.map((clipId:string)=>({episodeId:req.body.episodeId,clipId}));
+ res.json({rows,plan:{projectId:"show",planId:"batch",requests:rows.map((r:any)=>({...r,model:req.body.model,expectedHash:"h",attemptId:r.clipId}))}});
+});
+app.post("/folder-projects/:sessionId/batch-run",(req:any,res:any)=>{
+ submitted.push(req.body);res.json({rows:req.body.requests.map((r:any)=>({...r,result:{attempt:{taskId:r.clipId},status:"queued"}}))});
+});
 app.use(express.json({limit:"2mb"}));registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,orchestrator);
 const forbidden:string[]=[];
 app.get("/folder-projects/:sessionId/models",(_req:any,res:any)=>res.json({models:[{id:"fixture-fixed",name:"Fixture model"}]}));
@@ -63,6 +75,32 @@ try{
  await page.addInitScript(({endpoint})=>{localStorage.setItem("backend-url",endpoint);localStorage.setItem("backend-token","test");}, {endpoint});
  await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(root)+"&episodeId=ep&workspace=shots",{waitUntil:"domcontentloaded"});
  await page.getByRole("button",{name:"在画布中打开本集"}).waitFor({timeout:90000});
+ if(process.env.STUDIO_GENERATION_ONLY){
+ page.setDefaultTimeout(12000);
+ const pickModel=async(panel:import("playwright").Locator)=>{
+   await panel.getByRole("combobox").last().click();
+   await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content").filter({hasText:"Fixture model"}).waitFor();await panel.getByRole("combobox").last().press("Enter");
+   await panel.getByRole("button",{name:"核对实际输入"}).click();
+ };
+ await page.getByTitle("提交本段视频生成",{exact:true}).first().click();
+ const single=page.getByTestId("folder-execution");
+ await pickModel(single);
+ const confirm=page.getByRole("dialog",{name:"核对与生成当前段"});
+ await confirm.getByRole("button",{name:"生成此段"}).click();
+ await confirm.waitFor({state:"hidden"});
+ assert.equal(submitted[0].clipId,"c1");assert.equal(submitted[0].episodeId,"ep");assert.equal(submitted[0].model,"fixture-fixed");assert.ok(submitted[0].attemptId);assert.equal(submitted[0].expectedHash,"h");
+ await page.locator(".ant-modal-close:visible").first().click();
+ await single.waitFor({state:"hidden"});
+ await page.locator("[data-studio-segment-select-all]").click();
+ await page.locator("[data-studio-segment-batch-generate]").click();
+ const batch=page.getByRole("dialog",{name:"批量生成"});
+ await pickModel(batch);
+ await batch.getByRole("button",{name:/提交已核对段落.*2/}).click();
+ await batch.getByText("queued").first().waitFor();
+ assert.deepEqual(submitted[1].requests.map((r:any)=>r.clipId),["c1","c2"]);
+ await batch.locator(".ant-modal-close").click();await batch.waitFor({state:"hidden"});
+ console.log("Studio single and batch mock receipts OK");
+ } else {
  // Formal director rules are editable in the existing Studio; save on
  // the folder source only, then verify the audit with the same live routes.
  const initialPrompt=fs.readFileSync(path.join(root,"episodes/ep/prompts/c1.md"),"utf8");
@@ -168,6 +206,7 @@ try{
  assert.ok(qualityCalls.some(u=>u.includes("/folder-projects/")&&u.includes("quality-review")));
  assert.equal(qualityCalls.filter(u=>u.includes("/drama/episodes/")).length,0);
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
+ }
  // Real local route + SQLite plan, without starting the worker or engine.
  const productionPanel=page.getByTestId("folder-production-panel");
  await productionPanel.getByRole("button",{name:"整集生产",exact:true}).click();
@@ -192,5 +231,5 @@ try{
  assert.equal(cancellation.state,"cancelled");assert.equal(cancellation.counts.cancelled,2);
  put("episodes/ep/prompts/c2.md","External prompt <Picture 1>");
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
- console.log("Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh, missing-prompt recovery and file quality review and durable production controls passed.");
+ console.log(process.env.STUDIO_GENERATION_ONLY?"Whole episode production controls OK":"Folder canvas: Studio opening, prompt save, layout reload, scene drop, file preview, external refresh, missing-prompt recovery and file quality review and durable production controls passed.");
 }catch(e){console.log(await browser.contexts()[0]?.pages()[0]?.locator("body").innerText());throw e;}finally{await browser.close();await dev?.close();await preview?.close();db.close();server.closeAllConnections();server.close();fs.rmSync(path.dirname(root),{recursive:true,force:true});}

@@ -5,13 +5,13 @@ import {getBackendUrl} from "@/services/backend-api";
 import {folderModels,previewFolderBatch,submitFolderBatch,folderHistoryMedia,type FolderSnapshot,type FolderBatchPreview,type FolderBatchResult} from "@/services/folder-project-api";
 
 type Clip={id:string;title:string};
-export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled}:{snapshot:FolderSnapshot;episodeId:string;clips:Clip[];enabled:boolean}){
+export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled,selectedOnly=false}:{selectedOnly?:boolean;snapshot:FolderSnapshot;episodeId:string;clips:Clip[];enabled:boolean}){
     const {t}=useTranslation(),label=(key:string)=>t("folderProject."+key);
     const [open,setOpen]=useState(false),[models,setModels]=useState<{id:string;name:string}[]>([]),[model,setModel]=useState(""),[size,setSize]=useState(""),[ids,setIds]=useState<string[]>([]);
     const [autoSelect,setAutoSelect]=useState(false);
     const [preview,setPreview]=useState<FolderBatchPreview|null>(null),[result,setResult]=useState<FolderBatchResult|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
     const live=useRef(true),locked=useRef(false),base=useRef(getBackendUrl());
-    const storageKey="folder-batch-review-v1:"+JSON.stringify([base.current,snapshot.directory,snapshot.project.id,episodeId]);
+    const storageKey="folder-batch-review-v1:"+JSON.stringify([base.current,snapshot.directory,snapshot.project.id,episodeId,...(selectedOnly?[clips.map(c=>c.id)]:[])]);
     const stillHere=()=>live.current&&base.current===getBackendUrl();
     useEffect(()=>{live.current=true;return()=>{live.current=false;};},[]);
     const act=async(work:()=>Promise<void>)=>{
@@ -21,8 +21,9 @@ export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled}:{sn
         finally{locked.current=false;if(stillHere())setBusy(false);}
     };
     const start=()=>{setOpen(true);void act(async()=>{
+        if(selectedOnly)setIds(clips.map(c=>c.id));
         const saved=localStorage.getItem(storageKey);
-        if(saved){const p=JSON.parse(saved) as FolderBatchPreview;if(p.plan?.projectId===snapshot.project.id&&p.plan.requests.every(r=>r.episodeId===episodeId)){setPreview(p);setIds(p.plan.requests.map(r=>r.clipId));setModel(p.plan.requests[0].model);setSize(p.plan.requests[0].size??"");setAutoSelect(p.plan.requests.every(r=>!!r.selectIfUnchanged));}}
+        if(saved){const p=JSON.parse(saved) as FolderBatchPreview;if(p.plan?.projectId===snapshot.project.id&&p.plan.requests.every(r=>r.episodeId===episodeId&&(!selectedOnly||clips.some(c=>c.id===r.clipId)))){setPreview(p);setIds(p.plan.requests.map(r=>r.clipId));setModel(p.plan.requests[0].model);setSize(p.plan.requests[0].size??"");setAutoSelect(p.plan.requests.every(r=>!!r.selectIfUnchanged));}}
         const {models:next}=await folderModels(snapshot.sessionId);if(stillHere())setModels(next);
     });};
     const inspect=()=>void act(async()=>{
@@ -38,7 +39,7 @@ export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled}:{sn
     const reset=()=>{localStorage.removeItem(storageKey);setPreview(null);setResult(null);setError("");};
     const reviewed=!!preview?.plan,ready=preview?.plan?.requests.length??0;
     return <>
-        <Button disabled={!enabled||!clips.length} onClick={start}>{label("batchExecution")}</Button>
+        <Button data-studio-segment-batch-generate={selectedOnly||undefined} disabled={!enabled||!clips.length} onClick={start}>{label("batchExecution")}</Button>
         <Modal open={open} title={label("batchExecution")} width={850} onCancel={()=>{if(!busy)setOpen(false);}} footer={[
             <Button key="close" disabled={busy} onClick={()=>setOpen(false)}>{label("batchClose")}</Button>,
             <Button key="reset" disabled={busy||!preview} onClick={reset}>{label("batchNewReview")}</Button>,
@@ -48,7 +49,7 @@ export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled}:{sn
             <p className="mb-2 text-sm text-muted-foreground">{label("batchHint")}</p>
             {error&&<Alert type="error" title={error}/>}
             {!reviewed&&<div className="space-y-2"><Checkbox checked={autoSelect} disabled={busy} onChange={e=>setAutoSelect(e.target.checked)}>{label("selectIfUnchanged")}</Checkbox>
-                <Select mode="multiple" virtual={false} aria-label={label("batchClips")} className="w-full" placeholder={label("batchClips")} disabled={busy} value={ids} onChange={setIds} options={clips.map(c=>({value:c.id,label:c.title}))}/>
+                <Select mode="multiple" virtual={false} aria-label={label("batchClips")} className="w-full" placeholder={label("batchClips")} disabled={busy||selectedOnly} value={ids} onChange={setIds} options={clips.map(c=>({value:c.id,label:c.title}))}/>
                 <div className="flex gap-2"><Select virtual={false} aria-label={label("executionModel")} className="flex-1" placeholder={label("executionModel")} value={model||undefined} disabled={busy} onChange={setModel} options={models.map(m=>({value:m.id,label:m.name}))}/>
                 <Input aria-label={label("executionSize")} className="!w-32" placeholder={label("executionSize")} value={size} disabled={busy} onChange={e=>setSize(e.target.value)}/></div>
             </div>}

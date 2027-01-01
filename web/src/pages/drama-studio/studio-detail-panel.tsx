@@ -1,3 +1,4 @@
+import { FolderBatchExecutionPanel } from "../folder-project/batch-execution-panel";
 import {parseFolderPrompt} from "@basketikun/canvas-agent/drama/folder-prompt-timing";
 import {ClipSpeechEditor} from "./clip-speech-editor";
 import {resolveDirectingRules,type DirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
@@ -4300,6 +4301,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                         <>
                             {/* 影策 .drama-board-toolbar.is-selecting：选中后工具条整体换成批量动作，不再另放底浮条。 */}
                             <span className="text-xs font-medium" data-studio-segment-batch-bar>已选 {selected.size} 段</span>
+                            {speechProject.kind !== "folder" && <>
                             <Dropdown
                                 trigger={["click"]}
                                 disabled={!onSetSegmentVideoModels || batchModelBusy || Boolean(changingModel) || batchGenerating}
@@ -4374,6 +4376,13 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     <ChevronRight aria-hidden className="size-3 rotate-90" />
                                 </button>
                             </Dropdown>
+                            </>}
+                            {speechProject.kind === "folder" ? speechProject.folder.snapshot && (
+                                <FolderBatchExecutionPanel key={JSON.stringify([speechProject.folder.snapshot.sessionId,ep.id,toGenerate.map(c=>c.id)])}
+                                    snapshot={speechProject.folder.snapshot} episodeId={ep.id} selectedOnly
+                                    clips={toGenerate.map(c=>({id:c.id,title:`第 ${c.index+1} 段`}))}
+                                    enabled={!speechProject.folder.loading && !speechProject.folder.error && !speechProject.folder.conflict && !promptDirty && !savingPrompt}/>
+                            ) : (
                             <Tooltip title={batchSkipped ? `${batchSkipped} 段提示词未就绪或正在生成，会跳过` : undefined}>
                                 <button type="button" onClick={confirmBatchGeneration} disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || Boolean(approvalForBatch) || !toGenerate.length}
                                     title={paused ? "整剧已暂停：仅提交选中段" : undefined}
@@ -4386,6 +4395,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                         : includeCompleted ? `重新生成 · ${toGenerate.length} 段` : `提交生成 · ${toGenerate.length} 段待检查`}
                                 </button>
                             </Tooltip>
+                            )}
                             {batchGenerating ? (
                                 <button type="button" onClick={() => batchAbortRef.current?.abort()}
                                     className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground"
@@ -4884,6 +4894,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 setSelected(new Set([c.id])); setActive(c.id);
                                 if (postprocessFailed) { openPromptSegment(c.index); return; }
                                 // 有直接提交入口就原地生成；否则兼容旧行为：打开画布浮层定位到本段再生成。
+                                if (speechProject.kind === "folder" && (promptDirty || savingPrompt)) return void message.warning("请先保存当前提示词");
                                 if (onGenerateSegment) return void await onGenerateSegment(c.id);
 
                                 onOpenCanvas(c.id);
@@ -4985,7 +4996,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                             <button type="button" onClick={() => guardPromptDiscard(() => setEditorTarget(null))} className="rounded-md border border-border px-3 py-1.5 text-xs">关闭</button>
                             <button type="button" disabled={!draftReady || savingPrompt || !promptDirty} onClick={() => void handleSavePrompt()} className="rounded-md border border-border px-3 py-1.5 text-xs font-medium disabled:opacity-50" data-studio-seg-save>{t("studioLayout.immersiveEditor.save")}</button>
                             {editingCard && <button type="button" disabled={isVideoBusyCard(editingCard) ? Boolean(cancellingSegment) : !draftReady || savingPrompt || promptDirty || Boolean(promptConflict) || promptRefInvalid || Boolean(generatingSegmentIds?.has(editingCard.id)) || (!editingCard.prompt && editingCard.state.label !== "视频后处理失败")}
-                                onClick={() => { if (isVideoBusyCard(editingCard)) { void handleCancelSegmentGeneration(editingCard); return; } if (editingCard.state.label === "视频后处理失败") { setHistoryOpen(true); return; } if (onGenerateSegment) void onGenerateSegment(editingCard.id); else void openEditingSegmentInCanvas(); }}
+                                onClick={() => { if (isVideoBusyCard(editingCard)) { void handleCancelSegmentGeneration(editingCard); return; } if (editingCard.state.label === "视频后处理失败") { setHistoryOpen(true); return; } if (speechProject.kind === "folder" && (promptDirty || savingPrompt)) return void message.warning("请先保存当前提示词"); if (onGenerateSegment) void onGenerateSegment(editingCard.id); else void openEditingSegmentInCanvas(); }}
                                 title={promptDirty ? "先保存本段正文，再生成" : "仅操作当前段"}
                                 className="rounded-md bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50" data-studio-seg-regenerate>
                                 {generatingSegmentIds?.has(editingCard.id) ? "提交中…" : isVideoBusyCard(editingCard) ? "停止本段生成" : editingCard.state.label === "视频后处理失败" ? "查看后处理" : t("studioLayout.immersiveEditor.generate")}
