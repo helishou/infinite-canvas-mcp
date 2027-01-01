@@ -28,6 +28,27 @@ function assertExportDirectory(p:Identity){
     return dir;
 }
 
+/** Publication relies on same-directory, exclusive hard links rather than
+ * renaming over a prior export. Probe the exact destination before encoding;
+ * removable FAT/exFAT volumes and some network filesystems cannot do this. */
+function assertExportPublication(p:Identity){
+    const dir=assertExportDirectory(p),token=randomUUID();
+    const source=path.join(dir,"."+token+".export-probe"),target=source+".link";
+    let created=false,linked=false;
+    try{
+        const fd=fs.openSync(source,"wx",0o600);
+        created=true;
+        try{fs.writeFileSync(fd,"folder-export-publication");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+        fs.linkSync(source,target);linked=true;
+    }catch(error){
+        const code=(error as NodeJS.ErrnoException).code??"unknown";
+        throw Error("Export destination cannot safely publish new files ("+code+"). Choose a writable filesystem supporting hard links; no new composition was started.",{cause:error});
+    }finally{
+        if(linked)fs.unlinkSync(target);
+        if(created)fs.unlinkSync(source);
+    }
+}
+
 /** Explicit CPU-only export. The selected media are frozen by digest in the
  * existing MediaStore/concat task; the file project remains the authoring
  * authority. No final selection, auto generation, or implicit composition. */
@@ -62,6 +83,7 @@ export async function startFolderFinalExport(p:FolderProject,r:FolderFinalReques
         if(raced.kind!=="video-concat"||!isDeepStrictEqual(raced.params.folderFinalBasis,basis))throw Error("Export receipt identity mismatch");
         return {taskId:id,status:raced.status};
     }
+    assertExportPublication(p);
     const accepted=stores.tasks.create(id,"video-concat",input,{output:"",longEdge:"auto",layout:"sequence",folderFinalBasis:basis});
     if(accepted.kind!=="video-concat"||!isDeepStrictEqual(accepted.input,input)||!isDeepStrictEqual(accepted.params.folderFinalBasis,basis))throw Error("Export receipt identity mismatch");
     try{

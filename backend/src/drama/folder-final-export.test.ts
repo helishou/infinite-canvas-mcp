@@ -50,6 +50,18 @@ test("explicit folder final export uses the measured selected order, survives re
     assert.equal((await call(api+"/final-export",{...request,allowHistorical:false})).status,400);
     assert.equal((await call(api+"/final-export",{...request,revision:"a".repeat(64),allowHistorical:true})).status,400);
     assert.equal(stores.tasks.list({kind:"video-concat"}).length,0);
+    // A portable filesystem may not support hard links. This must fail
+    // before creating a task or copying any source archive.
+    const link=fs.linkSync;
+    const unsupported=()=>{throw Object.assign(new Error("simulated unsupported hard links"),{code:"ENOTSUP"});};
+    const probeFailure=t.mock.method(fs,"linkSync",unsupported);
+    try{
+        const blocked=await call(api+"/final-export",{...request,allowHistorical:true});
+        assert.equal(blocked.status,400);assert.match(blocked.data.error,/hard links/);
+        assert.equal(stores.tasks.list({kind:"video-concat"}).length,0);
+        assert.equal(stores.media.list().length,0);
+        assert.deepEqual(fs.readdirSync(path.join(root,"exports")),[]);
+    }finally{probeFailure.mock.restore();}
     const [launched,duplicate]=await Promise.all([call(api+"/final-export",{...request,allowHistorical:true}),call(api+"/final-export",{...request,allowHistorical:true})]);
     assert.equal(launched.status,200,JSON.stringify(launched.data));assert.equal(duplicate.status,200,JSON.stringify(duplicate.data));
     const id=launched.data.taskId;assert.equal(duplicate.data.taskId,id);
@@ -61,7 +73,23 @@ test("explicit folder final export uses the measured selected order, survives re
     put("episodes/ep/prompts/a.md","changed");
     const reopened=await call("/open",{directory:root});assert.equal(reopened.status,200);
     const api2="/"+reopened.data.sessionId;
+    // Encoding succeeded, but the destination loses publication capability
+    // before status capture. Preserve the archive and recover that exact ID.
+    const publicationFailure=t.mock.method(fs,"linkSync",(source:fs.PathLike,dest:fs.PathLike)=>{
+        if(String(dest).endsWith(".json"))return unsupported();
+        return link(source,dest);
+    });
+    try{
+        const incomplete=await call(api2+"/final-export-status",request);
+        assert.equal(incomplete.status,400);
+        assert.equal(stores.tasks.get(id)?.status,"succeeded");
+        assert.equal(stores.tasks.list({kind:"video-concat"}).length,1);
+        assert.deepEqual(fs.readdirSync(path.join(root,"exports")),[id+".mp4"]);
+    }finally{publicationFailure.mock.restore();}
+    const published=fs.statSync(path.join(root,"exports",id+".mp4"));
     const status=await call(api2+"/final-export-status",request);assert.equal(status.status,200,JSON.stringify(status.data));
+    const recovered=fs.statSync(path.join(root,"exports",id+".mp4"));
+    assert.equal(recovered.ino,published.ino);assert.equal(recovered.mtimeMs,published.mtimeMs);
     assert.equal(status.data.status,"succeeded");assert.equal(status.data.receipt.basis.revision,request.revision);
     const receipt=status.data.receipt;
     assert.equal(receipt.durationMs,(task.result!.technicalVerification as any).durationMs);
