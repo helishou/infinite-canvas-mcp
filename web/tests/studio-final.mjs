@@ -203,11 +203,11 @@ export async function checkStudioFinal(page, origin, theme) {
     const notifyClipChange = () => page.evaluate(() => window.dispatchEvent(new CustomEvent(
         "drama-production:refresh-storyboard-track", { detail: { canvasId: "canvas0" } },
     )));
-    const video = panel.locator("[data-studio-player] video");
+    const video = panel.locator("[data-studio-player] video[data-studio-video]");
     const previous = panel.locator("[data-studio-prev-shot]");
     const next = panel.locator("[data-studio-next-shot]");
     const expectShot = (no, key, seconds) => page.waitForFunction(({ no, key, seconds }) => {
-        const video = document.querySelector("[data-studio-player] video");
+        const video = document.querySelector("[data-studio-player] video[data-studio-video]");
         const active = document.querySelector('[data-studio-preview-row][data-active="true"]');
         return !!video && video.readyState >= 2 && !video.seeking && decodeURIComponent(new URL(video.currentSrc).pathname).endsWith(key)
             && active?.firstElementChild?.textContent === String(no) && Math.abs(video.currentTime - seconds) < 0.1;
@@ -263,15 +263,15 @@ export async function checkStudioFinal(page, origin, theme) {
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1, "video:first", 0);
     // Seek near actual end and let the real media play through the gap to segment 3.
-    const continuousVideo=panel.locator("[data-studio-player] video");
+    const continuousVideo=panel.locator("[data-studio-player] video[data-studio-video]");
     await continuousVideo.evaluate(el=>{el.muted=false;el.volume=.37;el.playbackRate=1.25;el.currentTime=el.duration-0.15;});
     // Deliberate user keyboard gesture on an actual review control; audible tone
     // fixture exercises policy behavior as well as native video decode.
     await panel.locator('[data-studio-shot-note="1"]').press("Space");
     const continuePreview=panel.locator('[data-studio-resume-preview]');
-    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&(!v.paused||document.querySelector('[data-studio-resume-preview]'));});
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video[data-studio-video]');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&(!v.paused||document.querySelector('[data-studio-resume-preview]'));});
     if(await continuePreview.isVisible())await continuePreview.click();
-    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused&&!v.muted&&v.volume===.37&&v.playbackRate===1.25;});
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video[data-studio-video]');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused&&!v.muted&&v.volume===.37&&v.playbackRate===1.25;});
     await continuousVideo.evaluate(el=>el.pause());
     // Deterministic policy rejection on the destination element must expose
     // Continue rather than silently leave a paused frame (never force mute).
@@ -281,7 +281,7 @@ export async function checkStudioFinal(page, origin, theme) {
     await panel.locator('[data-studio-shot-note="1"]').press("Space");
     await continuePreview.waitFor();assert.equal(await continuousVideo.evaluate(el=>el.muted),false);
     await continuePreview.click();
-    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused&&v.currentTime>0;});
+    await page.waitForFunction(()=>{const v=document.querySelector('[data-studio-player] video[data-studio-video]');return v&&decodeURIComponent(v.currentSrc).includes('video:third')&&!v.paused&&v.currentTime>0;});
     await continuousVideo.evaluate(el=>el.pause());
     await row(1).locator("[data-studio-preview-action]").click();
     await expectShot(1,"video:first",0);
@@ -348,7 +348,7 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.equal(await compose.isEnabled(), true);
     await row(3).locator("[data-studio-preview-action]").click();
     await expectShot(3, "video:second", 0);
-    const mainVideo = panel.locator("[data-studio-player] video");
+    const mainVideo = panel.locator("[data-studio-player] video[data-studio-video]");
     await mainVideo.evaluate(video => video.play());
     await panel.locator("[data-studio-cut-review]").click();
     const review = page.getByRole("dialog");

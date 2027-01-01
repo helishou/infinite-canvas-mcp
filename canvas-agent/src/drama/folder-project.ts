@@ -17,7 +17,7 @@ const lookSchema = z.object({
     portrait:relativeFile.optional(),fullbody:relativeFile.optional(),main:relativeFile.optional(),
     description:z.string().optional(),
 }).passthrough();
-export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier),videoModel:z.string().trim().min(1).optional(),directingRules:directingRulesSchema.optional()}).passthrough();
+export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier),retiredEpisodes:z.array(z.object({id:identifier,title,position:z.number().int().nonnegative(),operationId:digest,retiredAt:z.string()}).strict()).optional(),episodeMembershipReceipts:z.record(identifier,z.object({action:z.enum(["retire","restore"]),operationId:digest}).strict()).optional(),videoModel:z.string().trim().min(1).optional(),directingRules:directingRulesSchema.optional()}).passthrough();
 export const folderAssetSchema = z.object({
     id:identifier,name:title,kind:z.enum(["character","scene","prop"]),defaultLook:identifier,
     looks:z.record(identifier,lookSchema),
@@ -223,7 +223,7 @@ export function readFolderProject(root:string,options?:FolderReadOptions):Folder
     };
     visitStory(storyRoot,"story");
 
-    unique(project.episodes,"project.json");
+    unique([...project.episodes,...(project.retiredEpisodes??[]).map(row=>row.id)],"project.json");
     const assets=map<FolderAsset>(),episodes=map<FolderEpisode>();
     const ids:string[]=[];
     for(const kind of ["character","scene","prop"] as const){

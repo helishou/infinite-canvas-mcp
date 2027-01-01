@@ -436,6 +436,7 @@ export function createFolderEpisode(root:string,expectedProjectId:string,request
         if(pendingFolderJournals(root).length)throw Error("An unfinished folder transaction exists");
         const before=readFolderProject(root,{includeSourceFiles:true});
         if(before.project.id!==expectedProjectId)throw Error("Project identity changed");
+        if(before.project.retiredEpisodes?.some(row=>row.id===episodeId))throw new FolderEditConflict(["episodes/"+episodeId]);
         const existing=before.episodes[episodeId];
         if(existing){
             if(existing.creationOperationId!==operationId)throw new FolderEditConflict(["episodes/"+episodeId]);
@@ -484,6 +485,50 @@ export function createFolderEpisode(root:string,expectedProjectId:string,request
         const final=readFolderProject(root,{includeSourceFiles:true});
         recordFolderEditSnapshot(root,final,{kind:"after",operationId});
         return {episodeId,episodeNumber:at+1,writes:1,mediaSubmitted:false as const};
+    });
+}
+
+export type FolderEpisodeMembershipRequest={episodeId:string;expectedManifestHash:string;action:"retire"|"restore";confirmText?:string};
+/** A membership-only change: the sole commit point is project.json. The
+ * retired episode's exact directory, media, source and history stay in place. */
+export function changeFolderEpisodeMembership(root:string,expectedProjectId:string,request:FolderEpisodeMembershipRequest,assertIdle:(project:FolderProject,episodeId:string)=>void){
+    const {episodeId,expectedManifestHash,action}=request;
+    if(!isFolderId(episodeId)||!hex(expectedManifestHash)||!["retire","restore"].includes(action))throw Error("Invalid membership request");
+    const operationId=sha(canonicalProduction([expectedProjectId,request]));
+    return withFolderLock(root,operationId,()=>{
+        if(pendingFolderJournals(root).length)throw Error("An unfinished folder transaction exists");
+        const before=readFolderProject(root,{includeSourceFiles:true});
+        if(before.project.id!==expectedProjectId)throw Error("Project identity changed");
+        const order=[...before.project.episodes],retired=[...(before.project.retiredEpisodes??[])];
+        const index=order.indexOf(episodeId),previous=retired.find(row=>row.id===episodeId);
+        const history=listFolderEditSnapshots(root).filter(row=>row.operationId===operationId);
+        const marker=before.project.episodeMembershipReceipts?.[episodeId];
+        const replay=marker?.operationId===operationId&&marker.action===action&&(action==="retire"?!!previous&&index<0:index>=0&&!previous);
+        if(replay){if(!history.some(row=>row.kind==="after")&&history.some(row=>row.kind==="before"))recordFolderEditSnapshot(root,before,{kind:"after",operationId});return {episodeId,action,writes:0,mediaSubmitted:false as const};}
+        if(history.some(row=>row.kind==="after")||before.inputHashes["project.json"]!==expectedManifestHash)throw new FolderEditConflict(["project.json"]);
+        // Old authoring directories without explicit source associations used
+        // positional chapter display. Do not shift their originals on removal.
+        const ambiguous=Object.keys(before.sourceFiles!).some(file=>/^story\/chapters\/[0-9]+.*\.md$/.test(file))&&Object.values(before.episodes).some(ep=>!ep.legacyEpisodeId&&ep.sourceText===undefined&&ep.sourceChapterFiles===undefined);
+        if(ambiguous)throw Error("Original chapter ownership is not explicit; bind chapter files before changing episode membership");
+        if(action==="retire"){
+            if(index<0||order.length<=1)throw Error("Cannot remove the last or unknown active episode");
+            if(String(request.confirmText??"").replace(/\s/g,"")!==`第${index+1}集`)throw Error("Episode confirmation does not match its current number");
+            assertIdle(before,episodeId);
+            retired.push({id:episodeId,title:before.episodes[episodeId].title,position:index,operationId,retiredAt:new Date().toISOString()});order.splice(index,1);
+        }else{
+            if(!previous||index>=0)throw Error("Unknown retired episode");
+            order.splice(Math.min(previous.position,order.length),0,episodeId);retired.splice(retired.indexOf(previous),1);
+        }
+        const next=JSON.stringify(folderProjectSchema.parse({...JSON.parse(before.sourceFiles!["project.json"]),episodes:order,retiredEpisodes:retired,episodeMembershipReceipts:{...before.project.episodeMembershipReceipts,[episodeId]:{action,operationId}}}),null,2)+"\n";
+        const prospective=readFolderProject(root,{includeSourceFiles:true,textOverrides:{"project.json":next}});
+        if(action==="restore"&&!prospective.episodes[episodeId])throw Error("Retired episode cannot be restored");
+        if(action==="restore"&&Object.keys(prospective.sourceFiles!).some(file=>/^story\/chapters\/[0-9]+.*\.md$/.test(file))&&Object.values(prospective.episodes).some(ep=>!ep.legacyEpisodeId&&ep.sourceText===undefined&&ep.sourceChapterFiles===undefined))throw Error("Original chapter ownership is not explicit; bind chapter files before restoring");
+        // Original position and before snapshot retain recovery provenance. A
+        // restored membership publishes only after every source/media check.
+        recordFolderEditSnapshot(root,before,{kind:"before",operationId});
+        replaceFolderSource(root,{path:"project.json",beforeSha256:expectedManifestHash,after:next});
+        recordFolderEditSnapshot(root,readFolderProject(root,{includeSourceFiles:true}),{kind:"after",operationId});
+        return {episodeId,action,writes:1,mediaSubmitted:false as const};
     });
 }
 

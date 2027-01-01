@@ -11,7 +11,7 @@ import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, folderIdSchema, folderIdPathRegExp, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
-import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode, changeFolderEpisodeMembership } from "@basketikun/canvas-agent/drama/folder-transactions";
 import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingRestore,applyFolderMissingRestore} from "@basketikun/canvas-agent/drama/folder-edit-history";
 import {listFolderQualityReviews,recordFolderQualityReview} from "@basketikun/canvas-agent/drama/folder-quality-review";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
@@ -223,6 +223,26 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             res.json({ok:true,...snapshot(s,load(s)),receipt});
         }catch(error){handle(res,error);}
     });
+    app.post(base+"/:sessionId/episodes/membership",(req,res)=>{
+        try{
+            const s=sessionOf(req),input=z.object({episodeId:folderIdSchema,expectedManifestHash:z.string().regex(/^[a-f0-9]{64}$/),action:z.enum(["retire","restore"]),confirmText:z.string().optional()}).strict().parse(req.body);
+            const receipt=changeFolderEpisodeMembership(s.root,s.projectId,input,(p,episodeId)=>{
+                const activeStates=new Set(["pending","waiting-tailframe","submitting","running","capturing","reconciling","registered","queued"]);
+                const plans=production?.status(p);
+                if(plans&&"runs" in plans&&plans.runs.some(run=>run.rows.some(row=>row.episodeId===episodeId&&activeStates.has(row.state))))throw Error("This episode has unresolved background production; cancel or reconcile it first");
+                if(execution?.queue(p).some(row=>row.episodeId===episodeId&&activeStates.has(row.state)))throw Error("This episode has an unresolved original task; finish or reconcile it first");
+                const ep=p.episodes[episodeId];
+                for(const clipId of Object.keys(ep.prompts)){
+                    const portable=readFolderHistory(p,episodeId,clipId);
+                    // Older copied journals do not necessarily have a capture intent.
+                    if(!execution&&portable.attempts.length)throw Error("Original task status unavailable; retain this episode");
+                    if(execution){const h=execution.history(p,episodeId,clipId);
+                        if(h.attempts.some(a=>a.pending||["queued","running","registered","awaiting_confirmation","admitted_missing"].includes(a.status)||a.status==="relocated"&&!h.takes.some(t=>t.attemptId===a.id)||a.status==="succeeded"&&!h.takes.some(t=>t.attemptId===a.id)))throw Error("This episode contains an unresolved portable task receipt");}
+                }
+            });
+            res.json({ok:true,...snapshot(s,load(s)),receipt});
+        }catch(error){handle(res,error);}
+    });
     app.post(base+"/:sessionId/save",(req,res)=>{
         try{
             const s=sessionOf(req),input=saveInput.parse(req.body),p=load(s,true);
@@ -241,7 +261,11 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 baseline:input.baseline,local:input.text,remote:current,remoteHash:p.inputHashes[input.file],conflicts:result.conflicts});
             const merged=result.text!;
             // Never allow an edit to silently turn this open folder into a different project.
-            if(input.file==="project.json"&&JSON.parse(merged).id!==s.projectId)throw Error("Project identity is immutable in an open session");
+            if(input.file==="project.json"){
+                const manifest=folderProjectSchema.parse(JSON.parse(merged));
+                if(manifest.id!==s.projectId)throw Error("Project identity is immutable in an open session");
+                if(JSON.stringify([...manifest.episodes].sort())!==JSON.stringify([...p.project.episodes].sort())||JSON.stringify(manifest.retiredEpisodes??[])!==JSON.stringify(p.project.retiredEpisodes??[])||JSON.stringify(manifest.episodeMembershipReceipts??{})!==JSON.stringify(p.project.episodeMembershipReceipts??{}))throw Error("Use the explicit episode membership action");
+            }
             if(/\/selections\.json$/.test(input.file)){
                 const id=input.file.split("/")[1],old=p.episodes[id]?.selections??{},next=folderSelectionsSchema.parse(JSON.parse(merged));
                 for(const [clipId,selection] of Object.entries(old)){

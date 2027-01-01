@@ -4,7 +4,7 @@ import {z} from "zod";
 import type {Stores} from "../stores/types.js";
 import {readFolderProject,type FolderProject} from "@basketikun/canvas-agent/drama/folder-project";
 import {folderClipInput,folderExecutionHash,readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
-import {folderSelectionVersion} from "@basketikun/canvas-agent/drama/folder-transactions";
+import {folderSelectionVersion,withFolderLock} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {buildFolderProductionPlan,folderProductionPlanRequestSchema,folderProductionPlanSchema,verifyFolderProductionPlan,verifyFolderProductionPlanCurrent,type FolderProductionPlanRequest} from "@basketikun/canvas-agent/drama/folder-production-plan";
 import type {FolderExecutionService} from "./folder-execution-service.js";
 
@@ -95,9 +95,11 @@ export class FolderProductionOrchestrator {
             if(current.input.workflowRevision!==pin.workflowRevision||current.input.routeHash!==pin.routeHash)throw Error("Reviewed production workflow changed: "+locator(target));
             if(target.disposition==="skip")this.execution.verifySelectedForProduction(p,choice(target),pin);
         }
+        withFolderLock(p.root,"production:"+reviewed.planId,()=>{
         verifyFolderProductionPlanCurrent(readFolderProject(p.root),reviewed.plan);
         this.stores.tasks.createFolderProductionRun({planId:reviewed.planId,root:p.root,scope:reviewed.scope,projectId:p.project.id,plan:reviewed,
             targets:reviewed.plan.targets.map((t,i)=>{const pin=reviewed.pins[i];return {attemptId:attemptOf(reviewed.planId,t),state:blocked.has(i)||!pin||"blocked" in pin?"blocked":t.predecessor?.mode==="planned"?"waiting-tailframe":"pending",reason:blocked.get(i)??t.reason??(pin&&"blocked" in pin?pin.blocked:undefined)};})});
+        });
         return this.status(p,reviewed.planId);
     }
     status(project:Pick<FolderProject,"root"|"project">,planId?:string){

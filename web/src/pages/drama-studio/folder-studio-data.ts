@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake,createFolderEpisode } from "@/services/folder-project-api";
+import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake,createFolderEpisode,changeFolderEpisodeMembership } from "@/services/folder-project-api";
 import { BackendApiError } from "@/services/backend-api";
 import type { StudioSegmentVersion, EpisodeSourcePayload } from "./use-studio-data";
 import type { StudioProjectProvider } from "./studio-project-source";
@@ -99,7 +99,13 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
             const anchor=episodes.find(row=>row.no===atNo);
             if(!anchor)throw Error("插入位置已变化，请刷新");
             return createEpisode(title,source,{episodeId:anchor.id,position});
-        }, removeEpisode: unsupported("删除分集"),
+        }, removeEpisode: async (episodeId:string,typedText?:string)=>{
+            if(!snapshot)throw Error("文件工程尚未打开");
+            const manifest=snapshot.files.find(row=>row.file==="project.json");
+            if(!manifest)throw Error("工程清单缺失");
+            const next=await changeFolderEpisodeMembership(snapshot.sessionId,{episodeId,expectedManifestHash:manifest.sha256,action:"retire",confirmText:typedText});
+            folder.acceptSnapshot(next);
+        },
         adaptEpisode: unsupported("改编分集"), extractEpisodeAssets: unsupported("提取资产"),
         writeSegmentPrompt: unsupported("后台撰写提示词"),
         saveSegmentPrompt,

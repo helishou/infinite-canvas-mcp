@@ -257,3 +257,35 @@ test("source chapter edit checks exact episode ownership and merges no unrelated
     assert.equal((await post(save,{...payload,sourceEpisodeId:"ep",text:"修改第五章"})).status,409);
     assert.equal(fs.readFileSync(path.join(root,chapter),"utf8"),"修改第五章");
 });
+
+test("folder membership removes only the active manifest entry, restores stable identity, rejects stale or unconfirmed changes and preserves data",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-membership-")),root=path.join(tmp,"show");t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+    initFolderProject(root,{id:"show",title:"Fixture"});
+    const put=(file:string,data:unknown)=>{const dest=path.join(root,file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,typeof data==="string"?data:JSON.stringify(data));};
+    put("project.json",{formatVersion:1,id:"show",title:"Fixture",episodes:["a","b"]});
+    put("episodes/a/episode.json",{id:"a",title:"A",scenes:["s"],sourceText:"原文甲"});put("episodes/a/script.md","制作稿甲");
+    put("episodes/a/scenes/s.json",{id:"s",shots:[{id:"shot",duration:4,characters:[]}],clips:[{id:"clip",shotIds:["shot"]}]});put("episodes/a/prompts/clip.md","prompt");
+    put("media/videos/video.mp4","video archive");put("episodes/a/selections.json",{clip:{file:"media/videos/video.mp4"}});
+    put("episodes/b/episode.json",{id:"b",title:"B",scenes:[],sourceText:"原文乙"});put("episodes/b/script.md","");put("episodes/b/selections.json",{});
+    const preserved=["episodes/a/episode.json","episodes/a/script.md","episodes/a/scenes/s.json","episodes/a/prompts/clip.md","episodes/a/selections.json","episodes/b/episode.json","media/videos/video.mp4"].map(file=>[file,fs.readFileSync(path.join(root,file),"utf8")] as const);
+    let active=true;
+    const production={status:()=>({runs:active?[{rows:[{episodeId:"a",state:"pending"}]}]:[]})};
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,production as never);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const post=async(route:string,body:unknown)=>{const r=await fetch(url+route,{method:"POST",headers:{authorization:"Bearer test","content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
+    const opened=await post("/open",{directory:root});assert.equal(opened.status,200);
+    const sceneBefore=opened.data.files.find((f:any)=>f.file==="project.json"),base="/"+opened.data.sessionId,route=base+"/episodes/membership";
+    const request={episodeId:"a",expectedManifestHash:sceneBefore.sha256,action:"retire",confirmText:"第 1 集"};
+    assert.equal((await post(route,request)).status,400);active=false;
+    assert.equal((await post(route,{...request,confirmText:"第 2 集"})).status,400);
+    assert.equal((await post(base+"/save",{file:"project.json",baseline:sceneBefore.text,baselineHash:sceneBefore.sha256,text:JSON.stringify({...JSON.parse(sceneBefore.text),episodes:["b"]})})).status,400);
+    const removed=await post(route,request);assert.equal(removed.status,200,JSON.stringify(removed.data));assert.deepEqual(removed.data.project.episodes,["b"]);assert.equal(removed.data.project.retiredEpisodes[0].id,"a");
+    assert.equal((await post(route,request)).data.receipt.writes,0);
+    assert.equal((await post(route,{episodeId:"b",expectedManifestHash:removed.data.files.find((f:any)=>f.file==="project.json").sha256,action:"retire",confirmText:"第 1 集"})).status,400);
+    const restore={episodeId:"a",expectedManifestHash:removed.data.files.find((f:any)=>f.file==="project.json").sha256,action:"restore"};
+    const restored=await post(route,restore);assert.equal(restored.status,200,JSON.stringify(restored.data));assert.deepEqual(restored.data.project.episodes,["a","b"]);assert.deepEqual(restored.data.project.retiredEpisodes,[]);
+    assert.equal((await post(route,restore)).data.receipt.writes,0);assert.equal((await post(route,request)).status,409);
+    for(const [file,text] of preserved)assert.equal(fs.readFileSync(path.join(root,file),"utf8"),text,file);
+    assert.equal(restored.data.episodes.a.selections.clip.file,"media/videos/video.mp4");
+});

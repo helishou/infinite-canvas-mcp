@@ -160,7 +160,22 @@ try{
         assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),stored);
         assert.equal((await (await fetch(api+"/fixture-count")).json()).sent,1);
         assert.deepEqual(errors,[]);
-        console.log("PASS Studio cross-shot edit and append episode");
+        // Retire the new empty episode through the original menu, then
+        // recover it without altering its source or the previous Clip.
+        await page.getByRole("button",{name:"第 2 集更多操作",exact:true}).click();
+        await page.getByText("移出本集（可恢复）",{exact:true}).click();
+        await page.locator("[data-studio-delete-typed]").fill("第 2 集");
+        await page.getByRole("button",{name:"移出本集",exact:true}).click();
+        await page.waitForFunction(()=>!Array.from(document.querySelectorAll("h1,h2,h3")).some(el=>el.textContent==="追加分集"));
+        assert.equal(JSON.parse(fs.readFileSync(path.join(root,"project.json"),"utf8")).retiredEpisodes[0].id,newId);
+        await page.locator("[data-studio-more-actions]").click();
+        await page.getByText("恢复已移出的分集",{exact:true}).hover();
+        await page.getByRole("menuitem",{name:"追加分集",exact:true}).click();
+        await page.getByRole("heading",{name:"追加分集",exact:true}).waitFor();
+        assert.equal(JSON.parse(fs.readFileSync(path.join(root,"project.json"),"utf8")).episodes[1],newId);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(root,"episodes",newId,"episode.json"),"utf8")).sourceText,"追加后的正式原文");
+        assert.equal((await (await fetch(api+"/fixture-count")).json()).sent,1);
+        console.log("PASS Studio cross-shot edit, episode append, retire and restore");
     }catch(e){console.log(errors, (await page.locator("body").innerText()).slice(-900));throw e;}
     }else{
     const url=origin+"/tests/folder-project.html?theme="+(process.argv.includes("--dark")?"dark":"light");

@@ -110,7 +110,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
-import { fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, type FolderCatalogEntry } from "@/services/folder-project-api";
+import { fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
@@ -2673,7 +2673,7 @@ function DramaStudioInner() {
         const hasRealProgress = episodes.some((item) =>
             item.shotCount > 0 || item.publishedVersion > 0
             || Boolean(String(item.synopsis || "").trim()) || Boolean(String(item.fullPlot || "").trim()));
-        if (!hasRealProgress) return void message.warning("本剧还没有任何分集内容，请先在规划台确认分集后再删除");
+        if (source.kind !== "folder" && !hasRealProgress) return void message.warning("本剧还没有任何分集内容，请先在规划台确认分集后再删除");
 
         // 客户端初判（快速提示用，不是最终口径）：segmentCount / publishedVersion / finalResource。
         // 真值以服务端 dramaEpisodeDeleteGuard 为准；初判漏掉时 409 会把弹窗切成输入确认。
@@ -2693,7 +2693,7 @@ function DramaStudioInner() {
         setEpisodeDeleteTyped("");
         setEpisodeDeleteDraft({
             ep,
-            needsTyped: clientReasons.length > 0,
+            needsTyped: source.kind === "folder" || clientReasons.length > 0,
             confirmText: `第 ${ep.no} 集`,
             reasons: clientReasons,
         });
@@ -2707,7 +2707,7 @@ function DramaStudioInner() {
         setBusy(`del-${ep.id}`);
         try {
             await removeEpisode(ep.id, typedText);
-            message.success(`已删除第 ${ep.no} 集，后续集号已前移；本集原文已退回原著章节`);
+            message.success(source.kind === "folder" ? `已移出第 ${ep.no} 集，原文、视频及历史均已保留，可恢复` : `已删除第 ${ep.no} 集，后续集号已前移；本集原文已退回原著章节`);
             // 影策 detail.tsx:835-840：删后停在原位置的下一集，没有下一集回上一集；不清空 episodeId。
             const idx = episodes.findIndex((item) => item.id === ep.id);
             const neighbor = episodes[idx + 1] || episodes[idx - 1];
@@ -2784,7 +2784,7 @@ function DramaStudioInner() {
             { type: "divider" },
             { key: "split", label: "拆分本集", disabled: Boolean(busy || ep.archived || ep.segmentCount < 2), onClick: () => setEpisodeSplitDraft(ep) },
             { key: "archive", label: ep.archived ? "取消归档（恢复制作）" : "归档本集（视为已完成）", disabled: Boolean(busy), onClick: () => void handleToggleArchive(ep) },
-            { key: "delete", label: "删除本集", danger: true, disabled: episodes.length <= 1, onClick: () => void handleRemoveEpisode(ep) },
+            { key: "delete", label: source.kind === "folder" ? "移出本集（可恢复）" : "删除本集", danger: true, disabled: episodes.length <= 1, onClick: () => void handleRemoveEpisode(ep) },
         ],
     });
 
@@ -2824,6 +2824,15 @@ function DramaStudioInner() {
     const moreMenu: MenuProps = {
         items: [
             { key: "open-folder-project", icon: <FolderOpen className="size-3.5" />, label: t("folderProject.open"), onClick: () => { void loadCatalog(); setFolderOpenModal(true); } },
+            ...(source.kind === "folder" && folderSnapshot?.project.retiredEpisodes?.length ? [{
+                key: "restore-folder-episodes", label: "恢复已移出的分集", children: folderSnapshot.project.retiredEpisodes.map(retired=>({key:`restore:${retired.id}`,label:retired.title,onClick:()=>void (async()=>{
+                    const manifest=folderSnapshot.files.find(row=>row.file==="project.json");
+                    if(!manifest)return;
+                    setBusy(`restore:${retired.id}`);
+                    try{const next=await changeFolderEpisodeMembership(folderSnapshot.sessionId,{episodeId:retired.id,expectedManifestHash:manifest.sha256,action:"restore"});source.folder.acceptSnapshot(next);message.success(`已恢复 ${retired.title}`);openEpisodeWorkspace(retired.id,"shots");}
+                    catch(error){message.error(`恢复失败：${(error as Error).message}`);}finally{setBusy(null);}
+                })()}))
+            }] : []),
             ...(pipeline?.activeScope?.kind === "episode" ? [{
                 key: "resume-whole-drama", label: "继续整剧", disabled: cannotToggle,
                 onClick: confirmWholeDrama,
@@ -4559,10 +4568,10 @@ function DramaStudioInner() {
             {/* 删集确认：对齐影策 episode-delete-modal.tsx:65-88；客户端初判可快速确认，
                 服务端 409 时动态切成输入「第 N 集」，以服务端 reasons 为准。 */}
             <Modal
-                title={episodeDeleteDraft ? `删除第 ${episodeDeleteDraft.ep.no} 集？` : "删除分集"}
+                title={episodeDeleteDraft ? `${source.kind === "folder" ? "移出" : "删除"}第 ${episodeDeleteDraft.ep.no} 集？` : "删除分集"}
                 open={Boolean(episodeDeleteDraft)}
                 onCancel={() => { if (!busy) { setEpisodeDeleteDraft(null); setEpisodeDeleteTyped(""); } }}
-                okText="删除本集"
+                okText={source.kind === "folder" ? "移出本集" : "删除本集"}
                 okButtonProps={{ danger: true }}
                 cancelText="取消"
                 onOk={confirmEpisodeDelete}
@@ -4571,11 +4580,11 @@ function DramaStudioInner() {
             >
                 {episodeDeleteDraft ? (
                     <div className="space-y-2 py-1 text-xs" data-studio-delete-confirm>
-                        <p>「{episodeDeleteDraft.ep.title}」的剧本、分镜与剧情段会一并删除，后面各集的集号前移一位。本集原文退回「原著章节」，之后可以重新加入制作。</p>
+                        <p>{source.kind === "folder" ? `「${episodeDeleteDraft.ep.title}」移出当前分集列表，原文、分镜、视频和历史目录均保留，可从更多操作恢复。后面集号前移一位。` : `「${episodeDeleteDraft.ep.title}」的剧本、分镜与剧情段会一并删除，后面各集的集号前移一位。本集原文退回「原著章节」，之后可以重新加入制作。`}</p>
                         {episodeDeleteDraft.needsTyped ? (
                             <>
                                 <p className="text-rose-600" role="alert">
-                                    本集{episodeDeleteDraft.reasons.join("、") || "已生成过分镜视频"}，删除后这些视频、成片与历史版本都无法恢复，已花费的积分不会退回。
+                                    {source.kind === "folder" ? "移出前必须结束或核对本集所有原任务；不会删除历史媒体。" : `本集${episodeDeleteDraft.reasons.join("、") || "已生成过分镜视频"}，删除后这些视频、成片与历史版本都无法恢复，已花费的积分不会退回。`}
                                 </p>
                                 <label className="block">
                                     <span>请输入 <b>{episodeDeleteDraft.confirmText}</b> 确认删除</span>
