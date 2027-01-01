@@ -34,7 +34,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
     const preflight=()=>act(async()=>{
         const input={...target,...(model?{model}:{useSavedModel:true as const}),...(size.trim()?{size:size.trim()}:{})};
         const plan=await previewFolderRun(snapshot.sessionId,input);
-        const request={...input,model:plan.input.model};
+        const request={...input,model:plan.input.model,size:plan.input.size};
         if(stillHere()){setAutoSelect(false);setPreview({request,plan,attemptId:crypto.randomUUID()});}
     });
     const run=(p:NonNullable<typeof preview>)=>act(async()=>{

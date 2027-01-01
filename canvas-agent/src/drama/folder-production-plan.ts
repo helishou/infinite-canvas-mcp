@@ -1,5 +1,5 @@
 import {z} from "zod";
-import {type FolderProject,readFolderProject,folderSavedVideoModel} from "./folder-project.js";
+import {type FolderProject,readFolderProject,folderSavedVideoModel,folderSavedVideoSize} from "./folder-project.js";
 import {folderClipInput,folderExecutionHash,folderTailBasisMatches,readFolderHistory} from "./folder-execution.js";
 import {resolveFolderReferences,type FolderClipReferences} from "./folder-references.js";
 import {folderSelectionVersion} from "./folder-transactions.js";
@@ -85,6 +85,7 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
     for(const locator of ordered){
         const effectiveModel=request.model??folderSavedVideoModel(project,locator.episodeId,locator.clipId)??request.defaultModel;
         if(!effectiveModel)throw Error("No saved video model or default: "+key(locator));
+        const effectiveSize=request.size??folderSavedVideoSize(project,locator.episodeId,locator.clipId);
         const modelChoice={model:effectiveModel,...(!request.model?{useSavedModel:true as const}:{})};
         const ep=project.episodes[locator.episodeId],report=continuity.get(locator.episodeId)!;
         const incoming=report.rows.find(r=>r.to===locator.clipId);
@@ -112,8 +113,8 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
             }
         }
         const available=request.skipCurrentSelected&&dependency?.mode!=="planned"?evidenceFor(locator):undefined;
-        const skip=available&&available.model===effectiveModel&&available.size===request.size;
-        const row:FolderProductionTarget={...locator,...modelChoice,...(request.size?{size:request.size}:{}),creativeInputHash:targetCreative,selectionVersion,
+        const skip=available&&available.model===effectiveModel&&available.size===effectiveSize;
+        const row:FolderProductionTarget={...locator,...modelChoice,...(effectiveSize?{size:effectiveSize}:{}),creativeInputHash:targetCreative,selectionVersion,
             disposition:skip?"skip":"generate",...(dependency?{predecessor:dependency}:{}),
             ...(skip&&available?{selectedEvidence:{takeId:available.takeId,sha256:available.sha256,inputHash:available.inputHash}}:{})};
         targets.push(row);byKey.set(key(locator),row);
@@ -122,7 +123,7 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
             // A blocked target is durable scope, not a runnable plan. Hash
             // the explicit formal source/selection as a diagnostic basis if
             // the actual compiler input cannot be resolved.
-            const row:FolderProductionTarget={...locator,...modelChoice,...(request.size?{size:request.size}:{}),
+            const row:FolderProductionTarget={...locator,...modelChoice,...(effectiveSize?{size:effectiveSize}:{}),
                 creativeInputHash:targetCreative??folderExecutionHash(["unavailable",locator,ep.prompts[locator.clipId],rawIncoming,reason]),
                 selectionVersion,disposition:"blocked",reason};
             targets.push(row);byKey.set(key(locator),row);
@@ -141,7 +142,7 @@ export function verifyFolderProductionPlan(input:unknown):FolderProductionPlan{
     const seen=new Map<string,FolderProductionTarget>();
     if(plan.request.targets.length!==plan.targets.length)throw Error("Production target scope mismatch");
     for(const [index,target] of plan.targets.entries()){
-        if(key(plan.request.targets[index])!==key(target)||seen.has(key(target))||(plan.request.model?target.model!==plan.request.model||!!target.useSavedModel:!target.useSavedModel)||target.size!==plan.request.size||
+        if(key(plan.request.targets[index])!==key(target)||seen.has(key(target))||(plan.request.model?target.model!==plan.request.model||!!target.useSavedModel:!target.useSavedModel)||(plan.request.size!==undefined&&target.size!==plan.request.size)||
             (target.disposition==="skip")!==!!target.selectedEvidence||target.disposition==="skip"&&!plan.request.skipCurrentSelected||
             (target.disposition==="blocked")!==!!target.reason||target.disposition==="blocked"&&!!target.predecessor)
             throw Error("Production target scope/disposition mismatch");

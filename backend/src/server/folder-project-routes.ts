@@ -129,9 +129,9 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
     };
     const refinement=stores?new FolderRefinement(stores):undefined;
     const clipRefinement=stores?new FolderClipRefinement(stores):undefined;
-    if(clipRefinement)for(const action of ["open","candidates","adopt"] as const){
+    if(clipRefinement)for(const action of ["open","candidates","adopt","author-preview","author-apply"] as const){
         app.post(base+"/:sessionId/clip-refinement/"+action,async(req,res)=>{
-            try{const s=sessionOf(req),result=await clipRefinement.run(s,action,req.body);res.json({ok:true,...result,...(action==="adopt"?{snapshot:snapshot(s,load(s))}:{})});}
+            try{const s=sessionOf(req),result=await clipRefinement.run(s,action,req.body);res.json({ok:true,...result,...(action==="adopt"||action==="author-apply"?{snapshot:snapshot(s,load(s))}:{})});}
             catch(error){handle(res,error);}
         });
     }
@@ -193,6 +193,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const input=openInput.parse(req.body),root=directory(input.directory,!!input.title);
             if(input.title)initFolderProject(root,{title:input.title});
             refinement?.recover(root);
+            clipRefinement?.recover(root);
             const p=readFolderProject(root,{includeSourceFiles:true});
             const checkpoint=checkpointFolderEditSnapshot(root,p);
             const existing=[...sessions.values()].find(s=>s.root===root&&s.projectId===p.project.id);

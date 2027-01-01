@@ -31,7 +31,7 @@ export const folderShotSchema = z.object({
 // The asset, purpose and contributing stable shots must identify exactly one
 // live Picture. Version 2 prevents older readers silently ignoring the order.
 const pictureOrderSlot=z.object({assetId:identifier,purpose:z.enum(["identity","body","environment","prop"]),shotIds:z.array(identifier).min(1)}).strict();
-export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
+export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoSize:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
 export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();
@@ -73,6 +73,12 @@ export function folderSavedVideoModel(project:FolderProject,episodeId:string,cli
     const clip=ep&&ep.scenes.flatMap(id=>ep.sceneRecords[id].clips).find(row=>row.id===clipId);
     if(!clip)throw Error("Unknown folder Clip: "+episodeId+"/"+clipId);
     return clip.videoModel??ep.defaults?.videoModel??project.project.videoModel;
+}
+export function folderSavedVideoSize(project:FolderProject,episodeId:string,clipId:string):string|undefined {
+    const ep=project.episodes[episodeId];
+    const clip=ep&&ep.scenes.flatMap(id=>ep.sceneRecords[id].clips).find(row=>row.id===clipId);
+    if(!clip)throw Error("Unknown folder Clip: "+episodeId+"/"+clipId);
+    return clip.videoSize;
 }
 export type FolderIssue = {code:string;path:string;message:string};
 export class FolderValidationError extends Error {

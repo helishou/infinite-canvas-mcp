@@ -13,7 +13,7 @@ import { resolveVideoEngineTarget, normalizeWorkflowEngineUrl } from "../canvas/
 import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScript } from "../canvas/model-workflow.js";
 import { checkVideoPromptLength, videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../canvas/video-submission-recovery.js";
-import { readFolderProject, resolveFolderPath, hashFolderFile, folderSavedVideoModel, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
+import { readFolderProject, resolveFolderPath, hashFolderFile, folderSavedVideoModel,folderSavedVideoSize, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake, type FolderExecutionInput } from "@basketikun/canvas-agent/drama/folder-execution";
 import {extractLastVideoFrame,inspectTailFrame} from "../engine-contract/tail-frame.js";
 import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
@@ -76,10 +76,11 @@ export class FolderExecutionService {
         return folderSavedVideoModel(project,episodeId,clipId)??this.defaultModel();
     }
     private resolveChoice(project:FolderProject,request:z.infer<typeof folderPreviewInput>):z.infer<typeof choice>{
-        if(request.model&&!request.useSavedModel)return {...request,model:request.model};
+        const size=request.size??folderSavedVideoSize(project,request.episodeId,request.clipId);
+        if(request.model&&!request.useSavedModel)return {...request,model:request.model,size};
         const model=this.savedModel(project,request.episodeId,request.clipId);
         if(request.model&&request.model!==model)throw new FolderEditConflict(["Saved Clip model changed"]);
-        return {...request,model,useSavedModel:true};
+        return {...request,model,size,useSavedModel:true};
     }
     private target(model:string){
         const config=this.stores.settings.get("ai.config"),identity=resolveConfiguredModelIdentity(config,model);
@@ -278,6 +279,7 @@ export class FolderExecutionService {
         if(this.stores.tasks.getTombstone(taskId))throw Error("Original task history was pruned; do not resubmit");
         const plan=await this.preview(p,request);
         if(plan.inputHash!==request.expectedHash)throw new FolderEditConflict(["Clip input or workflow"]);
+        request={...request,size:plan.input.size};
         // Resolve and archive external media outside the short authoring lock.
         // The frozen authoring and actual reference bytes are checked again
         // before publishing the durable admission journal under that lock.

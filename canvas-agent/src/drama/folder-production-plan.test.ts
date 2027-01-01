@@ -108,3 +108,16 @@ test("saved clip models resolve per target, inherit episode and project, freeze 
     assert.deepEqual(override.targets.map(r=>r.model),["request","request","request"]);
     assert.equal(override.targets.some(r=>r.useSavedModel),false);
 });
+
+test("saved per-Clip size drives mixed episode plans and is part of frozen creative identity",t=>{
+    const f=fixture(t,["e"],3);
+    const scene="episodes/e/scenes/sc.json",doc=JSON.parse(f.read(scene));
+    doc.clips[0].videoSize="864x480";doc.clips[1].videoSize="1280x704";f.write(scene,json(doc));
+    const request={episodeIds:["e"],model:"model"};
+    const plan=previewFolderProductionPlan(f.root,request);
+    assert.deepEqual(plan.targets.map(r=>r.size),["864x480","1280x704",undefined]);
+    verifyFolderProductionPlanCurrent(readFolderProject(f.root),plan);
+    doc.clips[1].videoSize="640x352";f.write(scene,json(doc));
+    assert.throws(()=>verifyFolderProductionPlanCurrent(readFolderProject(f.root),plan),/basis changed/);
+    assert.deepEqual(previewFolderProductionPlan(f.root,{...request,size:"960x544"}).targets.map(r=>r.size),["960x544","960x544","960x544"]);
+});

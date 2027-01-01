@@ -25,7 +25,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     put("project.json",{formatVersion:1,id:"show",title:"Fixture",episodes:["ep"]});
     put("assets/characters/hero/asset.json",{id:"hero",kind:"character",name:"Hero",defaultLook:"day",looks:{day:{portrait:"day.png"}}});put("assets/characters/hero/day.png",PNG);
     put(base+"/episode.json",{id:"ep",title:"Episode",scenes:["sc"]});put(base+"/script.md","story");
-    put(base+"/scenes/sc.json",{id:"sc",shots:[{id:"s1",duration:4,characters:[{assetId:"hero",presentation:"visible"}],visual:"A"},{id:"s2",duration:5,characters:[]}],clips:[{id:"c",shotIds:["s1"]},{id:"other",shotIds:["s2"]}]});
+    put(base+"/scenes/sc.json",{id:"sc",shots:[{id:"s1",duration:4,characters:[{assetId:"hero",presentation:"visible"}],visual:"A"},{id:"s2",duration:5,characters:[]}],clips:[{id:"c",shotIds:["s1"],videoSize:"864x480"},{id:"other",shotIds:["s2"]}]});
     put(prompt,"{{character:hero.identity}} walks.");put(base+"/prompts/other.md","Another shot");
     put("media/videos/original.mp4","old-video");put(base+"/selections.json",{c:{file:"media/videos/original.mp4"}});
     const requests:any[]=[];let workflowRevision=revision,allowExecution=true,hold=false,loseResponse=false;
@@ -77,7 +77,8 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal(reopened.data.episodes.ep.sceneRecords.sc.clips[1].videoModel,alternate);
     assert.equal((await saveModels(["other"],null,{other:alternate})).status,200);
     assert.equal((await action("segment-video-models?episodeId=ep")).data.models.other,model);
-    const inherited=await action("preview",{...target,size:"864x480"});
+    const inherited=await action("preview",target);
+    assert.equal(inherited.data.input.size,"864x480");
     assert.equal(inherited.data.input.model,model);
     assert.equal((await saveModels(["c"],alternate,{c:model})).status,200);
     assert.equal((await action("run",{...target,model,useSavedModel:true,size:"864x480",attemptId:randomUUID(),expectedHash:inherited.data.inputHash})).status,409);

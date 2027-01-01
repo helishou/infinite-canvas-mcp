@@ -8,7 +8,7 @@ export type FolderSnapshot = {
     sessionId:string; directory:string; revision:string; project:{id:string;title:string;episodes:string[];directingRules?:DirectingRules;videoModel?:string};
     assets:Record<string,{id:string;name:string;kind:string;defaultLook:string;looks:Record<string,unknown>}>;
     episodes:Record<string,{id:string;title:string;scenes:string[];script:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
-        sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[];videoModel?:string}>}>;
+        sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[];videoModel?:string;videoSize?:string}>}>;
         prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string;takeId?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
     continuity?:Record<string,{rows:Array<{from:string;to:string;decision:{tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean;reason:string}|null;status:string;executionBlocked:boolean;findings:Array<{code:string;message:string}>}>;orphaned:Array<{code:string;message:string}>}>;
@@ -119,3 +119,9 @@ export type ClipRefinementCandidate={id:string;nodeId:string;segmentId:string;lo
 export const openClipRefinement=(session:string,target:FolderTarget)=>request<ClipRefinementWorkspace>("POST",route(session,"clip-refinement/open"),target);
 export const clipRefinementCandidates=(session:string,target:FolderTarget&{workspaceId:string})=>request<ClipRefinementWorkspace&{candidates:ClipRefinementCandidate[]}>("POST",route(session,"clip-refinement/candidates"),target);
 export const adoptClipRefinement=(session:string,input:FolderTarget&{workspaceId:string;candidateId:string;expectedSelectionVersion:string;expectedInputHash:string;operationId:string})=>request<{snapshot:FolderSnapshot;take:FolderTake}>("POST",route(session,"clip-refinement/adopt"),input);
+export type ClipAuthorField="prompt"|"references"|"model"|"size";
+export type ClipAuthoringInputs={prompt?:string;model:string;size?:string;references?:Array<{id?:string;sha256:string;usage:string;role?:string}>};
+export type ClipAuthorReview={planId:string;before:ClipAuthoringInputs;after:ClipAuthoringInputs;expectedInputHash:string;expectedSelectionVersion:string};
+export type ClipAuthorRequest=FolderTarget&{workspaceId:string;candidateId:string;fields:ClipAuthorField[];includeVideo:boolean};
+export const previewClipAuthoring=(session:string,input:ClipAuthorRequest)=>request<ClipAuthorReview>("POST",route(session,"clip-refinement/author-preview"),input);
+export const applyClipAuthoring=(session:string,input:ClipAuthorRequest&Pick<ClipAuthorReview,"planId"|"expectedInputHash"|"expectedSelectionVersion">&{operationId:string})=>request<{snapshot:FolderSnapshot;planId:string;take?:FolderTake}>("POST",route(session,"clip-refinement/author-apply"),input);
