@@ -125,7 +125,27 @@ export function withFolderLock<T>(root:string,planId:string,work:()=>T):T {
     for(;;){
         try{fd=fs.openSync(lock,"wx",0o600);break;}
         catch(error){
-            if((error as NodeJS.ErrnoException).code!=="EEXIST")throw error;
+            const code=(error as NodeJS.ErrnoException).code;
+            // Windows can return EPERM while another process closes/unlinks an
+            // exclusively created lock. Retry only acquisition, never the edit;
+            // an actual permission error, symlink or stale lock still fails closed.
+            const sharingRace=process.platform==="win32"&&code==="EPERM";
+            if(code!=="EEXIST"&&!sharingRace)throw error;
+            let present:fs.Stats|undefined;
+            try{present=fs.lstatSync(lock,{throwIfNoEntry:false});}
+            catch(probeError){
+                if(!sharingRace||(probeError as NodeJS.ErrnoException).code!=="EPERM")throw probeError;
+                // A delete-pending file may also reject stat; treat that as
+                // unidentified, with the same bounded wait and no deletion.
+            }
+            if(present&&(!present.isFile()||present.isSymbolicLink()))throw error;
+            if(!present&&sharingRace){
+                if(Date.now()>=deadline)throw error;
+                if(!unidentifiedSince)unidentifiedSince=Date.now();
+                if(Date.now()-unidentifiedSince>=1000)throw error;
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);
+                continue;
+            }
             // Wait only for an identified cooperating writer, never break an
             // interrupted lock. The bounded wait is outside the critical section.
             let active=false;

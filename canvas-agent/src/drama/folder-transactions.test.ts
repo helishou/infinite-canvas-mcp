@@ -301,3 +301,35 @@ test("transaction writes Chinese-named asset path",t=>{
     assert.equal(applyFolderEditPlan(root,plan).status,"applied");
     assert.equal(readFolderProject(root).assets["陆沉"].defaultLook,"全身");
 });
+
+test("Windows deletion-sharing EPERM while acquiring an exclusive lock retries acquisition only",t=>{
+    const f=fixture(t),plan=f.next(),location=path.join(f.root,lockFile);
+    const previous=Object.getOwnPropertyDescriptor(process,"platform")!;
+    Object.defineProperty(process,"platform",{...previous,value:"win32"});
+    t.after(()=>Object.defineProperty(process,"platform",previous));
+    const original=fs.openSync;let attempts=0;
+    const injected=t.mock.method(fs,"openSync",((file:fs.PathLike,flags:any,mode?:any)=>{
+        if(file===location&&flags==="wx"&&++attempts===1)throw Object.assign(new Error("Windows delete sharing"),{code:"EPERM"});
+        return original(file,flags,mode);
+    }) as typeof fs.openSync);
+    assert.equal(applyFolderEditPlan(f.root,plan).writes,1);
+    assert.equal(attempts,2);
+    assert.equal(fs.existsSync(location),false);
+    injected.mock.restore();
+});
+
+test("persistent Windows lock-permission error does not run the edit or remove any evidence",t=>{
+    const f=fixture(t),plan=f.next(),location=path.join(f.root,lockFile);
+    const previous=Object.getOwnPropertyDescriptor(process,"platform")!;
+    Object.defineProperty(process,"platform",{...previous,value:"win32"});
+    t.after(()=>Object.defineProperty(process,"platform",previous));
+    const original=fs.openSync;
+    const injected=t.mock.method(fs,"openSync",((file:fs.PathLike,flags:any,mode?:any)=>{
+        if(file===location&&flags==="wx")throw Object.assign(new Error("Permission denied"),{code:"EPERM"});
+        return original(file,flags,mode);
+    }) as typeof fs.openSync);
+    assert.throws(()=>applyFolderEditPlan(f.root,plan),/Permission denied/);
+    injected.mock.restore();
+    assert.equal(readFolderProject(f.root).assets.hero.defaultLook,"a");
+    assert.equal(fs.existsSync(location),false);
+});
