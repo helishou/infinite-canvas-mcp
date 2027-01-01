@@ -79,7 +79,9 @@ export async function checkClipRefinement(page:Page,web:string,root:string,store
  const calls:string[]=[];page.on("request",r=>{if(r.method()==="POST")calls.push(new URL(r.url()).pathname);});
  await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(root)+"&episodeId=ep&workspace=shots",{waitUntil:"domcontentloaded"});
  await page.locator("[data-studio-open-segment-title]").first().click({timeout:90000});
- const editor=page.locator("[data-studio-segment-editor]");
+ // Ant Design places data attributes on a zero-area portal root. The
+ // actual dialog panel, not that wrapper, is the visible editing surface.
+ const editor=page.locator("[data-studio-segment-editor] [role=dialog]");
  const opened=receipt("open");await editor.getByRole("button",{name:"精修镜头",exact:true}).click();
  const response=await opened;assert.ok(response.ok(),await response.text());const workspace=await response.json();
  const host=page.locator("[data-workbench-canvas]");
