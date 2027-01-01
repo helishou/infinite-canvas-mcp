@@ -97,10 +97,14 @@ export async function checkSchedulerSummary(page, origin, theme) {
     // The rail announces input changes independently from existing final. The header jumps to the changed-only board.
     await rail.getByText("1 段输入变化",{exact:true}).waitFor();
     await rail.getByText("成片已生成",{exact:true}).click();
+    await page.waitForURL(url=>url.searchParams.get("episodeId")==="ep0");
     // The only changed-input filter on the storyboard is its own list toolbar.
     // Other workspaces keep the shortcut so users can jump directly to that list.
     await page.locator('[data-studio-workspace="story"]').click();
+    await page.waitForURL(url=>url.searchParams.get("episodeId")==="ep0"&&url.searchParams.get("workspace")==="story");
+    await page.locator('[data-studio-workspace="story"][aria-pressed="true"]').waitFor();
     const changed=page.locator("[data-studio-episode-header]").getByRole("button",{name:"查看 1 段输入变化"});
+    await page.locator('[data-studio-episode-header] h2').getByText("第1集",{exact:true}).waitFor();
     await changed.waitFor();
     await changed.click();
     await page.waitForURL(/episodeId=ep0.*workspace=shots.*studioFilter=outdated/);
