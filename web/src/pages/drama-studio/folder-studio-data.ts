@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels } from "@/services/folder-project-api";
+import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake } from "@/services/folder-project-api";
+import type { StudioSegmentVersion } from "./use-studio-data";
 import type { StudioProjectProvider } from "./studio-project-source";
 import { folderStudioAssets, folderStudioClipMedia, folderStudioEpisodes, folderStudioProduction } from "./folder-studio-adapter";
 
@@ -73,8 +74,39 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         saveSegmentPrompt,
         saveFinalResource: unsupported("归档成片"),
         renameEpisode: unsupported("重命名分集"),
-        listSegmentVideoVersions: unsupported("列出历史版本"),
-        setSegmentCurrentVideo: unsupported("切换选片"),
+        listSegmentVideoVersions: async (episodeId:string,clipId:string):Promise<StudioSegmentVersion[]> => {
+            if(!snapshot)throw Error("文件工程尚未打开");
+            const target={episodeId,clipId},history=await folderHistory(snapshot.sessionId,target);
+            const attempts=new Map(history.attempts.map(a=>[a.id,a]));
+            const rows:StudioSegmentVersion[]=history.takes.slice().reverse().map((take,i)=>{
+                const attempt=take.attemptId?attempts.get(take.attemptId):undefined;
+                const durationMs=take.refinement?.durationMs;
+                return {id:take.id,version:i+1,startedAt:take.createdAt,model:attempt?.input.model??take.refinement?.model??"",taskMode:"",
+                    status:"success",error:"",source:take.refinement?"canvas":take.source==="execution"?"pipeline":"upload",
+                    storageKey:"video:"+take.file,url:take.available?folderHistoryMedia(snapshot.sessionId,target,take):"",
+                    current:take.selected,durationSec:durationMs?durationMs/1000:null,durationSource:durationMs?"media-file":null,
+                    folderSelectionVersion:history.selectionVersion,folderSha256:take.sha256,
+                    ...(attempt?{evidence:{authoredPrompt:attempt.input.clip.sourcePrompt,compiledPrompt:attempt.input.clip.compiledPrompt}}:
+                        take.refinement?.prompt?{evidence:{compiledPrompt:take.refinement.prompt}}:{})} satisfies StudioSegmentVersion;
+            });
+            const current=snapshot.episodes[episodeId]?.selections[clipId];
+            if(current&&!rows.some(r=>r.current)){
+                const media=snapshot.media.find(m=>m.file===current.file);
+                if(media)rows.push({id:"selected:"+clipId,version:null,startedAt:"",model:"",taskMode:"",status:"success",error:"",source:"upload",
+                    storageKey:"video:"+current.file,url:folder.mediaUrl(current.file)??"",current:true,durationSec:null,durationSource:null,canvasKept:true});
+            }
+            return rows.reverse();
+        },
+        setSegmentCurrentVideo: async (episodeId:string,clipId:string,version:StudioSegmentVersion) => {
+            if(!snapshot||!version.folderSelectionVersion||!version.folderSha256)throw Error("缺少已复核的历史选片依据");
+            const target={episodeId,clipId},history=await folderHistory(snapshot.sessionId,target);
+            if(history.selectionVersion!==version.folderSelectionVersion)throw Error("当前选片已变化，请刷新历史版本");
+            const take=history.takes.find(t=>t.id===version.id&&t.sha256===version.folderSha256&&t.available);
+            if(!take)throw Error("历史视频已变化或不可用");
+            const next=await adoptFolderTake(snapshot.sessionId,target,take.id,{selectionVersion:history.selectionVersion,selectionHash:history.selectionHash});
+            folder.acceptSnapshot(next);
+            return "已切换视频，正式创作稿保持不变";
+        },
         listSegmentVideoModels: async (ep:string) => {
             if(!snapshot)throw new Error("文件工程尚未打开");
             return folderSegmentModels(snapshot.sessionId,ep);

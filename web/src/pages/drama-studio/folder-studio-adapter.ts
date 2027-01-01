@@ -134,6 +134,7 @@ export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: strin
             id: clip.id, targetId: clip.id, title: `第 ${index + 1} 段`,
             storageKey, folderVideoUrl,
             selectedStorageKey: storageKey,
+            ...(selection?.takeId?{takeSha256:selection.sha256,folderSelectedTakeId:selection.takeId}:{}),
             // 文件工程选片没有画布生成回执：输入未变也只能标 unverified；输入变化优先标 outdated。
             outputState: selection ? (outdated[clip.id] ? "outdated" : "unverified") : undefined,
             prompt: ep.prompts[clip.id] ?? "", duration: seconds,

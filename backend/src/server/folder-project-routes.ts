@@ -1,3 +1,4 @@
+import { FolderClipRefinement } from "./folder-clip-refinement.js";
 import { FolderRefinement } from "./folder-refinement.js";
 import type { Stores } from "../stores/index.js";
 import {resolveDirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
@@ -127,6 +128,13 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         return s;
     };
     const refinement=stores?new FolderRefinement(stores):undefined;
+    const clipRefinement=stores?new FolderClipRefinement(stores):undefined;
+    if(clipRefinement)for(const action of ["open","candidates","adopt"] as const){
+        app.post(base+"/:sessionId/clip-refinement/"+action,async(req,res)=>{
+            try{const s=sessionOf(req),result=await clipRefinement.run(s,action,req.body);res.json({ok:true,...result,...(action==="adopt"?{snapshot:snapshot(s,load(s))}:{})});}
+            catch(error){handle(res,error);}
+        });
+    }
     if(refinement){
         for(const action of ["open","candidates","adopt","restore"] as const){
             app.post(base+"/:sessionId/refinement/"+action,async(req,res)=>{
@@ -437,6 +445,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     const current=compiled.inputHash;
                     if(!current){outdated[clipId]=true;continue;}
                     const stale=attempt?current!==folderExecutionHash(attempt.input.clip)||(attempt.useSavedModel||folderSavedVideoModel(p,episodeId,clipId)!==undefined)&&execution.savedModel(p,episodeId,clipId)!==attempt.input.model||!folderTailBasisMatches(p,attempt.input,resolved)
+                        :take.refinement?folderExecutionHash([current,execution.savedModel(p,episodeId,clipId)])!==take.refinement.seedHash
                         :take.legacy?.inputOutdated===true?true
                         :take.legacy?.folderBasis?current!==take.legacy.folderBasis
                         :take.legacy?.inputOutdated??false;

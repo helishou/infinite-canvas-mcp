@@ -33,7 +33,7 @@ export type FolderPreviewRequest=FolderTarget&{model:string;useSavedModel?:true;
 export type FolderTailFrameProof={fromClipId:string;sourceTakeId:string;sourceFile:string;sourceSha256:string;sourceSelectionVersion:string;sourceInputHash:string;artifactSha256:string;captureMethod:"last-decoded-v1";slot:"first_frame"};
 export type FolderExecutionPreview={inputHash:string;selectionVersion?:string;input:{model:string;size?:string;engineModel:string;workflowRevision:string;tailFrame?:FolderTailFrameProof;clip:{compiledPrompt:string;sourcePrompt:string;seconds:number;references:Picture[];warnings:string[]}}};
 export type FolderAttempt=FolderExecutionPreview&{useSavedModel?:true;id:string;taskId:string;createdAt:string;status:string;progress:number;pending:boolean;canCloseUnsubmitted?:boolean;canReclaim:boolean;error?:string;capture?:{state:"pending"|"captured"|"selected"|"selection-skipped"|"blocked"|"terminal";reason?:string};selectIfUnchanged?:{selectionVersion:string}};
-export type FolderTake={id:string;createdAt:string;file:string;sha256:string;source:"local"|"execution";attemptId?:string;engineTaskId?:string;available:boolean;verified:boolean;selected:boolean;inputOutdated:boolean|null};
+export type FolderTake={id:string;createdAt:string;file:string;sha256:string;source:"local"|"execution";refinement?:{workspaceId:string;nodeId:string;segmentId:string;taskId:string;logId:string;storageKey:string;durationMs:number;model:string;prompt?:string;seedHash:string};attemptId?:string;engineTaskId?:string;available:boolean;verified:boolean;selected:boolean;inputOutdated:boolean|null};
 export type FolderHistory={selectionHash:string;selectionVersion?:string;attempts:FolderAttempt[];takes:FolderTake[]};
 const route=(sessionId:string,action:string)=>base+"/"+encodeURIComponent(sessionId)+"/"+action;
 export const folderModels=(sessionId:string)=>request<{models:{id:string;name:string}[]}>("GET",route(sessionId,"models"));
@@ -113,3 +113,9 @@ export const adoptRefinement = (session: string, change: RefinementChange, { nod
     request<RefinementWorkspace>("POST", route(session, "refinement/adopt"), { ...change, nodeId, storageKey, sha256 });
 export const restoreRefinement = (session: string, change: RefinementChange) =>
     request<RefinementWorkspace>("POST", route(session, "refinement/restore"), change);
+
+export type ClipRefinementWorkspace=FolderTarget&{workspaceId:string;nodeId:string;segmentId:string;seedHash:string;inputHash:string;selectionVersion:string};
+export type ClipRefinementCandidate={id:string;nodeId:string;segmentId:string;logId:string;taskId:string;storageKey:string;sha256:string;durationMs:number|null;model:string;prompt?:string;createdAt:string};
+export const openClipRefinement=(session:string,target:FolderTarget)=>request<ClipRefinementWorkspace>("POST",route(session,"clip-refinement/open"),target);
+export const clipRefinementCandidates=(session:string,target:FolderTarget&{workspaceId:string})=>request<ClipRefinementWorkspace&{candidates:ClipRefinementCandidate[]}>("POST",route(session,"clip-refinement/candidates"),target);
+export const adoptClipRefinement=(session:string,input:FolderTarget&{workspaceId:string;candidateId:string;expectedSelectionVersion:string;expectedInputHash:string;operationId:string})=>request<{snapshot:FolderSnapshot;take:FolderTake}>("POST",route(session,"clip-refinement/adopt"),input);

@@ -220,6 +220,7 @@ export type StudioClipMedia = {
     generatedAt?: string;
     /** Folder-source media URL; kept separate from backend `video:` storage keys. */
     folderVideoUrl?: string;
+    folderSelectedTakeId?: string;
     /** 画布 H3 节点 metadata.errorDetails（节点级真实失败原因）。段卡片失败态据此显示原因，无则不编造。 */
     errorDetails?: string;
     /** 画布 H3 段的创作真值：提示词与参考图绑定。制作台段卡优先显示画布内容，artifact 只作 fallback。 */
@@ -393,6 +394,8 @@ export type StudioSegmentVersion = {
     canvasKept?: boolean;
     /** A playable archived log without its required runtime task can only be previewed. */
     previewOnlyReason?: string;
+    folderSelectionVersion?: string;
+    folderSha256?: string;
     /** Only the archived log of this take, never current editor text. */
     evidence?: TakePromptEvidence;
 };
