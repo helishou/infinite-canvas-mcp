@@ -1,3 +1,5 @@
+import {createHash} from "node:crypto";
+import {adoptFolderAssetImage,readFolderAssetImageReceipt} from "./folder-transactions.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -205,4 +207,63 @@ test("checkpoint skips unchanged authoring sources and records external edits",a
     const changed=checkpointFolderEditSnapshot(f.root,readFolderProject(f.root,{includeSourceFiles:true}));
     assert.notEqual(changed.id,first.id);
     assert.equal(listFolderEditSnapshots(f.root).length,2);
+});
+
+function imageFixture(t:test.TestContext){
+    const f=fixture(t),expectedFile="assets/characters/hero/a.png";
+    const bytes=Buffer.from("new image");
+    const request={operationId:"op-1",workspaceId:"workspace",nodeId:"node",projectId:"work",assetId:"hero",
+        lookId:"a",expectedFile,expectedSha256:hashFolderFile(f.root,expectedFile),
+        extension:".png",sha256:createHash("sha256").update(bytes).digest("hex"),bytes};
+    return {...f,request};
+}
+test("character adoption merges sibling edits and restore retains both images and receipts",t=>{
+    const {root,read,write,asset,request}=imageFixture(t);
+    const original=read(assetFile);
+    assert.equal(readFolderAssetImageReceipt(root,request.operationId),null);
+    assert.equal(read(assetFile),original);
+    write(assetFile,json({...asset,looks:{...asset.looks,b:{portrait:"b.png",description:"concurrent"}}}));
+    const adopted=adoptFolderAssetImage(root,request);
+    assert.equal(read(adopted.file),"new image");
+    assert.equal(read(adopted.previousFile),"fixture-a");
+    assert.equal(readFolderProject(root).assets.hero.looks.b.description,"concurrent");
+    assert.deepEqual(readFolderAssetImageReceipt(root,request.operationId),adopted);
+    assert.throws(()=>adoptFolderAssetImage(root,{...request,operationId:"stale"}),FolderEditConflict);
+    assert.throws(()=>adoptFolderAssetImage(root,{...request,workspaceId:"other"}),FolderEditConflict);
+    const restored=adoptFolderAssetImage(root,{...request,operationId:"restore",expectedFile:adopted.file,
+        expectedSha256:adopted.sha256,restoreFile:adopted.previousFile,bytes:Buffer.from("fixture-a"),sha256:adopted.previousSha256});
+    assert.equal(restored.file,request.expectedFile);
+    assert.deepEqual(adoptFolderAssetImage(root,request),adopted);
+    assert.equal(readFolderProject(root).assets.hero.looks.a.portrait,"a.png");
+    assert.equal(read(adopted.file),"new image");
+});
+test("character adoption rejects stale, mismatched or unsafe inputs before publication",t=>{
+    const {root,read,request}=imageFixture(t);
+    const before=read(assetFile);
+    for(const change of [{projectId:"other"},{lookId:"b"},{assetId:"other"},{sha256:"0".repeat(64)},
+        {expectedSha256:"0".repeat(64)},{restoreFile:"assets/characters/hero/../asset.json"},{extension:"../png"}]){
+        assert.throws(()=>adoptFolderAssetImage(root,{...request,...change}));
+        assert.equal(read(assetFile),before);
+        assert.equal(readFolderAssetImageReceipt(root,request.operationId),null);
+    }
+});
+test("interruption after pointer swap exposes no receipt until exact journal recovery",t=>{
+    const {root,read,request}=imageFixture(t);
+    const rename=fs.renameSync;
+    const fail=t.mock.method(fs,"renameSync",(from:fs.PathLike,to:fs.PathLike)=>{
+        if(path.basename(String(to)).startsWith("asset-image-")&&JSON.parse(fs.readFileSync(from,"utf8")).committed)
+            throw Error("simulated receipt interruption");
+        return rename(from,to);
+    });
+    assert.throws(()=>adoptFolderAssetImage(root,request),/simulated receipt interruption/);
+    fail.mock.restore();
+    const swapped=read(assetFile);
+    assert.match(swapped,/refined-/);
+    assert.equal(readFolderAssetImageReceipt(root,request.operationId),null);
+    assert.throws(()=>adoptFolderAssetImage(root,{...request,nodeId:"other"}),FolderEditConflict);
+    const receipt=adoptFolderAssetImage(root,request);
+    assert.equal(receipt.previousFile,request.expectedFile);
+    assert.equal(read(assetFile),swapped);
+    assert.deepEqual(readFolderAssetImageReceipt(root,request.operationId),receipt);
+    assert.equal(readFolderProject(root).inputHashes[receipt.file],request.sha256);
 });

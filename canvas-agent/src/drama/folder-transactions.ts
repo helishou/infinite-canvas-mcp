@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
-import {hashFolderFile, readFolderProject, resolveFolderPath, type FolderProject} from "./folder-project.js";
+import {folderAssetRelativePath,hashFolderFile, readFolderProject, resolveFolderPath, type FolderProject} from "./folder-project.js";
 import {recordFolderEditSnapshot,listFolderEditSnapshots} from "./folder-edit-history.js";
 import {canonicalProduction} from "./production-canonical.js";
 
@@ -240,7 +240,12 @@ function checkedReceiptPath(root:string,receiptFile:string,planId:string){
  * Multi-file plans use a prepared journal with per-file backups so an
  * interrupted commit can be resumed or rejected without half-applied state. */
 export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile?:string):FolderApplyResult {
-    const plan=verifiedPlan(input),changes=plan.changes;
+    const plan=verifiedPlan(input);
+    return withFolderLock(root,plan.id,()=>applyLockedFolderEditPlan(root,plan,receiptFile));
+}
+
+function applyLockedFolderEditPlan(root:string,plan:FolderEditPlan,receiptFile?:string,image?:{previousFile:string;previousSha256:string;file:string;sha256:string;commit:()=>void}):FolderApplyResult {
+    const changes=plan.changes;
     if(receiptFile)receiptFile=checkedReceiptPath(root,receiptFile,plan.id);
     const afterHashes={...plan.inputs};
     for(const change of changes)afterHashes[change.path]=sha(change.after);
@@ -249,7 +254,7 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
         if(receiptFile){const file=checkedReceiptPath(root,receiptFile,plan.id);writeAtomicFile(path.dirname(file),path.basename(file),JSON.stringify(receipt,null,2)+"\n");}
         return {planId:plan.id,status,writes,mediaSubmitted:false};
     };
-    return withFolderLock(root,plan.id,()=>{
+    {
         const pending=pendingFolderJournals(root).filter(id=>id!==plan.id);
         if(pending.length)throw new Error("An unfinished folder transaction exists; resume or inspect journal "+pending[0]+" before editing");
     if(!changes.length){
@@ -295,6 +300,10 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
             for(const change of changes){
                 if(current.inputHashes[change.path]!==change.beforeSha256)throw new FolderEditConflict([change.path]);
             }
+            // The previous image may disappear from the prospective input set.
+            // Check each media dependency on the side where it is referenced.
+            if(image&&current.inputHashes[image.previousFile]!==image.previousSha256)throw new FolderEditConflict([image.previousFile]);
+            if(image&&prospective.inputHashes[image.file]!==image.sha256)throw new FolderEditConflict([image.file]);
             recordFolderEditSnapshot(root,current,{kind:"before",operationId:plan.id});
             fs.mkdirSync(backupDir,{recursive:true,mode:0o700});
             for(const change of changes){
@@ -321,10 +330,11 @@ export function applyFolderEditPlan(root:string,input:FolderEditPlan,receiptFile
         const finalHashes=mismatches(final.inputHashes,afterHashes,plan.readPaths);
         if(finalHashes.length)throw new FolderEditConflict(finalHashes);
         recordFolderEditSnapshot(root,final,{kind:"after",operationId:plan.id});
+        image?.commit();
         fs.rmSync(journalFile,{force:true});
         fs.rmSync(backupDir,{recursive:true,force:true});
         return result(writes===0&&!existing?"already-applied":"applied",writes,journal.projectId);
-    });
+    }
 }
 
 /** Verify a previously issued receipt against the live project and report
@@ -577,5 +587,106 @@ export function applyFolderStructuralTransaction(root:string,transaction:FolderS
         recordFolderEditSnapshot(root,final,{kind:"after",operationId:id});
         fs.rmSync(file);fsyncDirectory(dir);
         return {planId:id,status:"applied" as const,writes,mediaSubmitted:false as const};
+    });
+}
+
+export type FolderAssetImageInput = {
+    projectId:string; assetId:string; lookId:string; expectedSha256:string;
+    expectedFile?:string; restoreFile?:string; operationId:string; workspaceId:string;
+    nodeId:string; bytes:Buffer; sha256:string; extension:string;
+};
+export type FolderAssetImageReceipt = Pick<FolderAssetImageInput,
+    "operationId"|"projectId"|"workspaceId"|"nodeId"|"assetId"|"lookId"|"sha256"> & {
+    requestHash:string; file:string; previousFile:string; previousSha256:string; planId:string;
+};
+type AssetImageRecord = {
+    version:1; committed:boolean; before:string; receipt:FolderAssetImageReceipt;
+};
+
+const assetRecordName=(operationId:string)=>"asset-image-"+sha(operationId)+".json";
+function assetImageRecord(root:string,operationId:string):AssetImageRecord|null {
+    const file=path.join(checkedTransactionDir(root),assetRecordName(operationId));
+    const stat=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(!stat)return null;
+    if(!stat.isFile()||stat.nlink!==1)throw Error("Unsafe image receipt");
+    const record:AssetImageRecord=JSON.parse(fs.readFileSync(file,"utf8"));
+    const r=record?.receipt;
+    if(record?.version!==1||typeof record.committed!=="boolean"||r?.operationId!==operationId||
+        ![record.before,r.planId,r.requestHash,r.sha256,r.previousSha256].every(hex)||
+        !safeRelative(r.file)||!safeRelative(r.previousFile))throw Error("Invalid image receipt");
+    return record;
+}
+
+export function readFolderAssetImageReceipt(root:string,operationId:string):FolderAssetImageReceipt|null {
+    const record=assetImageRecord(root,operationId);
+    return record?.committed&&!readJournal(root,record.receipt.planId)?record.receipt:null;
+}
+
+// Publish immutable bytes before switching the authored pointer. A failure can
+// leave an unreferenced file, never a truncated image or an overwritten take.
+function publishAssetImage(root:string,file:string,input:FolderAssetImageInput){
+    const target=path.join(root,file);
+    if(!input.restoreFile&&!fs.lstatSync(target,{throwIfNoEntry:false})){
+        const dir=path.dirname(target),temp=path.join(dir,"."+randomUUID()+".tmp");
+        const fd=fs.openSync(temp,"wx",0o600);
+        try{
+            try{fs.writeFileSync(fd,input.bytes);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+            fs.linkSync(temp,target);
+        }finally{fs.unlinkSync(temp);}
+        fsyncDirectory(dir);
+    }
+    if(hashFolderFile(root,file)!==input.sha256)throw new FolderEditConflict([file]);
+}
+
+export function adoptFolderAssetImage(root:string,input:FolderAssetImageInput):FolderAssetImageReceipt {
+    const {operationId,projectId,workspaceId,nodeId,assetId,lookId,sha256,expectedSha256,expectedFile,restoreFile}=input;
+    const extension=input.extension.replace(/^\./,"").toLowerCase();
+    if(![operationId,projectId,workspaceId,nodeId,assetId,lookId].every(id=>typeof id==="string"&&id.trim())||
+        !hex(expectedSha256)||!hex(sha256)||!Buffer.isBuffer(input.bytes)||!input.bytes.length||sha(input.bytes)!==sha256||
+        !/^(png|jpe?g|webp|avif|gif)$/.test(extension))throw Error("Invalid character image request");
+    const identity={operationId,projectId,workspaceId,nodeId,assetId,lookId,sha256};
+    const requestHash=sha(JSON.stringify({...identity,expectedSha256,expectedFile,restoreFile,extension}));
+    return withFolderLock(root,requestHash,()=>{
+        const saved=assetImageRecord(root,operationId);
+        if(saved&&saved.receipt.requestHash!==requestHash)throw new FolderEditConflict([operationId]);
+        const recovering=saved&&readJournal(root,saved.receipt.planId);
+        if(saved?.committed&&!recovering)return saved.receipt;
+        const current=readFolderProject(root,{ordinaryRecoveryId:recovering?.planId,includeSourceFiles:true});
+        const asset=current.assets[assetId];
+        if(current.project.id!==projectId||asset?.kind!=="character"||!Object.hasOwn(asset.looks,lookId))
+            throw new FolderEditConflict([projectId,assetId,lookId]);
+        const base=folderAssetRelativePath(asset)+"/",source=base+"asset.json";
+        const look=asset.looks[lookId];
+        const field=look.portrait!=null?"portrait":look.main!=null?"main":"fullbody";
+        if(!look[field])throw new FolderEditConflict([source]);
+        const file=restoreFile??base+"refined-"+sha256+"."+extension;
+        if(!safeRelative(file)||!file.startsWith(base)||file===source)throw Error("Invalid character image path");
+        const previousFile=recovering?saved!.receipt.previousFile:base+look[field];
+        const liveFile=base+look[field];
+        const switched=recovering&&liveFile===file&&current.inputHashes[file]===sha256;
+        if((expectedFile!==undefined&&previousFile!==expectedFile)||!previousFile.startsWith(base)||
+            (!switched&&liveFile!==previousFile)||hashFolderFile(root,previousFile)!==expectedSha256)
+            throw new FolderEditConflict([source,previousFile]);
+        publishAssetImage(root,file,input);
+        const authored=JSON.parse(current.sourceFiles![source]);
+        authored.looks[lookId][field]=file.slice(base.length);
+        const after=liveFile===file?current.sourceFiles![source]:JSON.stringify(authored,null,2)+"\n";
+        const before=recovering?saved!.before:current.inputHashes[source];
+        const inputs={"project.json":current.inputHashes["project.json"],[source]:before};
+        const plan=buildFolderEditPlan(inputs,[{path:source,after}],{readPaths:[source]});
+        if(recovering&&plan.id!==recovering.planId)throw new FolderEditConflict([source]);
+        const receipt={...identity,requestHash,file,previousFile,previousSha256:expectedSha256,planId:plan.id};
+        const write=(committed:boolean)=>{
+            const record:AssetImageRecord={version:1,committed,before,receipt};
+            writeAtomicFile(checkedTransactionDir(root),assetRecordName(operationId),JSON.stringify(record)+"\n");
+        };
+        if(!recovering)write(false);
+        const commit=()=>{
+            if(hashFolderFile(root,file)!==sha256)throw new FolderEditConflict([file]);
+            write(true);
+        };
+        const result=applyLockedFolderEditPlan(root,plan,undefined,{...receipt,commit});
+        if(result.status!=="applied")commit();
+        return receipt;
     });
 }
