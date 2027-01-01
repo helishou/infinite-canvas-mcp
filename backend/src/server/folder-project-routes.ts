@@ -21,6 +21,8 @@ import {folderProductionPlanRequestSchema} from "@basketikun/canvas-agent/drama/
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
 import { readFolderHistory, preserveFolderSelection, folderClipInput, folderExecutionHash, folderTailBasisMatches } from "@basketikun/canvas-agent/drama/folder-execution";
 import { FolderMigrationService, recoverMigratedEpisodeSources } from "../drama/folder-migration.js";
+import { startFolderFinalExport,folderFinalStatus,folderFinalDownload } from "../drama/folder-final-export.js";
+import type { VideoConcatBackend } from "../engine-contract/video-concat.js";
 import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
 import { JianyingZipWriter, writeJianyingExport } from "../drama/jianying-export.js";
 import { isLocalConnection } from "./connection-routes.js";
@@ -39,7 +41,7 @@ class FolderSessionExpired extends Error {}
 /** Separate local authoring workspace: no SQLite mirror, no pipeline, no
  * arbitrary file read/write endpoint. The explicit local open is the scope;
  * all subsequent paths must be consumed by the validated folder manifest. */
-export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF,production?:FolderProductionOrchestrator,stores?:Stores) {
+export function registerFolderProjectRoutes(app:Express,config:{token:string;requireNetworkToken?:boolean},execution?:FolderExecutionService,migration?:FolderMigrationService,localProxyProof=process.env.INFINITE_CANVAS_FOLDER_PROXY_PROOF,production?:FolderProductionOrchestrator,stores?:Stores,concat?:VideoConcatBackend) {
     const sessions=new Map<string,Session>();
     const base="/folder-projects";
     const catalogRoot=()=>path.join(DATA_DIR,"folder-projects");
@@ -335,6 +337,31 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             await writeJianyingExport(plan.draft,writer,plan.evidence);res.end();
         }catch(error){writer?.terminate();if(res.headersSent)res.destroy();else handle(res,error);}
     });
+    if(stores&&concat){
+        const identity=z.object({episodeId:folderIdSchema,revision:z.string().regex(/^[a-f0-9]{64}$/),attemptId:z.string().uuid()}).strict();
+        // Status/recovery only needs the project identity, even when a later
+        // authoring edit makes the current scene or prompt temporarily invalid.
+        const finalOwner=(req:Request)=>{
+            const s=sessionOf(req);directory(s.root);
+            const project=folderProjectSchema.parse(JSON.parse(fs.readFileSync(resolveFolderPath(s.root,"project.json"),"utf8")));
+            if(project.id!==s.projectId)throw Error("Project identity changed; reopen");
+            return {root:s.root,project};
+        };
+        app.post(base+"/:sessionId/final-export",async(req,res)=>{
+            try{res.json(await startFolderFinalExport(load(sessionOf(req),true),identity.extend({allowHistorical:z.boolean()}).parse(req.body),stores,concat));}
+            catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/final-export-status",async(req,res)=>{
+            try{res.json(await folderFinalStatus(finalOwner(req),identity.parse(req.body),stores));}
+            catch(error){handle(res,error);}
+        });
+        app.get(base+"/:sessionId/final-export-download",(req,res)=>{
+            try{
+                const file=folderFinalDownload(finalOwner(req),identity.parse({episodeId:req.query.episodeId,revision:req.query.revision,attemptId:req.query.attemptId}));
+                res.download(file,"episode.mp4");
+            }catch(error){handle(res,error);}
+        });
+    }
     const qualityDecision=z.object({episodeId:key,clipId:key,basis:z.string().regex(/^[a-f0-9]{64}$/),dimension:z.enum(["visual","audio"]),decision:z.enum(["acceptable","needs_repair","uncertain"]),note:z.string().max(4096),operationId:z.string().uuid()}).strict();
     app.get(base+"/:sessionId/quality-review",(req,res)=>{
         try{const s=sessionOf(req);directory(s.root);const report=listFolderQualityReviews(s.root,key.parse(req.query.episodeId));

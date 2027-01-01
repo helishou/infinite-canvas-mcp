@@ -74,7 +74,9 @@ app.post("/folder-projects/:sessionId/batch-run",(req:any,res:any)=>{
  submitted.push(req.body);res.json({rows:req.body.requests.map((r:any)=>({...r,result:{attempt:{taskId:r.clipId},status:"queued"}}))});
 });
 }
-registerFolderProjectRoutes(app,{token:"test"},execution,undefined,undefined,orchestrator,refine?stores:undefined);
+const {VideoConcatBackend}=await import("../backend/src/engine-contract/video-concat.js");
+const concat=new VideoConcatBackend(stores.tasks,undefined,undefined,stores.media);
+registerFolderProjectRoutes(app,{token:"test"},execution,undefined,undefined,orchestrator,stores,concat);
 if(refine){
  const {BackendEventBus}=await import("../backend/src/events.js"),events=new BackendEventBus();
  const {createLogger}=await import("../backend/src/logger.js");
@@ -269,6 +271,32 @@ try{
  await quality.getByText("fixture manual observation").waitFor();
  assert.ok(qualityCalls.some(u=>u.includes("/folder-projects/")&&u.includes("quality-review")));
  assert.equal(qualityCalls.filter(u=>u.includes("/drama/episodes/")).length,0);
+ // MP4 is optional. Missing clips block explicit composition while continuous
+ // preview and quality review remain available.
+ const finalPanel=page.getByTestId("folder-final-panel");
+ await finalPanel.getByRole("button",{name:"按需合成 MP4",exact:true}).click();
+ const finalDialog=page.getByRole("dialog",{name:"按需合成 MP4"});
+ await finalDialog.waitFor();assert.equal(await finalDialog.getByRole("button",{name:"按需合成 MP4",exact:true}).isEnabled(),false);
+ await finalDialog.getByRole("button",{name:"取消",exact:true}).click();await finalDialog.waitFor({state:"hidden"});
+ // Complete the isolated selection list with the existing synthetic media.
+ // No model call, no production worker.
+ const sourceSelection=JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"));
+ put("episodes/ep/selections.json",{...sourceSelection,c2:{...sourceSelection.c1}});
+ const fileBeforeExport=fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8");
+ await page.reload();await finalPanel.waitFor({timeout:30000});
+ await finalPanel.getByRole("button",{name:"按需合成 MP4",exact:true}).click();
+ await finalDialog.waitFor();await finalDialog.getByRole("checkbox",{name:/已核对历史选片/}).check();
+ await finalDialog.getByRole("button",{name:"按需合成 MP4",exact:true}).click();
+ await finalPanel.getByRole("button",{name:"下载 MP4",exact:true}).waitFor({timeout:30000});
+ const exports=fs.readdirSync(path.join(root,"exports"));
+ assert.equal(exports.filter(f=>f.endsWith(".mp4")).length,1);assert.equal(exports.filter(f=>f.endsWith(".json")).length,1);
+ await page.reload();await finalPanel.getByRole("button",{name:"下载 MP4",exact:true}).waitFor({timeout:30000});
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),fileBeforeExport);
+ assert.equal(stores.tasks.list({kind:"video-concat"}).length,1);
+ assert.equal(stores.tasks.list({kind:"canvas-video"}).length,0);
+ put("episodes/ep/selections.json",sourceSelection);
+ console.log("Studio optional MP4 export: missing-clip guard, real FFmpeg, portable archive and reload recovery passed");
+
  assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
  }
  // Real local route + SQLite plan, without starting the worker or engine.

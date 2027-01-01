@@ -1,0 +1,82 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {randomUUID,createHash} from "node:crypto";
+import {once} from "node:events";
+import express from "express";
+import {initFolderProject,readFolderProject} from "@basketikun/canvas-agent/drama/folder-project";
+
+test("explicit folder final export uses the measured selected order, survives reopening, protects source bytes and does not repeat the original concat",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-final-test-")),root=path.join(tmp,"作品"),mediaDir=path.join(tmp,"backend-media");
+    process.env.INFINITE_CANVAS_DATA_DIR=path.join(tmp,"backend-data");
+    process.env.INFINITE_CANVAS_MEDIA_DIR=mediaDir;
+    const [{BackendDatabase},{createStores},{VideoConcatBackend},{registerFolderProjectRoutes}]=await Promise.all([
+        import("../db.js"),import("../stores/index.js"),import("../engine-contract/video-concat.js"),import("../server/folder-project-routes.js")]);
+    const db=new BackendDatabase(path.join(tmp,"test.sqlite")),stores=createStores(db),concat=new VideoConcatBackend(stores.tasks,undefined,undefined,stores.media);
+    let server:ReturnType<express.Express["listen"]>|undefined;
+    t.after(()=>{server?.closeAllConnections();server?.close();db.close();fs.rmSync(tmp,{recursive:true,force:true});});
+    const availability=await concat.status();if(!availability.available){t.skip("ffmpeg unavailable");return;}
+    initFolderProject(root,{id:"show",title:"Show"});
+    const put=(relative:string,value:unknown)=>{
+        const absolute=path.join(root,relative);fs.mkdirSync(path.dirname(absolute),{recursive:true});
+        fs.writeFileSync(absolute,Buffer.isBuffer(value)||typeof value==="string"?value:JSON.stringify(value));
+    };
+    const first=Buffer.from(fs.readFileSync(new URL("../../../web/tests/folder-project-video.webm.base64",import.meta.url),"utf8"),"base64");
+    const second=Buffer.from(fs.readFileSync(new URL("../../../web/tests/folder-project-review.webm.base64",import.meta.url),"utf8"),"base64");
+    const hash=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
+    put("project.json",{formatVersion:1,id:"show",title:"Show",episodes:["ep"]});
+    put("episodes/ep/episode.json",{id:"ep",title:"Episode",scenes:["sc"]});
+    put("episodes/ep/script.md","original");
+    put("episodes/ep/scenes/sc.json",{id:"sc",shots:[{id:"s1",duration:4,characters:[]},{id:"s2",duration:5,characters:[]}],clips:[{id:"b",shotIds:["s1"]},{id:"a",shotIds:["s2"]}]});
+    put("episodes/ep/prompts/a.md","A");put("episodes/ep/prompts/b.md","B");
+    put("media/videos/a.webm",first);put("media/videos/b.webm",second);
+    const selections={a:{file:"media/videos/a.webm",sha256:hash(first)},b:{file:"media/videos/b.webm",sha256:hash(second)}};
+    put("episodes/ep/selections.json",selections);
+    const original=readFolderProject(root,{includeSourceFiles:true}).inputHashes;
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,undefined,stores,concat);
+    server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const call=async(route:string,body?:unknown,token="test")=>{
+        const res=await fetch(url+route+(route.includes("?")?"&":"?")+"token="+token,{method:body===undefined?"GET":"POST",headers:{"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
+        return {status:res.status,data:await res.json()};
+    };
+    const open=await call("/open",{directory:root});assert.equal(open.status,200,JSON.stringify(open.data));
+    const api="/"+open.data.sessionId;
+    const preview=await call(api+"/delivery-preview",{episodeId:"ep"});assert.equal(preview.status,200,JSON.stringify(preview.data));
+    if(preview.data.preview.missingSegments){t.skip("ffprobe unavailable");return;}
+    const request={episodeId:"ep",revision:preview.data.preview.revision,attemptId:randomUUID()};
+    assert.equal((await call(api+"/final-export",{...request,allowHistorical:false})).status,400);
+    assert.equal((await call(api+"/final-export",{...request,revision:"a".repeat(64),allowHistorical:true})).status,400);
+    assert.equal(stores.tasks.list({kind:"video-concat"}).length,0);
+    const [launched,duplicate]=await Promise.all([call(api+"/final-export",{...request,allowHistorical:true}),call(api+"/final-export",{...request,allowHistorical:true})]);
+    assert.equal(launched.status,200,JSON.stringify(launched.data));assert.equal(duplicate.status,200,JSON.stringify(duplicate.data));
+    const id=launched.data.taskId;assert.equal(duplicate.data.taskId,id);
+    for(let i=0;i<400&&["queued","running"].includes(stores.tasks.get(id)!.status);i++)await new Promise(r=>setTimeout(r,50));
+    const task=stores.tasks.get(id)!;assert.equal(task.status,"succeeded",task.error??"");
+    assert.deepEqual((task.params.folderFinalBasis as any).sources.map((s:any)=>[s.clipId,s.sha256]),[["b",hash(second)],["a",hash(first)]]);
+    assert.deepEqual(readFolderProject(root,{includeSourceFiles:true}).inputHashes,original);
+    // Later edits affect the next export, not the frozen original attempt.
+    put("episodes/ep/prompts/a.md","changed");
+    const reopened=await call("/open",{directory:root});assert.equal(reopened.status,200);
+    const api2="/"+reopened.data.sessionId;
+    const status=await call(api2+"/final-export-status",request);assert.equal(status.status,200,JSON.stringify(status.data));
+    assert.equal(status.data.status,"succeeded");assert.equal(status.data.receipt.basis.revision,request.revision);
+    const receipt=status.data.receipt;
+    assert.equal(receipt.durationMs,(task.result!.technicalVerification as any).durationMs);
+    assert.ok(Math.abs(receipt.durationMs-preview.data.preview.durationMs)<=36);
+    assert.equal(hash(fs.readFileSync(path.join(root,receipt.file))),receipt.sha256);
+    assert.equal((await call(api2+"/final-export-status",request)).data.receipt.sha256,receipt.sha256);
+    const download=await fetch(url+api2+"/final-export-download?"+new URLSearchParams({...request,token:"test"}));
+    assert.equal(download.status,200);assert.equal(hash(Buffer.from(await download.arrayBuffer())),receipt.sha256);
+    const bad=await call(api2+"/final-export-status",{...request,attemptId:randomUUID()});assert.equal(bad.data.status,"not_submitted");
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8")),selections);
+    assert.equal(fs.readFileSync(path.join(root,"episodes/ep/prompts/a.md"),"utf8"),"changed");
+    assert.equal(stores.tasks.list({kind:"video-concat"}).length,1);
+    assert.equal(stores.tasks.list({kind:"canvas-video"}).length,0);
+    fs.writeFileSync(path.join(root,receipt.file),Buffer.alloc(receipt.bytes,0));
+    const rejected=await fetch(url+api2+"/final-export-download?"+new URLSearchParams({...request,token:"test"}));
+    assert.equal(rejected.status,400);
+    assert.equal(stores.tasks.list({kind:"video-concat"}).length,1);
+});

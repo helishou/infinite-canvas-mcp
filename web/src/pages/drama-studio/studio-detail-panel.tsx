@@ -7014,7 +7014,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
 
 function FolderFinalPanel({episodeId}: {episodeId: string}) {
     const {t} = useTranslation();
-    const snapshot = useStudioProjectSource().folder.snapshot;
+    const folder = useStudioProjectSource().folder;
+    const snapshot = folder.snapshot;
     const [playing, setPlaying] = useState(false);
     const ep = snapshot?.episodes[episodeId];
     if (!snapshot || !ep) return null;
@@ -7025,7 +7026,7 @@ function FolderFinalPanel({episodeId}: {episodeId: string}) {
         <div>{t("studioLayout.finalContinuousPreview",{available:slots.filter(s=>!!s.src).length,total:slots.length})}</div>
         <div className="flex gap-2 flex-wrap">
             <Button type="primary" onClick={()=>setPlaying(true)} disabled={!slots.some(s=>s.src)}>{t("studioLayout.finalPreviewCurrentSegments")}</Button>
-            <FolderDeliveryPanel snapshot={snapshot} episodeId={episodeId} enabled />
+            <FolderDeliveryPanel key={JSON.stringify([snapshot.directory,snapshot.project.id,episodeId])} snapshot={snapshot} episodeId={episodeId} enabled={!folder.loading&&!folder.error&&!folder.conflict} />
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-6 gap-2">
             {slots.map((slot,i)=><div key={slot.id} className="rounded border border-border p-2 text-xs">

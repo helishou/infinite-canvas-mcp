@@ -76,6 +76,12 @@ export async function exportFolderDelivery(sessionId:string,episodeId:string,rev
     return await res.blob();
 }
 
+export type FolderFinalIdentity={episodeId:string;revision:string;attemptId:string};
+export type FolderFinalExportState={taskId:string;status:"not_submitted"|"queued"|"running"|"succeeded"|"failed"|"cancelled"|"awaiting_confirmation";progress?:number;error?:string|null;receipt?:{file:string;sha256:string;durationMs:number}};
+export const startFolderFinalExport=(sessionId:string,input:FolderFinalIdentity&{allowHistorical:boolean})=>request<FolderFinalExportState>("POST",route(sessionId,"final-export"),input);
+export const folderFinalExportStatus=(sessionId:string,input:FolderFinalIdentity,signal?:AbortSignal)=>request<FolderFinalExportState>("POST",route(sessionId,"final-export-status"),input,{signal});
+export const folderFinalDownloadUrl=(sessionId:string,input:FolderFinalIdentity)=>getBackendUrl().replace(/\/$/,"")+route(sessionId,"final-export-download")+"?"+new URLSearchParams({...input,token:getBackendTokenShared()});
+
 export type FolderRecoveryHistory={projectId:string;snapshots:Array<{id:string;kind:string;createdAt:string;files:number}>};
 export type FolderRecoveryDiff={snapshotId:string;identityVerified:boolean;counts:Record<string,number>;episodes:Array<{episodeId:string;formalPrompts:number;present:number;missing:number;unknown:number;recoverable?:number;needsReview?:number;recoveryBlocked?:string}>;entries:Array<{path:string;status:string}>;issues:Array<{path:string;message:string}>};
 export type FolderRecoveryPlan={id:string;episodeId:string;missing:Array<{path:string;sha256:string}>;preserved:Array<{path:string;reason:string}>;mediaSubmitted:false};

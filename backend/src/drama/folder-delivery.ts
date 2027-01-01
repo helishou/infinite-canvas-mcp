@@ -63,12 +63,16 @@ export async function previewFolderDelivery(project:FolderProject,request:Folder
     const preview=planJianyingDraftPreview({episodeId:ep.id,sourceHash,productionRevision:0,draftRoot:request.draftRoot,captions:true,source,segments});
     return {preview,sourceHash,source,segments,title:ep.title,unknownInputs:segments.filter(r=>r.readable&&r.inputOutdated===null).length};
 }
-export async function prepareFolderDelivery(project:FolderProject,request:FolderDeliveryRequest & {revision:string;allowHistorical:boolean}){
+export async function reviewFolderDelivery(project:FolderProject,request:FolderDeliveryRequest & {revision:string;allowHistorical:boolean}){
     const plan=await previewFolderDelivery(project,request);
     if(plan.preview.revision!==request.revision)throw Error("Folder delivery inputs changed; preview again");
     if(!plan.preview.totalSegments||plan.preview.missingSegments||plan.preview.mediaBytes>JIANYING_ARCHIVE_MAX_BYTES)
         throw Error("A complete measured episode within the archive size limit is required");
     if((plan.preview.staleSegments||plan.unknownInputs)&&!request.allowHistorical)throw Error("Historical or unknown-input selections require explicit review");
+    return plan;
+}
+export async function prepareFolderDelivery(project:FolderProject,request:FolderDeliveryRequest & {revision:string;allowHistorical:boolean}){
+    const plan=await reviewFolderDelivery(project,request);
     const draft=makeJianyingExportPlan({preview:plan.preview,segments:plan.segments,source:plan.source,sourceHash:plan.sourceHash,title:plan.title,draftRoot:request.draftRoot,captions:true});
     return {draft, evidence:{contract:"folder-delivery-v1",episodeId:request.episodeId,sourceHash:plan.sourceHash,
         inputEvidence:plan.segments.map(s=>({clipId:s.clipId,provenance:s.provenance,inputOutdated:s.inputOutdated})),captions:draft.captionCount?"authored-timing-review-required":"none-verified",historicalSubtitlePolicy:"archive-only"}};

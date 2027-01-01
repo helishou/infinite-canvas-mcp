@@ -2785,6 +2785,7 @@ function DramaStudioInner() {
 
     /** 手动归档：走制作稿记录级开关 set_archived。归档后本集只读，并按「已完成」对待。 */
     const handleToggleArchive = async (ep: StudioEpisode) => {
+        if (folderBlock()) return;
         const next = !ep.archived;
         setBusy(`archive:${ep.id}`);
         try {
@@ -2807,7 +2808,7 @@ function DramaStudioInner() {
             { key: "before", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在前面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "before") },
             { key: "after", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在后面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "after") },
             { type: "divider" },
-            { key: "split", label: "拆分本集", disabled: Boolean(busy || ep.archived || ep.segmentCount < 2), onClick: () => setEpisodeSplitDraft(ep) },
+            { key: "split", label: "拆分本集", disabled: Boolean(busy || ep.archived || ep.segmentCount < 2), onClick: () => { if (!folderBlock()) setEpisodeSplitDraft(ep); } },
             { key: "archive", label: ep.archived ? "取消归档（恢复制作）" : "归档本集（视为已完成）", disabled: Boolean(busy), onClick: () => void handleToggleArchive(ep) },
             { key: "delete", label: source.kind === "folder" ? "移出本集（可恢复）" : "删除本集", danger: true, disabled: episodes.length <= 1, onClick: () => void handleRemoveEpisode(ep) },
         ],
@@ -4592,7 +4593,7 @@ function DramaStudioInner() {
                 </div>
             </Modal>
 
-            {episodeSplitDraft && <StudioEpisodeSplit key={episodeSplitDraft.id} episode={episodeSplitDraft} onClose={()=>setEpisodeSplitDraft(null)} onChanged={refreshAll} />}
+            {source.kind !== "folder" && episodeSplitDraft && <StudioEpisodeSplit key={episodeSplitDraft.id} episode={episodeSplitDraft} onClose={()=>setEpisodeSplitDraft(null)} onChanged={refreshAll} />}
 
             {/* 删集确认：对齐影策 episode-delete-modal.tsx:65-88；客户端初判可快速确认，
                 服务端 409 时动态切成输入「第 N 集」，以服务端 reasons 为准。 */}
