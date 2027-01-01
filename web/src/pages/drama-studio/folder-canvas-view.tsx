@@ -1,26 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, Button, Input, Modal, Select } from "antd";
+import { Minus, Plus, Scan } from "lucide-react";
 import localforage from "localforage";
 import { getCanvasDraftSessionId } from "@/lib/canvas/canvas-draft-session";
 import { getBackendUrl } from "@/services/backend-api";
 import { useTranslation } from "react-i18next";
 import { InfiniteCanvas, type ViewportChangeOptions } from "@/components/canvas/infinite-canvas";
+import { CanvasNodeViewportItem } from "@/components/canvas/canvas-node";
 import { ConnectionOverviewPath } from "@/components/canvas/canvas-connections";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { applyFolderReference, folderMedia, previewFolderReference, type FolderDraft, type FolderReferencePlan, type FolderReferenceRequest } from "@/services/folder-project-api";
 import type { Position, ViewportTransform } from "@/types/canvas";
+import { viewportForCanvasNodes } from "@/lib/canvas/canvas-navigation";
 import { folderReviewSlots } from "../folder-project/folder-review-slots";
 import { FolderReviewPanel } from "../folder-project/review-panel";
 import { FolderDeliveryPanel } from "../folder-project/delivery-panel";
 import { FolderExecutionPanel } from "../folder-project/execution-panel";
 import { folderShotField, folderShotFields, patchFolderShotField } from "../folder-project/shot-fields";
-import { folderCanvasGraph, folderCanvasMoveDraft, folderCanvasSceneRequest, type FolderCanvasNode } from "./folder-canvas-model";
+import { folderCanvasGraph, folderCanvasInitialTarget, folderCanvasMoveDraft, folderCanvasSceneRequest, folderCanvasViewData, folderCanvasViewportForNode, type FolderCanvasNode } from "./folder-canvas-model";
 import { useStudioProjectSource } from "./studio-project-source";
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const noNodeAction = () => {};
 const draftStore = localforage.createInstance({ name: "infinite-canvas", storeName: "folder_canvas_drafts_v1" });
-const initialViewport = { x: 20, y: 20, k: 0.75 };
+const emptyViewport: ViewportTransform = { x: 0, y: 0, k: 1 };
 
 export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { episodeId: string; focus?: string; onClose: () => void; closeRequest: number }) {
     const { t } = useTranslation();
@@ -29,9 +33,10 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
     const snapshot = source.snapshot;
     const [selected, setSelected] = useState<string | null>(null);
     const [tool, setTool] = useState<"select" | "pan">("select");
-    const [viewport, setViewport] = useState<ViewportTransform>(initialViewport);
+    const [viewport, setViewport] = useState<ViewportTransform>(emptyViewport);
     const viewportRef = useRef(viewport);
     const container = useRef<HTMLDivElement>(null);
+    const initialViewKey = useRef("");
     const [positions, setPositions] = useState<Record<string, Position>>({});
     const [saveError, setSaveError] = useState("");
     const [busy, setBusy] = useState(false);
@@ -55,7 +60,7 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
     }, [draftKey, restored, draft, layoutDraft]);
     const [reviewOpen, setReviewOpen] = useState(false);
     const [sceneReview, setSceneReview] = useState<{ request: FolderReferenceRequest; plan: FolderReferencePlan; revision: string } | null>(null);
-    const drag = useRef<{ id: string; pointer: number; start: Position; origin: Position; current: Position; base: NonNullable<typeof snapshot> } | null>(null);
+    const drag = useRef<{ id: string; start: Position; origin: Position; current: Position; moved: boolean; touch: boolean; base: NonNullable<typeof snapshot> } | null>(null);
     const graph = useMemo(() => snapshot ? folderCanvasGraph(snapshot, episodeId) : { nodes: [], connections: [] }, [snapshot, episodeId]);
     const nodes = useMemo(() => graph.nodes.map(node => positions[node.id] ? { ...node, position: positions[node.id] } : node), [graph.nodes, positions]);
     const byId = useMemo(() => new Map(nodes.map(node => [node.id, node])), [nodes]);
@@ -68,22 +73,40 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
         if (!restored || draft || layoutDraft || busyRef.current) return;
         setSelected(id);
     };
-    const updateViewport = useCallback((next: ViewportTransform, _options?: ViewportChangeOptions) => {
+    const updateViewport = useCallback((next: ViewportTransform, options?: ViewportChangeOptions) => {
         viewportRef.current = next;
-        setViewport(next);
+        if (!options?.live) setViewport(next);
     }, []);
     const locate = useCallback((node: FolderCanvasNode) => {
-        const width = container.current?.clientWidth ?? 800, height = container.current?.clientHeight ?? 600;
-        const k = Math.max(.3, Math.min(1, width / (node.width + 120), height / (node.height + 120)));
-        updateViewport({ x: (width - node.width * k) / 2 - node.position.x * k, y: (height - node.height * k) / 2 - node.position.y * k, k });
-    }, [updateViewport]);
+        setSelected(node.id);
+        // The detail panel changes the available canvas width. Measure after it has committed.
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+            const bounds = container.current?.getBoundingClientRect();
+            if (!bounds) return;
+            const target = folderCanvasViewportForNode(nodes, graph.connections, node.id, { width: bounds.width, height: bounds.height });
+            if (target) updateViewport(target);
+        }));
+    }, [graph.connections, nodes, updateViewport]);
     useEffect(() => {
-        if (!focus) return;
-        const node = graph.nodes.find(n => n.kind === "clip" && n.clip.id === focus);
-        if (node) { setSelected(node.id); locate(node); }
-    // Do not recenter on every file refresh.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [focus, episodeId, Boolean(snapshot)]);
+        if (!snapshot || !ep || !restored) return;
+        const key = `${snapshot.project.id}\n${episodeId}`;
+        if (initialViewKey.current === key) return;
+        const target = (focus ? graph.nodes.find(node => node.kind === "clip" && node.clip.id === focus) : undefined)
+            || graph.nodes.find(node => node.id === folderCanvasInitialTarget(graph.nodes));
+        if (!target) return;
+        if (focus) setSelected(target.id);
+        let firstFrame = 0, secondFrame = 0;
+        firstFrame = requestAnimationFrame(() => {
+            secondFrame = requestAnimationFrame(() => {
+                const bounds = container.current?.getBoundingClientRect();
+                if (!bounds || bounds.width <= 0 || bounds.height <= 0) return;
+                const view = folderCanvasViewportForNode(nodes, graph.connections, target.id, { width: bounds.width, height: bounds.height });
+                if (view) updateViewport(view);
+                initialViewKey.current = key;
+            });
+        });
+        return () => { cancelAnimationFrame(firstFrame); cancelAnimationFrame(secondFrame); };
+    }, [episodeId, ep, focus, graph.connections, graph.nodes, nodes, restored, snapshot, updateViewport]);
     useEffect(() => {
         const protect = (event: BeforeUnloadEvent) => {
             if (draft || layoutDraft || busyRef.current) { event.preventDefault(); event.returnValue = ""; }
@@ -102,31 +125,60 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
         await source.saveFile(pending);
         if (isLayout) { setLayoutDraft(null); setPositions({}); } else setDraft(null);
     });
-    const onNodeDown = (event: React.PointerEvent<HTMLElement>, node: FolderCanvasNode) => {
-        if (!snapshot || !restored || busyRef.current || draft || layoutDraft || tool === "pan" || event.pointerType === "touch" || event.button !== 0 || (event.target as Element).closest("button,video")) return;
-        event.preventDefault(); event.stopPropagation();
+    const onNodeDown = (event: React.MouseEvent, nodeId: string) => {
+        if (!snapshot || !restored || busyRef.current || draft || layoutDraft || tool === "pan" || event.button !== 0) return;
+        event.stopPropagation();
+        const node = byId.get(nodeId);
+        if (!node) return;
         setSelected(node.id);
-        event.currentTarget.setPointerCapture(event.pointerId);
-        drag.current = { id: node.id, pointer: event.pointerId, start: { x: event.clientX, y: event.clientY }, origin: node.position, current: node.position, base: snapshot };
+        drag.current = { id: node.id, start: { x: event.clientX, y: event.clientY }, origin: node.position, current: node.position, moved: false, touch: false, base: snapshot };
     };
-    const onNodeMove = (event: React.PointerEvent<HTMLElement>) => {
-        const d = drag.current;
-        if (!d || d.pointer !== event.pointerId) return;
-        const k = viewportRef.current.k;
-        d.current = { x: Math.round(d.origin.x + (event.clientX - d.start.x) / k), y: Math.round(d.origin.y + (event.clientY - d.start.y) / k) };
-        setPositions({ [d.id]: d.current });
+    useEffect(() => {
+        const move = (clientX: number, clientY: number, touch: boolean) => {
+            const current = drag.current;
+            if (!current || current.touch !== touch || busyRef.current || draft || layoutDraft) return;
+            const dx = clientX - current.start.x, dy = clientY - current.start.y;
+            if (!current.moved && Math.hypot(dx, dy) < 3) return;
+            current.moved = true;
+            const k = Math.max(viewportRef.current.k, 0.05);
+            current.current = { x: Math.round(current.origin.x + dx / k), y: Math.round(current.origin.y + dy / k) };
+            setPositions({ [current.id]: current.current });
+        };
+        const up = () => {
+            const current = drag.current;
+            if (!current) return;
+            drag.current = null;
+            if (!current.moved) return;
+            try {
+                const next = folderCanvasMoveDraft(current.base, episodeId, current.id, current.current);
+                setLayoutDraft(next);
+                void saveDraft(next, true);
+            } catch (error) { setSaveError(errorText(error)); setPositions({}); }
+        };
+        const mouseMove = (event: MouseEvent) => move(event.clientX, event.clientY, false);
+        const pointerMove = (event: PointerEvent) => { if (event.pointerType === "touch") move(event.clientX, event.clientY, true); };
+        window.addEventListener("mousemove", mouseMove);
+        window.addEventListener("pointermove", pointerMove);
+        window.addEventListener("mouseup", up);
+        window.addEventListener("pointerup", up);
+        window.addEventListener("pointercancel", up);
+        return () => {
+            window.removeEventListener("mousemove", mouseMove);
+            window.removeEventListener("pointermove", pointerMove);
+            window.removeEventListener("mouseup", up);
+            window.removeEventListener("pointerup", up);
+            window.removeEventListener("pointercancel", up);
+        };
+    }, [draft, episodeId, layoutDraft, snapshot, source]);
+    const beginTouchNodeDrag = (_event: React.PointerEvent<HTMLDivElement>, nodeId: string) => {
+        if (!snapshot || !restored || busyRef.current || draft || layoutDraft || tool === "pan") return false;
+        const node = byId.get(nodeId);
+        if (!node) return false;
+        setSelected(node.id);
+        drag.current = { id: node.id, start: { x: _event.clientX, y: _event.clientY }, origin: node.position, current: node.position, moved: false, touch: true, base: snapshot };
+        return true;
     };
-    const onNodeUp = (event: React.PointerEvent<HTMLElement>) => {
-        const d = drag.current;
-        if (!d || d.pointer !== event.pointerId) return;
-        drag.current = null;
-        if (d.origin.x === d.current.x && d.origin.y === d.current.y) { setPositions({}); return; }
-        try {
-            const next = folderCanvasMoveDraft(d.base, episodeId, d.id, d.current);
-            setLayoutDraft(next);
-            void saveDraft(next, true);
-        } catch (error) { setSaveError(errorText(error)); setPositions({}); }
-    };
+    const cancelTouchNodeDrag = () => { drag.current = null; setPositions({}); };
     const changeReference = (assetNodeId: string, targetNodeId: string) => {
         if (!snapshot || !restored || draft || layoutDraft || busyRef.current) return;
         const from = byId.get(assetNodeId), to = byId.get(targetNodeId);
@@ -155,6 +207,18 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
         if (text === row.text) { setDraft(null); return; }
         setDraft({ file, baseline: draft?.baseline ?? row.text, baselineHash: draft?.baselineHash ?? row.sha256, text });
     };
+    const fitAll = () => {
+        const bounds = container.current?.getBoundingClientRect();
+        const target = bounds && viewportForCanvasNodes(nodes, { width: bounds.width, height: bounds.height });
+        if (target) updateViewport(target);
+    };
+    const zoomAtCenter = (factor: number) => {
+        const bounds = container.current?.getBoundingClientRect();
+        if (!bounds) return;
+        const current = viewportRef.current, nextScale = Math.max(0.05, Math.min(5, current.k * factor));
+        const x = bounds.width / 2, y = bounds.height / 2;
+        updateViewport({ x: x - (x - current.x) * nextScale / current.k, y: y - (y - current.y) * nextScale / current.k, k: nextScale });
+    };
     if (!snapshot || !ep) return <div className="p-4">{label("canvasUnavailable")} <Button onClick={onClose}>{label("canvasBack")}</Button></div>;
     const promptPath = active?.kind === "clip" ? `episodes/${episodeId}/prompts/${active.clip.id}.md` : "";
     const scenePath = active?.kind === "clip" ? `episodes/${episodeId}/scenes/${active.sceneId}.json` : "";
@@ -173,7 +237,10 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
                 onChange={id => { const n = byId.get(id); if (n) { select(id); locate(n); } }} />
             <Button type={tool === "select" ? "primary" : "default"} onClick={() => setTool("select")}>{label("canvasSelect")}</Button>
             <Button type={tool === "pan" ? "primary" : "default"} onClick={() => setTool("pan")}>{label("canvasPan")}</Button>
-            <Button onClick={() => updateViewport(initialViewport)}>{Math.round(viewport.k * 100)}%</Button>
+            <Button icon={<Minus className="size-4" />} aria-label={t("canvas.editors.zoomOut")} title={t("canvas.editors.zoomOut")} onClick={() => zoomAtCenter(1 / 1.2)} />
+            <span className="min-w-10 text-center text-xs tabular-nums" aria-live="polite">{Math.round(viewport.k * 100)}%</span>
+            <Button icon={<Plus className="size-4" />} aria-label={t("canvas.editors.zoomIn")} title={t("canvas.editors.zoomIn")} onClick={() => zoomAtCenter(1.2)} />
+            <Button icon={<Scan className="size-4" />} aria-label={t("canvas.navigation.fitAll")} title={t("canvas.navigation.fitAll")} onClick={fitAll} />
             <Button disabled={busy || !!draft || !!layoutDraft} onClick={() => setReviewOpen(true)}>{t("studioLayout.finalPreviewCurrentSegments")}</Button>
             <FolderDeliveryPanel snapshot={snapshot} episodeId={episodeId} enabled={restored && !busy && !draft && !layoutDraft} />
             <span className="text-xs text-muted-foreground">{label("canvasHint")}</span>
@@ -184,39 +251,40 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
         {layoutDraft && !busy && <div className="flex items-center gap-2 border-b p-2"><Button onClick={() => void saveDraft(layoutDraft, true)}>{label("canvasSave")}</Button><Button onClick={() => { setLayoutDraft(null); setPositions({}); }}>{label("canvasDiscard")}</Button></div>}
         <div className="flex min-h-0 flex-1">
             <div className="min-w-0 flex-1">
-                <InfiniteCanvas containerRef={container} viewportRef={viewportRef} tool={tool} onViewportChange={updateViewport} onCanvasDeselect={() => select(null)}>
+                <InfiniteCanvas containerRef={container} viewportRef={viewportRef} tool={tool} onViewportChange={updateViewport} onCanvasDeselect={() => select(null)} onTouchNodeDrag={beginTouchNodeDrag} onCancelTouchDrag={cancelTouchNodeDrag}>
                     <svg className="pointer-events-none absolute overflow-visible" width="1" height="1" aria-hidden>
                         {graph.connections.map(c => {
                             const from = byId.get(c.fromNodeId), to = byId.get(c.toNodeId);
                             return from && to ? <ConnectionOverviewPath key={c.id} connection={c} from={from} to={to} active={selected === from.id || selected === to.id} theme={theme} onSelect={() => select(to.id)} /> : null;
                         })}
                     </svg>
-                    {nodes.map(node => <article key={node.id} data-node-id={node.id} data-folder-node-kind={node.kind}
-                        className={`absolute flex flex-col overflow-hidden rounded-xl border bg-card shadow-sm ${selected === node.id ? "border-primary ring-2 ring-primary/30" : "border-border"}`}
-                        style={{ left: node.position.x, top: node.position.y, width: node.width, height: node.height }}
-                        onDragOver={event => { if (node.kind === "clip" && restored && !draft && !layoutDraft && !busy && event.dataTransfer.types.includes("application/x-folder-canvas-node")) event.preventDefault(); }}
-                        onDrop={event => { event.stopPropagation(); event.preventDefault(); changeReference(event.dataTransfer.getData("application/x-folder-canvas-node"), node.id); }}>
-                        <header className="flex shrink-0 cursor-move touch-none items-center justify-between gap-2 border-b px-2 py-1.5"
-                            onPointerDown={e => onNodeDown(e, node)} onPointerMove={onNodeMove} onPointerUp={onNodeUp}
-                            onPointerCancel={() => { drag.current = null; setPositions({}); }}>
-                            <strong className="truncate text-sm">{node.title}</strong>
-                            {node.kind === "clip" && <span className="text-xs">{node.duration}s</span>}
-                        </header>
-                        {node.kind === "asset" ? <>
-                            <img loading="lazy" className="min-h-0 flex-1 object-contain" src={folderMedia(snapshot, node.file)} alt={node.title} draggable={false} onClick={() => select(node.id)} />
-                            <button type="button" draggable={node.assetKind === "scene"} className="shrink-0 border-t px-2 py-1 text-xs" onClick={() => select(node.id)}
-                                onDragStart={event => { event.dataTransfer.setData("application/x-folder-canvas-node", node.id); event.dataTransfer.effectAllowed = "link"; }}>{node.lookId}{node.assetKind === "scene" ? " · " + label("canvasDragReference") : ""}</button>
-                        </> : <>
-                            <button disabled={!restored || busy} onClick={() => select(node.id)} className="flex min-h-0 flex-1 flex-col items-center justify-center bg-muted/50 p-2 text-left">
-                                {ep.selections[node.clip.id] && folderMedia(snapshot, ep.selections[node.clip.id].file) ? <span className="text-xs">{label("canvasHasVideo")}</span> : <span>{label("canvasNoVideo")}</span>}
-                                <span className="mt-1 line-clamp-2 text-xs">{ep.prompts[node.clip.id]}</span>
-                            </button>
-                            <div className="flex shrink-0 gap-1 overflow-hidden px-2 py-1">
-                                {node.references.map(pic => <img loading="lazy" key={pic.picture} className="size-9 rounded object-cover" src={folderMedia(snapshot, pic.file)} alt={`Picture ${pic.picture}: ${pic.name}`} title={`Picture ${pic.picture}: ${pic.name}`} draggable={false} />)}
-                            </div>
-                            <button disabled={!restored || busy} className="shrink-0 border-t px-2 py-1 text-xs" onClick={() => select(node.id)}>{label("canvasEditClip")}</button>
-                        </>}
-                    </article>)}
+                    {nodes.map(node => <CanvasNodeViewportItem
+                        key={node.id}
+                        projectId={snapshot.project.id}
+                        data={folderCanvasViewData(snapshot, episodeId, node, file => folderMedia(snapshot, file))}
+                        theme={theme}
+                        scale={viewport.k}
+                        isSelected={selected === node.id}
+                        isRelated={false}
+                        isFocusRelated={false}
+                        isConnectionTarget={false}
+                        isConnecting={false}
+                        showPanel={false}
+                        showImageInfo={false}
+                        hideResizeHandles
+                        hideConnectionHandles
+                        titleEditable={false}
+                        onMouseDown={onNodeDown}
+                        onSelectCapture={(_event, id) => select(id)}
+                        onHoverStart={noNodeAction}
+                        onHoverEnd={noNodeAction}
+                        onConnectStart={noNodeAction}
+                        onResizeStart={noNodeAction}
+                        onResize={noNodeAction}
+                        onResizeEnd={noNodeAction}
+                        onTitleChange={noNodeAction}
+                        onContextMenu={noNodeAction}
+                    />)}
                 </InfiniteCanvas>
             </div>
             {active && <aside className="w-[min(38%,480px)] min-w-52 shrink-0 overflow-auto border-l bg-card p-3" data-canvas-no-zoom>
@@ -227,7 +295,6 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
                         options={nodes.filter(n => n.kind === "clip").map(n => ({ value: n.id, label: n.title }))}
                         onChange={id => changeReference(active.id, id)} />}
                 </div> : <div className="space-y-3">
-                    {ep.selections[active.clip.id] && folderMedia(snapshot, ep.selections[active.clip.id].file) && <video className="w-full" controls src={folderMedia(snapshot, ep.selections[active.clip.id].file)} />}
                     {snapshot.references.find(r => r.episodeId === episodeId && r.clipId === active.clip.id)?.issues?.map((issue, i) => <Alert key={i} type="warning" title={issue.message} />)}
                     <h3>{label("canvasPrompt")}</h3>
                     <Input.TextArea aria-label={label("canvasPrompt")} rows={7} value={draft?.file === promptPath ? draft.text : promptFile?.text ?? ""} disabled={!restored || busy || !promptFile || !!layoutDraft || !!draft && draft.file !== promptPath} onChange={e => editSource(promptPath, e.target.value)} />

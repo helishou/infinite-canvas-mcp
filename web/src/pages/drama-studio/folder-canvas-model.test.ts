@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { FolderSnapshot } from "@/services/folder-project-api";
-import { folderCanvasGraph, folderCanvasMoveDraft, folderCanvasSceneRequest } from "./folder-canvas-model";
+import { folderCanvasGraph, folderCanvasInitialTarget, folderCanvasMoveDraft, folderCanvasSceneRequest, folderCanvasViewData, folderCanvasViewportForNode } from "./folder-canvas-model";
 
 const manifest = { id: "ep", title: "Episode", scenes: ["a", "b"], unrelated: { keep: true } };
 const pic = { picture: 1, assetId: "room", lookId: "main", purpose: "environment", name: "Room", file: "assets/scenes/room/a.png", sha256: "a".repeat(64) };
@@ -56,4 +56,33 @@ test("reference drops target only one stable Clip and cannot connect unsupported
     assert.deepEqual(folderCanvasSceneRequest("ep",source,target), {kind:"scene",episodeId:"ep",sceneId:"b",targetIds:["c2"],assetId:"other",lookId:"main"});
     assert.equal(folderCanvasSceneRequest("ep",target,source),null);
     assert.equal(folderCanvasSceneRequest("ep", {...source, kind:"asset", assetKind:"character"} as typeof source,target),null);
+});
+
+test("renderer adapter carries folder media and prompt into the shared canvas node contract without changing source", () => {
+    const before = structuredClone(snapshot);
+    const graph = folderCanvasGraph(snapshot, "ep");
+    const url = (file: string) => `/fixture/${file}`;
+    const scene = graph.nodes.find(node => node.kind === "asset" && node.assetKind === "scene")!;
+    const clip = graph.nodes.find(node => node.kind === "clip" && node.clip.id === "c1")!;
+    if (scene.kind !== "asset") throw new Error("scene fixture node missing");
+    const sceneView = folderCanvasViewData(snapshot, "ep", scene, url);
+    const clipView = folderCanvasViewData(snapshot, "ep", clip, url);
+    assert.equal(sceneView.type, "scene");
+    assert.equal(sceneView.metadata?.sceneImage?.url, url(scene.file));
+    assert.equal(clipView.type, "video");
+    assert.equal(clipView.metadata?.content, url("media/videos/old.mp4"));
+    assert.equal(clipView.metadata?.prompt, "One");
+    assert.equal(clipView.metadata?.segments?.[0]?.id, "c1");
+    assert.deepEqual(snapshot, before);
+});
+
+test("first-open focus fits the first formal clip with its incoming references at readable scale", () => {
+    const graph = folderCanvasGraph(snapshot, "ep");
+    const targetId = folderCanvasInitialTarget(graph.nodes)!;
+    assert.equal(graph.nodes.find(node => node.id === targetId)?.kind, "clip");
+    const viewport = folderCanvasViewportForNode(graph.nodes, graph.connections, targetId, { width: 1200, height: 800 });
+    assert.ok(viewport);
+    assert.ok(viewport.k > 0.3, `expected useful first-open scale, got ${viewport.k}`);
+    const focused = graph.nodes.filter(node => node.id === targetId || graph.connections.some(connection => connection.toNodeId === targetId && connection.fromNodeId === node.id));
+    assert.ok(focused.length > 1);
 });

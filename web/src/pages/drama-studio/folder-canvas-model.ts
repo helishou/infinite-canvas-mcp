@@ -1,5 +1,6 @@
 import type { FolderDraft, FolderSnapshot, Picture } from "@/services/folder-project-api";
-import type { CanvasConnection, CanvasNodeData, Position } from "@/types/canvas";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type Position, type ViewportTransform } from "@/types/canvas";
+import { viewportForCanvasNodes } from "@/lib/canvas/canvas-navigation";
 
 type Clip = FolderSnapshot["episodes"][string]["sceneRecords"][string]["clips"][number];
 export type FolderCanvasAssetNode = CanvasNodeData & {
@@ -69,6 +70,76 @@ export function folderCanvasGraph(snapshot: FolderSnapshot, episodeId: string) {
         }
     }
     return { nodes: [...assetNodes.values(), ...nodes], connections };
+}
+
+/**
+ * Project a folder-owned node into the established canvas renderer's data contract.
+ * This is display-only: callers must keep edits on FolderDraft/saveFolder transactions.
+ */
+export function folderCanvasViewData(
+    snapshot: FolderSnapshot,
+    episodeId: string,
+    node: FolderCanvasNode,
+    mediaUrl: (file: string) => string | undefined,
+): CanvasNodeData {
+    if (node.kind === "asset") {
+        const image = {
+            url: mediaUrl(node.file) || "",
+            name: node.title,
+            width: 0,
+            height: 0,
+            bytes: 0,
+            mimeType: "application/octet-stream",
+        };
+        const metadata: CanvasNodeData["metadata"] = node.assetKind === CanvasNodeType.Character
+            ? { folderProjectNode: true, characterName: node.title, characterImages: [{ ...image, outfit: node.lookId, outfitDescription: "" }], characterPrimaryIndex: 0 }
+            : node.assetKind === CanvasNodeType.Scene
+                ? { folderProjectNode: true, sceneName: node.title, sceneAssetId: node.assetId, sceneImage: image }
+                : node.assetKind === CanvasNodeType.Prop
+                    ? { folderProjectNode: true, propName: node.title, propAssetId: node.assetId, propImage: image }
+                    : { folderProjectNode: true, content: image.url };
+        const { kind: _kind, ...data } = node;
+        return { ...data, metadata };
+    }
+
+    const episode = snapshot.episodes[episodeId];
+    const selection = episode?.selections[node.clip.id];
+    const content = selection ? mediaUrl(selection.file) : undefined;
+    const prompt = episode?.prompts[node.clip.id] || "";
+    const { kind: _kind, clip: _clip, sceneId: _sceneId, number: _number, duration: _duration, references: _references, ...data } = node;
+    return {
+        ...data,
+        type: CanvasNodeType.Video,
+        metadata: {
+            folderProjectNode: true,
+            prompt,
+            content,
+            status: content ? "success" : "idle",
+            segments: [{ id: node.clip.id, prompt, duration: node.duration, ...(content ? { result: content } : {}) }],
+        },
+    };
+}
+
+/** Focus a clip and its formal input references without shrinking a long episode to an unreadable overview. */
+export function folderCanvasViewportForNode(
+    nodes: FolderCanvasNode[],
+    connections: CanvasConnection[],
+    nodeId: string,
+    size: { width: number; height: number },
+): ViewportTransform | null {
+    const target = nodes.find(node => node.id === nodeId);
+    if (!target) return null;
+    const related = new Set([target.id]);
+    for (const connection of connections) {
+        if (connection.toNodeId === target.id) related.add(connection.fromNodeId);
+        if (connection.fromNodeId === target.id) related.add(connection.toNodeId);
+    }
+    return viewportForCanvasNodes(nodes.filter(node => related.has(node.id)), size);
+}
+
+/** First open focuses the first canonical clip and its references; the toolbar's fit-all remains available. */
+export function folderCanvasInitialTarget(nodes: FolderCanvasNode[]) {
+    return nodes.find(node => node.kind === "clip")?.id || nodes[0]?.id || null;
 }
 
 /** Layout is view metadata in the existing episode manifest, not creative content.

@@ -68,6 +68,10 @@ export type CanvasNodeProps = {
     selectionPurpose?: "reference" | "video-compare";
     showPanel: boolean;
     showImageInfo: boolean;
+    /** Hide canvas-only gestures when a project adapter does not expose those writes. */
+    hideResizeHandles?: boolean;
+    hideConnectionHandles?: boolean;
+    titleEditable?: boolean;
     mentionReferences?: CanvasResourceReference[];
     pluginHost?: CanvasPluginHost;
     registryVersion?: number;
@@ -231,6 +235,7 @@ function overviewImageForNode(node: CanvasNodeData): OverviewImage | undefined {
 
 function overviewSummary(node: CanvasNodeData) {
     const metadata = node.metadata;
+    if (metadata?.folderProjectNode && typeof metadata.prompt === "string" && metadata.prompt.trim()) return metadata.prompt;
     if (node.type === CanvasNodeType.Character) return `${metadata?.characterName || node.title || "角色"} · ${metadata?.characterImages?.length || 0} 张参考图`;
     if (node.type === CanvasNodeType.Scene) return `${metadata?.sceneName || node.title || "场景"}${metadata?.sceneDescription ? ` · ${metadata.sceneDescription}` : ""}`;
     if (node.type === CanvasNodeType.Prop) return `${metadata?.propName || node.title || "道具"}${metadata?.propDescription ? ` · ${metadata.propDescription}` : ""}`;
@@ -690,6 +695,9 @@ export const CanvasNode = React.memo(function CanvasNode({
     selectionPurpose = "reference",
     showPanel,
     showImageInfo,
+    hideResizeHandles = false,
+    hideConnectionHandles = false,
+    titleEditable = true,
     mentionReferences = [],
     pluginHost,
     renderPanel,
@@ -1088,6 +1096,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                             title={t("canvas.node.renameHint")}
                             onDoubleClick={(event) => {
                                 event.stopPropagation();
+                                if (!titleEditable) return;
                                 if (data.metadata?.sharedAssetHistoricalAlias) return;
                                 if (isEntityAssetNode(data) && onEditEntity) {
                                     onEditEntity(data);
@@ -1212,14 +1221,14 @@ export const CanvasNode = React.memo(function CanvasNode({
                     </div>
                 ) : null}
 
-                {!referenceSelectionState ? <ResizeHandle corner="top-left" onPointerDown={handleResizePointerDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="top-right" onPointerDown={handleResizePointerDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="bottom-left" onPointerDown={handleResizePointerDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="bottom-right" onPointerDown={handleResizePointerDown} /> : null}
+                {!referenceSelectionState && !hideResizeHandles ? <ResizeHandle corner="top-left" onPointerDown={handleResizePointerDown} /> : null}
+                {!referenceSelectionState && !hideResizeHandles ? <ResizeHandle corner="top-right" onPointerDown={handleResizePointerDown} /> : null}
+                {!referenceSelectionState && !hideResizeHandles ? <ResizeHandle corner="bottom-left" onPointerDown={handleResizePointerDown} /> : null}
+                {!referenceSelectionState && !hideResizeHandles ? <ResizeHandle corner="bottom-right" onPointerDown={handleResizePointerDown} /> : null}
             </div>
 
-            {!referenceSelectionState && !isGroup ? <ConnectionHandleDot side="left" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "target")} /> : null}
-            {!referenceSelectionState && (definition?.hasSourceHandle ?? true) && (data.type !== CanvasNodeType.Config || isSmartGenerationNode) ? (
+            {!referenceSelectionState && !hideConnectionHandles && !isGroup ? <ConnectionHandleDot side="left" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "target")} /> : null}
+            {!referenceSelectionState && !hideConnectionHandles && (definition?.hasSourceHandle ?? true) && (data.type !== CanvasNodeType.Config || isSmartGenerationNode) ? (
                 <ConnectionHandleDot side="right" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "source")} />
             ) : null}
 
