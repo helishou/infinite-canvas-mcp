@@ -437,6 +437,9 @@ test("retry and status use the current exact segment owner and retain historical
         const preserved = ["old-video", "ok-video", "old-writer", "active-owner", "late-old-failure"].map(id => store.job(id));
         const status = await (await fetch(base + "/status")).json() as any;
         assert.equal(status.jobCounts.retryableFailed, 2);
+        assert.equal(status.jobCounts.currentFailed, 2);
+        assert.equal(status.jobCounts.historicalSegmentFailures, 3);
+        assert.equal(status.episodeExecution.ep1.failed, 1);
         assert.equal(new Set(status.segmentJobs.map((j: any) => j.id)).size, 7);
         assert.equal(status.segmentJobs.find((j: any) => j.id === "seg:ep1:same:video").jobId, "ok-video");
         assert.equal(status.segmentJobs.find((j: any) => j.jobId === "old-writer").historicalSegmentJob, true);

@@ -159,7 +159,7 @@ export function deriveStudioProgress(input: {
             String(failed.job?.error || "作业未完成，请查看失败详情。")),
         failedJobId: typeof failed.job?.id === "string" ? failed.job.id : undefined,
     };
-    if ((pipeline?.jobCounts?.failed ?? 0) > (pipeline?.jobCounts?.historicalVerificationFailures ?? 0) || pipeline.jobs?.some(row => row.status === "failed" && !studioQueueWaitKind(row))) {
+    if ((pipeline?.jobCounts?.currentFailed ?? Math.max(0, (pipeline?.jobCounts?.failed ?? 0) - (pipeline?.jobCounts?.historicalVerificationFailures ?? 0) - (pipeline?.jobCounts?.historicalSegmentFailures ?? 0))) > 0 || pipeline.jobs?.some(row => row.status === "failed" && !studioQueueWaitKind(row))) {
         return show("failed", "有作业失败", "有作业失败", "请在“待处理”中查看失败详情和重试选项。");
     }
     const cancelled = phases.find(p => p.status === "cancelled");

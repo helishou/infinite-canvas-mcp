@@ -213,7 +213,7 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                 }
             }
             const reason = String(log.error || "").trim();
-            const detail = reason && reason !== "[object Object]" ? reason.slice(0, 160) : "生成失败";
+            const detail = reason && reason !== "[object Object]" ? reason : "生成失败";
             // 日志派生项无 drama_pipeline_jobs 归属：「全部重试」重排的是作业行集合，永不包含它们。
             // 显式标 logOnly + 明示不可重试原因，避免卡片标题/按钮计数把它们算成可重试对象
             // （2026-12-12 实证：5 条无段归属预设下线日志被折成「改编拆镜失败」，按钮却重排作业集合）。
@@ -280,7 +280,7 @@ export function deriveInboxSegmentFailureItems(
         for (const state of statesByEpisode.get(ep.id) || []) {
             const status = String(state.status || "").toLowerCase();
             if (status !== "failed" && status !== "error") continue;
-            const detail = String(state.error || "").trim().slice(0, 160);
+            const detail = String(state.error || "").trim();
             if (!detail) continue;
             const segmentId = String(state.segmentId || "").trim();
             if (!segmentId) continue;

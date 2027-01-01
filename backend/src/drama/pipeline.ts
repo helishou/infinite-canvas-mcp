@@ -7334,14 +7334,14 @@ export class DramaPipeline {
                         // 同段后来一次无关手动生成（失败）会晚于本作业成功日志，按段最新取
                         // 就把别人的失败当成本作业的当前错误（第4集段14实证）。
                         const videoTaskId = kind === "video" ? String(state.videoTaskId || "") : "";
-                        const exactTaskId = String(real?.task_id || videoTaskId);
+                        const exactTaskId = String(real ? real.task_id || "" : videoTaskId);
                         let exactLog: Record<string, any> | undefined;
                         if (kind === "video" && exactTaskId) {
                             try { exactLog = this.store.generationLogForTask(exactTaskId, {
                                 projectId: canvasOfEpisode, nodeId: canvasNodeByProduction.get(productionSegId), segmentId: logKey,
                             }); } catch { /* No matching receipt means incomplete details, not another attempt. */ }
                         }
-                        const log = exactLog || (exactTaskId ? undefined : legacyLog(logKey, canvasNodeByProduction.get(productionSegId)));
+                        const log = exactLog || (exactTaskId || real ? undefined : legacyLog(logKey, canvasNodeByProduction.get(productionSegId)));
                         // A scheduler row with an explicit task ID must not borrow another
                         // manual/batch attempt's live wait; the same H3 child/parent pair is allowed.
                         const ownsWait = !real?.task_id || !videoTaskId || exactTaskId === videoTaskId || exactTaskId === state.videoParentTaskId;

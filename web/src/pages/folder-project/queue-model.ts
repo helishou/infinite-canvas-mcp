@@ -12,12 +12,12 @@ export function folderQueueRows(snapshot:FolderQueueSnapshot):FolderQueueRow[]{
         // The scheduler owns plan closure and dependency outcome, but an
         // observed admitted task may progress between scheduler ticks.
         const state=matching&&queueActive(row.state)&&task.state!=="completed"&&task.state!=="selection-skipped"?task.state:row.state;
-        combined.push({episodeId:row.episodeId,clipId:row.clipId,attemptId:row.attemptId,planId:run.planId,state,model:row.model,taskId:row.taskId??(matching?task.taskId:undefined),reason:matching&&queueActive(row.state)?task.reason??row.reason:row.reason,progress:matching?task.progress:undefined,updatedAt:matching?task.updatedAt:undefined,createdAt:matching?task.createdAt??run.createdAt:run.createdAt});
+        combined.push({episodeId:row.episodeId,clipId:row.clipId,attemptId:row.attemptId,planId:run.planId,state,model:row.model,taskId:row.taskId??(matching?task.taskId:undefined),reason:matching&&queueActive(row.state)?task.reason??row.reason:row.reason??(matching&&task.state==="failed"?task.reason:undefined),progress:matching?task.progress:undefined,updatedAt:matching?task.updatedAt:undefined,createdAt:matching?task.createdAt??run.createdAt:run.createdAt});
     }
     combined.push(...tasks.values());
     // Never collapse two distinct attempts on the same Clip or count a
     // scheduled job again as a standalone admission.
-    return combined;
+    return combined.map(row=>["completed","skipped","cancelled"].includes(row.state)?{...row,reason:undefined}:row);
 }
 export function folderQueueCounts(rows:readonly FolderQueueRow[]){
     return {running:rows.filter(r=>["submitting","running","capturing"].includes(r.state)).length,

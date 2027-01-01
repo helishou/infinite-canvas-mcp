@@ -13,3 +13,9 @@ test("a captured result does not bypass a failed adoption or falsely complete th
     const rows=folderQueueRows({tasks:[task("a","completed"),task("b","capturing")],runs:[{planId:"p",state:"running",counts:{},rows:[{...target,ordinal:0,attemptId:"a",taskId:"task-a",state:"blocked",reason:"changed selection"},{...target,ordinal:1,attemptId:"b",taskId:"task-b",state:"running"}]}]});
     assert.equal(rows[0].state,"blocked");assert.equal(rows[0].reason,"changed selection");assert.equal(rows[1].state,"capturing");assert.ok(queueException(rows[0].state));
 });
+
+test("completed attempts hide obsolete failure reasons, failed plan retains exact task reason",()=>{
+    const rows=folderQueueRows({tasks:[{...task("a","failed"),reason:"full engine error"},{...task("b","completed"),reason:"old failure"}],runs:[{planId:"p",state:"completed",counts:{},rows:[{...target,ordinal:0,attemptId:"a",taskId:"task-a",state:"failed" }]}]});
+    assert.equal(rows[0].reason,"full engine error");
+    assert.equal(rows[1].reason,undefined);
+});

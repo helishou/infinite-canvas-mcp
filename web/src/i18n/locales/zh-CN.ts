@@ -441,6 +441,9 @@ export default {
         changed: "正式图片已变化，请重新打开画布核对。",
     },
     folderProject: {
+        queueCopyError: "复制错误信息",
+        queueOpenClip: "查看本段视频与任务",
+        queueNoErrorReceipt: "尚无具体错误回执",
         queue_all: "全部",
         queue_active: "进行中",
         queue_failed: "需处理",

@@ -48,3 +48,9 @@ test("historical workflow verification failure appears only in the active waitin
     assert.equal(studioQueueMatches(item,"failed"),false);
     assert.equal(studioQueueMatches(item,"all"),true);
 });
+
+test("superseded failed jobs remain in all history but not in current failure or retry count",()=>{
+    const rows=studioQueueProjection([row("old",{jobId:"old",historicalSegmentJob:true}),row("current",{jobId:"current",status:"succeeded"}),row("other",{jobId:"other",episodeId:"E2"})]);
+    assert.deepEqual(rows.filter(r=>studioQueueMatches(r,"failed")).map(r=>r.id),["other"]);
+    assert.equal(rows.length,3);
+});

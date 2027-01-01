@@ -255,7 +255,7 @@ export function projectQueueStatus(input: StatusInput) {
     const ahead = jobsAhead(queue.jobs);
     const executionSummary = { executing: 0, dispatchable: 0, waitingResource: 0, waitingUpstream: 0, waitingInput: 0, needsVerification: 0, outsideScope: 0, waitingRetry: 0, paused: 0, restoring: 0 };
     const episodeExecution: Record<string, typeof executionSummary & { failed: number; awaitingReview: number }> = Object.create(null);
-    let historicalVerificationFailures = 0;
+    let historicalVerificationFailures = 0, historicalSegmentFailures = 0, currentFailed = 0;
     let lastProgressAt: string | null = null;
     const byStatus: Record<string, number> = {};
     const stages: Record<string, Record<string, number>> = {};
@@ -284,7 +284,11 @@ export function projectQueueStatus(input: StatusInput) {
         const stage = stages[job.stage] ??= {};
         stage[job.status] = (stage[job.status] || 0) + 1;
         const waiting = queueWait(job, input, ahead.get(job.id) ?? 0);
-        if (job.status === "failed" && waiting?.waitKind === "verification") historicalVerificationFailures++;
+        if (job.status === "failed") {
+            if (waiting?.waitKind === "verification") historicalVerificationFailures++;
+            else if (failures.get(job.id)?.historicalSegmentJob) historicalSegmentFailures++;
+            else currentFailed++;
+        }
         const episodeId = job.episode_id;
         const episode = episodeId ? (episodeExecution[episodeId] ??= { executing: 0, dispatchable: 0, waitingResource: 0, waitingUpstream: 0, waitingInput: 0, needsVerification: 0, outsideScope: 0, waitingRetry: 0, paused: 0, restoring: 0, failed: 0, awaitingReview: 0 }) : undefined;
         if (job.status === "running" || job.status === "queued" || job.status === "failed" && waiting?.waitKind === "verification") {
@@ -293,7 +297,7 @@ export function projectQueueStatus(input: StatusInput) {
             const bucket = waiting ? keys[waiting.waitKind] : "executing";
             executionSummary[bucket]++;
             if (episode) episode[bucket]++;
-        } else if (episode && job.status === "failed") episode.failed++;
+        } else if (episode && job.status === "failed" && !failures.get(job.id)?.historicalSegmentJob) episode.failed++;
         else if (episode && job.status === "awaiting_review") episode.awaitingReview++;
         if (job.status === "succeeded" && job.finished_at && Number.isFinite(Date.parse(job.finished_at))
             && (!lastProgressAt || Date.parse(lastProgressAt) < Date.parse(job.finished_at))) lastProgressAt = job.finished_at;
@@ -348,7 +352,7 @@ export function projectQueueStatus(input: StatusInput) {
         jobs, segmentJobs, stages, totals: byStatus, executionSummary, episodeExecution, lastProgressAt,
         jobCounts: {
             running: byStatus.running || 0, queued: byStatus.queued || 0,
-            succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, historicalVerificationFailures, retryableFailed: eligible.size, byStatus,
+            succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, historicalVerificationFailures, historicalSegmentFailures, currentFailed, retryableFailed: eligible.size, byStatus,
         },
         waitingSummary: waitingSummary(queue),
         inbox, inboxCount: inbox.length, inboxFailureCount: inbox.filter(item => item.severity === "error").length,

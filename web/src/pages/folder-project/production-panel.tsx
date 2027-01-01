@@ -3,6 +3,7 @@ import {Alert,Button,Input,Modal,Progress,Select,Tag} from "antd";
 import {useTranslation} from "react-i18next";
 import {folderModels,folderProductionPreview,folderProductionStart,folderProductionControl,type FolderSnapshot,type FolderReviewedProductionPlan,type FolderQueueSnapshot} from "@/services/folder-project-api";
 
+import {folderCurrentQueue} from "../drama-studio/folder-studio-queue";
 import {folderQueueRows,folderQueueCounts,queueActive,queueException,type FolderQueueRow} from "./queue-model";
 
 export function FolderProductionPanel({snapshot,blocked,onInspect,queue,queueError,refresh,requestOpen}:{snapshot:FolderSnapshot;blocked:boolean;onInspect:(row:FolderQueueRow)=>void;queue:FolderQueueSnapshot|null;queueError:string;refresh:()=>Promise<unknown>;requestOpen:{id:number;episodes:string[]}|null}){
@@ -13,8 +14,11 @@ export function FolderProductionPanel({snapshot,blocked,onInspect,queue,queueErr
     const act=async(work:()=>Promise<void>)=>{if(locked.current)return;locked.current=true;setBusy(true);setError("");try{await work();}catch(e){if(live.current)setError(e instanceof Error?e.message:String(e));}finally{locked.current=false;if(live.current)setBusy(false);}};
     const runs=queue?.runs??[];
     const allRows=useMemo(()=>queue?folderQueueRows(queue):[],[queue]);
-    const counts=useMemo(()=>folderQueueCounts(allRows),[allRows]);
-    const rows=allRows.filter(r=>filter==="all"||filter==="active"&&queueActive(r.state)||filter==="failed"&&queueException(r.state));
+    const currentRows=useMemo(()=>queue?folderCurrentQueue(snapshot,queue).rows:[],[snapshot,queue]);
+    const counts={...folderQueueCounts(allRows),exceptions:currentRows.filter(r=>queueException(r.state)).length};
+    const rows=filter==="all"?allRows:filter==="active"?allRows.filter(r=>queueActive(r.state)):currentRows.filter(r=>queueException(r.state));
+    const [inspected,setInspected]=useState<FolderQueueRow|null>(null);
+    const detail=inspected&&(allRows.find(r=>r.attemptId===inspected.attemptId&&r.episodeId===inspected.episodeId&&r.clipId===inspected.clipId&&r.planId===inspected.planId)??inspected);
     const ordinal=useMemo(()=>new Map(snapshot.project.episodes.flatMap(id=>snapshot.episodes[id].scenes.flatMap(scene=>snapshot.episodes[id].sceneRecords[scene].clips).map((clip,i)=>[JSON.stringify([id,clip.id]),i+1] as const))),[snapshot]);
     const rowLabel=(row:FolderQueueRow)=>`${snapshot.episodes[row.episodeId]?.title??row.episodeId} · ${ordinal.get(JSON.stringify([row.episodeId,row.clipId]))??row.clipId}`;
     const stateLabel=(state:string)=>label(state==="registered"||state==="queued"?"status_"+state:state==="selection-skipped"?"capture_selection-skipped":"production_row_"+state);
@@ -33,7 +37,7 @@ export function FolderProductionPanel({snapshot,blocked,onInspect,queue,queueErr
             {queueOpen&&<section data-studio-queue-panel className="border-b border-border p-2 text-xs">
                 <div className="flex items-center gap-2 mb-1" role="tablist" aria-label={t("studioLayout.dramaQueue")}>{(["all","active","failed"] as const).map(value=><Button key={value} role="tab" aria-selected={filter===value} type={filter===value?"primary":"text"} size="small" onClick={()=>setFilter(value)}>{label("queue_"+value)}</Button>)}</div>
                 {queueError&&<Alert type="warning" title={queueError}/>}
-                <div className="max-h-48 overflow-auto" data-studio-queue-list>{rows.map(row=><button type="button" key={JSON.stringify([row.planId??"",row.episodeId,row.clipId,row.attemptId])} data-studio-queue-row={row.attemptId} data-studio-folder-queue-state={row.state} disabled={!ordinal.has(JSON.stringify([row.episodeId,row.clipId]))} onClick={()=>row.taskId||!row.planId?onInspect(row):(setChosen(row.planId),show())} className="grid w-full grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 text-left rounded p-1 hover:bg-muted disabled:opacity-50"><span className="truncate">{rowLabel(row)}</span><span title={row.reason} className="truncate text-muted-foreground">{row.reason??row.model}</span><Tag>{stateLabel(row.state)}{row.state==="running"&&row.progress!==undefined?` ${Math.round(row.progress*100)}%`:""}</Tag></button>)}</div>
+                <div className="max-h-48 overflow-auto" data-studio-queue-list>{rows.map(row=><button type="button" key={JSON.stringify([row.planId??"",row.episodeId,row.clipId,row.attemptId])} data-studio-queue-row={row.attemptId} data-studio-folder-queue-state={row.state} onClick={()=>setInspected(row)} className="grid w-full grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-center gap-2 text-left rounded p-1 hover:bg-muted disabled:opacity-50"><span className="truncate">{rowLabel(row)}</span><span title={row.reason} className={row.state==="failed"?"truncate text-rose-400":queueException(row.state)?"truncate text-amber-500":"truncate text-muted-foreground"}>{row.reason??row.model}</span><Tag>{stateLabel(row.state)}{row.state==="running"&&row.progress!==undefined?` ${Math.round(row.progress*100)}%`:""}</Tag></button>)}</div>
                 {!rows.length&&!queueError&&<p className="text-muted-foreground">{queue?label("queueEmpty"):t("studioLayout.queueNoData")}</p>}
             </section>}
         </div>
@@ -43,6 +47,18 @@ export function FolderProductionPanel({snapshot,blocked,onInspect,queue,queueErr
             <Button data-studio-queue-retry type="text" size="small" onClick={()=>show()}>{label(active?"productionProgress":"productionOpen")}</Button>
             {active&&<span data-studio-last-tick>{label("production_state_"+active.state)} {(active.counts.completed??0)+(active.counts.skipped??0)}/{active.rows.length}</span>}
         </div>
+        <Modal open={!!detail} title={detail?rowLabel(detail):label("productionDetails")} onCancel={()=>setInspected(null)} footer={<>
+            {detail?.reason&&<Button onClick={()=>void navigator.clipboard.writeText(detail.reason!)}>{label("queueCopyError")}</Button>}
+            {detail&&ordinal.has(JSON.stringify([detail.episodeId,detail.clipId]))&&<Button onClick={()=>{onInspect(detail);setInspected(null);}}>{label("queueOpenClip")}</Button>}
+            <Button onClick={()=>setInspected(null)}>{label("batchClose")}</Button>
+        </>}>
+            {detail&&<div className="space-y-2 text-sm"><Tag>{stateLabel(detail.state)}</Tag>
+                <div>{detail.model}</div>
+                {detail.reason?<pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words rounded border border-border p-3" data-folder-queue-error>{detail.reason}</pre>:queueException(detail.state)?<p>{label("queueNoErrorReceipt")}</p>:null}
+                <p className="break-all text-xs text-muted-foreground">{detail.taskId??detail.attemptId}</p>
+                {detail.createdAt&&<time className="text-xs text-muted-foreground">{new Date(detail.createdAt).toLocaleString()}</time>}
+            </div>}
+        </Modal>
         <Modal open={open} title={label("productionTitle")} width={850} onCancel={()=>{if(!busy)setOpen(false);}} footer={<Button disabled={busy} onClick={()=>setOpen(false)}>{label("batchClose")}</Button>}>
             {(error||queueError)&&<Alert type="warning" title={error||queueError}/>}
             {current&&<section className="my-2 space-y-2 rounded border border-border p-3">

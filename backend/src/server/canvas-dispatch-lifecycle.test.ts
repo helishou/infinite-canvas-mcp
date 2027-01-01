@@ -83,6 +83,10 @@ for (const [mode, model, bucket] of [
             assert.equal(channelConcurrency.stats(bucket).waiting, 1);
             const logsPath = "/generation-logs?runtimeTaskId=" + id;
             const queued = (await request(logsPath)).logs[0];
+            const exact = await request("/generation-logs/" + encodeURIComponent(queued.id));
+            assert.equal(exact.log.id, queued.id);
+            assert.equal(exact.log.runtimeTaskId, id);
+
             const compact = (await request(logsPath + "&summary=true")).logs[0];
             const cancelled = await request(canvasTaskActionPath(id, "cancel"), {});
             assert.equal(cancelled.task.status, "cancelled");

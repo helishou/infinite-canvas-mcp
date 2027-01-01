@@ -143,12 +143,13 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
                 // Keep current lifecycle and blocker together; cached details may describe
                 // a previous poll/retry for the same Clip. A channel wait needs the exact receipt.
                 if (live.jobId !== row.jobId || live.status !== row.status || live.attempt !== row.attempt
-                    || (live.runtimeTaskId && live.runtimeTaskId !== row.runtimeTaskId)) continue;
+                    || String(live.runtimeTaskId || "") !== String(row.runtimeTaskId || "")) continue;
                 const channelWait = row.waitKind === "channel" && !!live.runtimeTaskId
                     && (!live.waitKind || live.waitKind === "dispatch");
                 byRowId.set(id, {
                     ...row, ...live, label: row.label || live.label,
-                    runtimeTaskId: live.runtimeTaskId || row.runtimeTaskId,
+                    runtimeTaskId: live.runtimeTaskId,
+                    error: live.status === "failed" && !live.waitKind ? live.error || row.error : live.error,
                     createdAt: live.createdAt || row.createdAt, startedAt: live.startedAt || row.startedAt,
                     finishedAt: live.finishedAt || row.finishedAt, durationMs: live.durationMs ?? row.durationMs,
                     waitKind: channelWait ? row.waitKind : live.waitKind,

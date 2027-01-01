@@ -1,5 +1,6 @@
 /** 队列详情纯逻辑：成功终态当前错误、精确日志认领、输入项归一化（从 index.tsx 抽离以便单测）。 */
 export type QueueDetailLogLike = {
+    id?: string;
     runtimeTaskId?: string;
     status?: string;
     segmentId?: string;
@@ -9,11 +10,11 @@ export type QueueDetailLogLike = {
 };
 
 /** 队列详情是否显示「当前错误信息」：终态成功绝不把历史失败当当前错误（尝试历史里另有留痕）。 */
-export function queueDetailCurrentError(input: { status?: string; error?: string | null }): string {
+export function queueDetailCurrentError(input: { status?: string; error?: string | null; exactLogError?: string | null; exactTaskError?: string | null }): string {
     const status = String(input.status || "").toLowerCase();
-    const error = String(input.error || "").trim();
+    const error = [input.error, input.exactLogError, input.exactTaskError].map(value => String(value || "").trim()).find(value => value && value !== "[object Object]") || "";
     if (!error) return "";
-    if (["succeeded", "success", "done", "completed"].includes(status)) return "";
+    if (!["failed", "error", "retry", "rejected"].includes(status)) return "";
     return error;
 }
 
@@ -57,9 +58,13 @@ export function queueDetailLogForSegment<T extends QueueDetailLogLike>(
 /** 认领详情日志：精确 runtimeTaskId 优先；认领结果与作业终态矛盾（成功认到失败日志）时拒绝。 */
 export function pickQueueDetailLog<T extends QueueDetailLogLike>(
     logs: readonly T[] | null | undefined,
-    options: { runtimeTaskId?: string; segmentId?: string; jobStatus?: string },
+    options: { logId?: string; runtimeTaskId?: string; segmentId?: string; jobStatus?: string },
 ): T | undefined {
     if (!logs?.length) return undefined;
+    if (options.logId) {
+        const exact = logs.find(l => l.id === options.logId);
+        return exact && !logContradictsJob(exact, options.jobStatus) ? exact : undefined;
+    }
     const taskId = String(options.runtimeTaskId || "");
     if (taskId) {
         const exact = logs.find((l) => String(l.runtimeTaskId || "") === taskId);

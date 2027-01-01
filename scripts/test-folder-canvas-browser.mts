@@ -277,6 +277,13 @@ try{
  await page.getByRole("button",{name:/待处理/}).first().click();
  const inbox=page.locator("[data-studio-inbox]");
  await inbox.getByText("fixture engine failure",{exact:true}).first().waitFor({timeout:15000});
+ await productionPanel.locator('[data-studio-queue-row][data-studio-folder-queue-state="failed"]').first().click();
+ const queueDetail=page.getByRole("dialog").filter({has:page.locator("[data-folder-queue-error]")});
+ await queueDetail.locator("[data-folder-queue-error]").waitFor();
+ assert.equal(await queueDetail.locator("[data-folder-queue-error]").innerText(),"fixture engine failure");
+ await queueDetail.getByRole("button",{name:"关闭",exact:true}).click();
+ await queueDetail.waitFor({state:"hidden"});
+
  await inbox.getByRole("button",{name:"查看本段视频与任务"}).first().click();
  await page.getByTestId("folder-execution").waitFor();
  await page.locator(".ant-modal-close:visible").first().click();

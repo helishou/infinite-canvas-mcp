@@ -33,6 +33,12 @@ export function registerGenerationLogHttpRoutes(app: Express, { db, stores, even
       return void res.status(409).json({ ok: false, error: "此历史任务的对象、成片或成功回执与所选版本不符" });
     res.json({ ok: true, exists: true });
   });
+  // Read an exact historical receipt without scanning/truncating a project log page.
+  app.get("/generation-logs/:id", (req, res) => {
+    const log = db.getGenerationLog(req.params.id);
+    if (!log) return void res.status(404).json({ ok: false, error: "生成记录不存在" });
+    res.json({ ok: true, log });
+  });
   app.get("/generation-logs", (req, res) => {
     const projectId = req.query.projectId as string | undefined;
     // dramaId：按剧目过滤。生成日志只带画布 project_id，所以先把该剧分集画布解析成 projectIds，在存储层做 IN 过滤（不先截断再内存过滤）。

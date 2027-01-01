@@ -13,6 +13,7 @@ export type StudioQueueRowIdentity = {
     jobId?: string;
     runtimeTaskId?: string;
     logOnly?: boolean;
+    historicalSegmentJob?: boolean;
     batchTargetIds?: readonly string[];
     batchSubmitted?: readonly { id: string; taskId: string; status?: string }[];
 };
@@ -71,9 +72,9 @@ export function studioQueueProjection<T extends StudioQueueRowIdentity>(rows: re
     return selected.map(row => ({ ...row, aggregateFailure: summarized.has(row.id) }));
 }
 
-export function studioQueueMatches(row: Pick<StudioQueueRowIdentity, "status" | "waitKind"> & { aggregateFailure?: boolean }, filter: "all" | "active" | "failed") {
+export function studioQueueMatches(row: Pick<StudioQueueRowIdentity, "status" | "waitKind"> & { aggregateFailure?: boolean; historicalSegmentJob?: boolean }, filter: "all" | "active" | "failed") {
     if (filter === "all") return true;
-    if (filter === "failed") return studioQueueFailure(row) && !row.aggregateFailure;
+    if (filter === "failed") return studioQueueFailure(row) && !row.aggregateFailure && !row.historicalSegmentJob;
     return ["running", "checking", "compiling", "applying", "queued"].includes(row.status) || Boolean(studioQueueWaitKind(row));
 }
 

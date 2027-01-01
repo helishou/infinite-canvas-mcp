@@ -1563,6 +1563,10 @@ export function findHistoricalSelectionReceipt(id: string, scope: { projectId: s
     return request<{ ok: boolean; exists: boolean }>("GET", `/generation-logs/${encodeURIComponent(id)}/selection-receipt?${new URLSearchParams(scope)}`);
 }
 
+export function fetchBackendGenerationLog(id: string, signal?: AbortSignal) {
+    return request<{ ok: boolean; log?: BackendGenerationLog }>("GET", `/generation-logs/${encodeURIComponent(id)}`, undefined, { signal });
+}
+
 export function fetchBackendGenerationLogs(options: { projectId?: string; dramaId?: string; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: string; from?: string; to?: string; limit?: number; offset?: number; summary?: boolean; mediaDuration?: boolean } = {}, signal?: AbortSignal) {
     const params = new URLSearchParams();
     // dramaId：按剧目过滤（后端解析分集画布后按 project_id IN (...) 匹配），避免跨剧目混入生成记录。
@@ -1718,7 +1722,7 @@ export type DramaPipelineStatus = {
         pause_reason: string | null; last_tick_at: string | null; revision: number;
     };
     /** 阶段3单源计数：后端按 drama_id GROUP BY status（前端直读，不再求和）。failed 不进运行/排队/已完成。 */
-    jobCounts?: { running: number; queued: number; succeeded: number; failed: number; historicalVerificationFailures?: number; retryableFailed?: number; byStatus?: Record<string, number> };
+    jobCounts?: { running: number; queued: number; succeeded: number; failed: number; historicalVerificationFailures?: number; historicalSegmentFailures?: number; currentFailed?: number; retryableFailed?: number; byStatus?: Record<string, number> };
     /** 影策四态显式投影：无流水线记录时为 draft（未开始）。 */
     pipelineState?: "draft" | "running" | "paused" | "completed";
     activeScope?: { kind: "draft" | "drama" | "episode" | "manual"; episodeIds: string[]; operationIds: string[] };

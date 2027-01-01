@@ -440,6 +440,9 @@ export default {
         changed: "The current image changed. Reopen the canvas to review it.",
     },
     folderProject: {
+        queueCopyError: "Copy error",
+        queueOpenClip: "Open Clip and task",
+        queueNoErrorReceipt: "No detailed error receipt available",
         queue_all: "All",
         queue_active: "Active",
         queue_failed: "Needs attention",
