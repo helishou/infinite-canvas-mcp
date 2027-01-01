@@ -64,6 +64,7 @@ export type EngineMedia = {
     storage_key?: string;
     mime_type?: string;
     filename?: string;
+    duration_ms?: number;
 };
 
 /** 引擎任务详情里附带的生成态预览帧（KJ 逐帧桥 / 自定义工作流预览桥共用形状）。 */
@@ -101,7 +102,7 @@ export type EngineVideoRequest = {
     model: string;
     executionOnly?: boolean;
     expectedWorkflowRevision?: string;
-    continuation?: { mode: "video" | "latent"; save_latent: boolean; source_task_id?: string; source_video?: string };
+    continuation?: { mode?: "video" | "latent" | "auto"; save_latent: boolean; source_task_id?: string; source_video?: string; source_sha256?: string; source_frames?: number };
     requestId?: string;
     prompt?: string;
     fields: Record<string, unknown>;
@@ -202,6 +203,17 @@ export class CanvasEngineClient {
             throw new EngineRequestError(`执行引擎不可用：${reason}`, 0);
         } finally {
             clearTimeout(timer);
+        }
+    }
+
+    /** Read-only consecutive-submission format hint: consecutive streams use latent, isolated ones use video.
+     *  Best-effort; the gateway remains authoritative via mode:"auto" on the continuation request. */
+    async canvasVideoStreamMode(): Promise<"latent" | "video"> {
+        try {
+            const body = await this.request<{ continuationMode?: unknown }>("/v1/canvas-video-stream", { cache: "no-store", redirect: "error" });
+            return body.continuationMode === "latent" ? "latent" : "video";
+        } catch {
+            return "video";
         }
     }
 
@@ -572,6 +584,7 @@ export async function importEngineMedia(
             name: item.filename,
             mimeType: item.mime_type || response.headers.get("content-type") || "",
             category: "output",
+            ...(Number.isFinite(item.duration_ms) && Number(item.duration_ms) > 0 ? { durationMs: Math.round(Number(item.duration_ms)) } : {}),
         });
         imported.push({
             url: media.url(stored),
@@ -579,6 +592,7 @@ export async function importEngineMedia(
             mimeType: stored.mimeType,
             filename: item.filename,
             bytes: stored.bytes,
+            ...(stored.durationMs ? { durationMs: stored.durationMs } : {}),
         });
     }
     return imported;

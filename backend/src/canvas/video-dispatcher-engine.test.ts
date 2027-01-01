@@ -15,7 +15,7 @@ import { CanvasEngineClient } from "./engine-client.js";
 const MP4 = Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex");
 
 /** 假引擎：模型详情 + 异步视频任务 + 带鉴权的媒体下载。 */
-async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions: Record<string, unknown> = {}, beforePinned?: () => void, taskState?: { video: string; receipt: string }) {
+async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions: Record<string, unknown> = {}, beforePinned?: () => void, taskState?: { video: string; receipt: string }, streamMode?: "latent" | "video") {
     const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         const chunks: Buffer[] = [];
@@ -27,6 +27,7 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
                 res.end(text);
             };
             const authorized = String(req.headers.authorization ?? "") === "Bearer t0ken";
+            if (url.pathname === "/v1/canvas-video-stream") return json(200, { continuationMode: streamMode ?? "video" });
             if (url.pathname.startsWith("/v1/models/")) {
                 return json(200, {
                     id: "custom/pipe.json", title: "视频管线", run_target: "local",
@@ -36,12 +37,13 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
                         { id: "video1", node: "3", input: "file", name: "参考视频", type: "text" },
                     ],
                     output_nodes: ["9"],
+                    execution_only: { allowed: true, textCalls: 0 },
                     ...dimensions,
                     image_input: { counts: [0, 1], field_ids: ["image1"] },
                     media_inputs: { images: ["image1"], videos: ["video1"], audios: [] },
                 });
             }
-            if (url.pathname === "/v1/videos/pinned" && req.method === "POST") {
+            if (["/v1/videos/pinned", "/v1/videos/pinned-continuation"].includes(url.pathname) && req.method === "POST") {
                 seen.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
                 beforePinned?.();
                 if (!dimensions.workflow_revision || seen.at(-1)?.expected_workflow_revision !== dimensions.workflow_revision) return json(409, { error: "wrong pin" });
@@ -60,7 +62,7 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
                 return json(200, {
                     id: "engine-video-1", object: "video", status: "succeeded", progress: 1,
                     urls: [`http://127.0.0.1:${(server.address() as { port: number }).port}/media/video%3Aabc`],
-                    media: [{ url: `http://127.0.0.1:${(server.address() as { port: number }).port}/media/video%3Aabc`, storage_key: "video:abc", mime_type: "video/mp4", filename: "o.mp4" }],
+                    media: [{ url: `http://127.0.0.1:${(server.address() as { port: number }).port}/media/video%3Aabc`, storage_key: "video:abc", mime_type: "video/mp4", filename: "o.mp4", duration_ms: 7_000 }],
                 });
             }
             if (url.pathname === "/media/video%3Aabc") {
@@ -128,6 +130,49 @@ test.skip("TODO(引擎渠道): 视频分发：走 /v1/videos 异步协议，字�
         db.close();
         await fake.close();
     }
+});
+
+test("Tela continuation uploads only the last 39 frames and crops the locked prefix before returning", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const revision = "v1:" + "a".repeat(64);
+    const fake = await startFakeEngine(seen, { driver: "tela", fields: [], workflow_revision: revision });
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    const source = stores.media.store(Buffer.from("selected source mp4"), { mimeType: "video/mp4", category: "output", durationMs: 5_000 });
+    const sourceSha256 = stores.media.meta(source.storageKey)!.sha256;
+    const trimCalls: Array<{ storageKey: string; start: number; end: number; clientTaskId: string }> = [];
+    const tailBytes = Buffer.from("last 39 frames of source");
+    (dispatcher as unknown as { concat: { trim: (...args: unknown[]) => Promise<unknown> } }).concat.trim = async (storageKey, start, end, clientTaskId, parentTaskId) => {
+        trimCalls.push({ storageKey: String(storageKey), start: Number(start), end: Number(end), clientTaskId: String(clientTaskId) });
+        const bytes = Number(start) === 0 ? Buffer.from("cropped generated suffix") : tailBytes;
+        const trimmed = stores.media.store(bytes, { mimeType: "video/mp4", category: "output", durationMs: Number(start) === 0 ? 5_000 : 39 / 24 * 1000 });
+        const task = stores.tasks.create(String(clientTaskId), "video-trim", { storageKey }, { start, end, parentTaskId });
+        stores.tasks.update(task.id, { status: "succeeded", result: { media: { storageKey: trimmed.storageKey, url: stores.media.url(trimmed), mimeType: "video/mp4", durationMs: trimmed.durationMs } } });
+        return task;
+    };
+    try {
+        const media = await (dispatcher as unknown as { dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<Record<string, unknown>> })
+            .dispatchVideoViaEngine({ kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" }, input: {
+                model: "ch1::tela-h3", prompt: "continue the selected shot", seconds: "5", size: "1280x704", executionOnly: true,
+                continuation: { saveLatent: false, source: { storageKey: source.storageKey, url: stores.media.url(source) } },
+            } }, "canvas-video-parent");
+        assert.equal(seen.length, 1);
+        const continuation = seen[0].continuation as Record<string, unknown>;
+        assert.equal(continuation.mode, "video");
+        assert.equal(continuation.save_latent, false);
+        assert.equal(continuation.source_sha256, createHash("sha256").update(tailBytes).digest("hex"));
+        assert.notEqual(continuation.source_sha256, sourceSha256, "fingerprint is of the uploaded 39-frame tail, not the whole archive");
+        assert.equal(continuation.source_frames, 39);
+        assert.equal(continuation.source_video, `data:video/mp4;base64,${tailBytes.toString("base64")}`);
+        assert.equal(seen[0].expected_workflow_revision, revision);
+        assert.equal(trimCalls.length, 2, "source tail trim + output prefix crop");
+        assert.equal(trimCalls[0].start, 5 - 39 / 24, ":39:tail locks the last 39 frames of the predecessor");
+        assert.equal(trimCalls[0].end, 5);
+        assert.equal(trimCalls[1].start, 39 / 24, "output locked prefix is removed from the formal result");
+        assert.equal(trimCalls[1].end, 7);
+        assert.notEqual(media.storageKey, trimCalls[1].storageKey, "the locked prefix output is retained separately from the formal result");
+        assert.equal(stores.tasks.events("canvas-video-parent").some(event => event.type === "tela_video_continuation_source_tail_trim"), true);
+        assert.equal(stores.tasks.events("canvas-video-parent").some(event => event.type === "tela_video_continuation_ready"), true);
+    } finally { db.close(); await fake.close(); }
 });
 
 test("引擎视频分发：只有 width/height 时也按标准 size 下发，让工作流派生出对应 megapixels", async () => {
@@ -786,11 +831,29 @@ test("gateway continuation sends the selected archive bytes and matching engine 
                 params:{resume_prev:true,prev_video:"/media/wrong",latent_prev_task:"canvas-old"}},
         },"canvas-video-parent");
         await dispatch(archive.storageKey);
-        assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:true,source_task_id:"engine-old",source_video:"data:video/mp4;base64,"+MP4.toString("base64")});
+        assert.deepEqual(seen.at(-1)?.continuation,{save_latent:true,source_task_id:"engine-old",source_video:"data:video/mp4;base64,"+MP4.toString("base64")},"isolated submission uses auto format and passes the video");
         assert.equal((seen.at(-1)?.fields as Record<string,unknown>).latent_prev_task,undefined);
         const alternate=stores.media.store(Buffer.concat([MP4,Buffer.from("changed")]),{mimeType:"video/mp4",category:"output",name:"alt.mp4"});
         await dispatch(alternate.storageKey);
         assert.equal((seen.at(-1)?.continuation as Record<string,unknown>).source_task_id,undefined);
+    } finally {db.close();await fake.close();}
+});
+
+test("consecutive canvas submission auto-selects latent format without uploading the predecessor video", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, {}, undefined, undefined, "latent");
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const archive=stores.media.store(MP4,{mimeType:"video/mp4",category:"output",name:"prev.mp4"});
+        stores.tasks.create("canvas-old","canvas-video",{model:"custom/pipe.json"},{});
+        stores.tasks.update("canvas-old",{status:"succeeded",result:{media:[{storageKey:archive.storageKey}]}});
+        stores.tasks.addEvent("canvas-old","engine_submitted",{engineTaskId:"engine-old",baseUrl:fake.url,model:"custom/pipe.json"});
+        await (dispatcher as any).dispatchVideoViaEngine({
+            kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model:"custom/pipe.json"},
+            input:{model:"custom/pipe.json",prompt:"next",continuation:{saveLatent:true,source:{storageKey:archive.storageKey,url:"/media/incorrect",taskId:"canvas-old"}}},
+        },"canvas-video-parent");
+        assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:true,source_task_id:"engine-old"},
+            "consecutive submission selects latent and skips source_video upload");
     } finally {db.close();await fake.close();}
 });
 

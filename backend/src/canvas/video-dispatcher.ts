@@ -8,6 +8,8 @@ import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generatio
 import type { CanvasProject, RuntimeTask, RuntimeTaskEvent, WorkflowConfig, WorkflowField } from "../db.js";
 import { findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } from "./engine-channel.js";
 import { validateVideoTrimRange, type VideoConcatBackend } from "../engine-contract/video-concat.js";
+import { TELA_VIDEO_CONTINUATION_PREFIX_FRAMES } from "../engine-contract/tela-video-continuation.js";
+import { acquireLocalBatchHoldForTarget } from "./engine-batch-hold.js";
 import type { Stores, TaskStore } from "../stores/types.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import { builtinWorkflowName, decodeChannelModel, findChannelModel, modelOptionName, resolveConfiguredModelIdentity, modelIdentityError, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "./model-workflow.js";
@@ -948,8 +950,8 @@ export class CanvasVideoDispatcher {
             String(values.taskMode ?? values.mode ?? ""), mapH3PromptOutsideDialogue) : null;
         const settings = tela ? telaRequestSettings(values, output.size, plan.input.sourceClipTiming ? plan.input.seconds : undefined) : null;
         const continuation = plan.input.continuation;
-        if (tela && continuation) throw new Error("Tela H3 不支持 ComfyUI 视频/latent 续接");
         let engineContinuation: import("./engine-client.js").EngineVideoRequest["continuation"];
+        let telaContinuationSourceSha256: string | undefined;
         if (continuation) {
             const source = continuation.source;
             let sourceId: string | undefined;
@@ -957,7 +959,12 @@ export class CanvasVideoDispatcher {
             if (source) {
                 if (!source.storageKey || !this.stores.media.meta(source.storageKey)?.mimeType.startsWith("video/"))
                     throw new Error("续接必须使用上一段选中的已归档视频");
-                sourceVideo = await this.dataUrl({ storageKey: source.storageKey, url: source.url });
+                const sourceMeta = this.stores.media.meta(source.storageKey);
+                const prefixSeconds = TELA_VIDEO_CONTINUATION_PREFIX_FRAMES / 24;
+                if (tela && (!(Number(sourceMeta?.durationMs) > prefixSeconds * 1000) || !/^[a-f0-9]{64}$/i.test(String(sourceMeta?.sha256 || "")))) {
+                    throw new Error("Tela continuation requires a verified source SHA-256 and at least 39 source frames");
+                }
+                if (tela) telaContinuationSourceSha256 = String(sourceMeta?.sha256).toLowerCase();
                 const previous = source.taskId ? this.stores.tasks.get(source.taskId) : undefined;
                 if (previous?.status === "succeeded") {
                     const receipt = this.engineReceipt(previous, this.stores.tasks.events(previous.id));
@@ -965,9 +972,37 @@ export class CanvasVideoDispatcher {
                     if (receipt && !receipt.incomplete && receipt.baseUrl === target!.baseUrl.replace(/\/+$/, "")
                         && media.some(item => item.storageKey === source.storageKey)) sourceId = receipt.engineTaskId;
                 }
+                // Consecutive ComfyUI submissions use latent format and do not need to upload
+                // the predecessor video; isolated submissions pass the video instead.
+                const streamMode = tela ? "video" : await engine.canvasVideoStreamMode();
+                const useLatent = !tela && streamMode === "latent" && continuation.saveLatent && Boolean(sourceId);
+                if (tela) {
+                    // Tela 的 extend=<video>:39:tail 取源视频最后 39 帧 AV 锚点并锁到新输出第 0 帧；
+                    // 整段 base64 会撞 Tela 的 16 MiB JSON 上限，所以只裁最后 39 帧上传。
+                    // 源 SHA-256 与上传字节同取裁后归档件，避免与上游字节脱钩。
+                    const sourceEnd = Number(sourceMeta?.durationMs) / 1000;
+                    const tail = await this.trimArchivedRange(taskId, String(source.storageKey),
+                        sourceEnd - prefixSeconds, sourceEnd,
+                        "tela_video_continuation_source_tail_trim",
+                        { sourceStorageKey: String(source.storageKey), prefixFrames: TELA_VIDEO_CONTINUATION_PREFIX_FRAMES,
+                            startSeconds: sourceEnd - prefixSeconds, endSeconds: sourceEnd },
+                        "Tela continuation source tail trim");
+                    const tailMeta = this.stores.media.meta(String(tail.storageKey));
+                    if (!tailMeta || !/^[a-f0-9]{64}$/i.test(String(tailMeta.sha256 || ""))) {
+                        throw new Error("Tela continuation source tail has no verifiable archived MP4");
+                    }
+                    telaContinuationSourceSha256 = String(tailMeta.sha256).toLowerCase();
+                    sourceVideo = await this.dataUrl({ storageKey: String(tail.storageKey),
+                        sha256: String(tailMeta.sha256).toLowerCase() });
+                } else if (!useLatent) {
+                    sourceVideo = await this.dataUrl({ storageKey: source.storageKey, url: source.url });
+                }
             }
-            engineContinuation = { mode: "latent", save_latent: continuation.saveLatent,
-                ...(sourceVideo ? { source_video: sourceVideo } : {}), ...(sourceId ? { source_task_id: sourceId } : {}) };
+            if (tela && !sourceVideo) throw new Error("Tela video continuation requires the selected predecessor MP4; no tail-frame or ordinary-reference fallback is allowed");
+            const latentMode = !tela && !sourceVideo && Boolean(sourceId) && continuation.saveLatent;
+            engineContinuation = { ...(tela ? { mode: "video" as const } : latentMode ? { mode: "latent" as const } : {}), save_latent: tela ? false : continuation.saveLatent,
+                ...(sourceVideo ? { source_video: sourceVideo } : {}), ...(sourceId ? { source_task_id: sourceId } : {}),
+                ...(tela && telaContinuationSourceSha256 ? { source_sha256: telaContinuationSourceSha256, source_frames: 39 } : {}) };
             // Never send relative canvas media URLs or canvas-local task IDs as generic workflow fields.
             for (const key of ["resume_prev", "prev_video", "latent_save", "latent_prev_task", "start_segment", "end_segment"]) delete values[key];
         }
@@ -1098,9 +1133,70 @@ export class CanvasVideoDispatcher {
             const imported = await importEngineMedia(this.stores.media, finished.media, (url) => engine.fetchMedia(url));
             const media = imported.find((item) => String(item.mimeType).startsWith("video/")) || imported[0];
             if (!media) throw new Error("视频工作流完成但没有返回媒体");
+            if (tela && continuation?.source) {
+                // Tela 原生续接返回 39 帧锁定前缀 + 本段生成帧；画布裁掉前缀期间仍属同一连续批次，
+                // 向本机网关登记与连续视频提交共用的批次持有，避免裁切耗时触发提前归还 Tela。
+                const releaseHold = await acquireLocalBatchHoldForTarget(target!, `tela-continuation-trim-${taskId}`);
+                try { return await this.cropTelaContinuationPrefix(taskId, media); }
+                finally { await releaseHold(); }
+            }
             return media;
         } finally {
             this.untrack(taskId, childId);
+        }
+    }
+
+    private async cropTelaContinuationPrefix(taskId: string, rawMedia: Record<string, unknown>) {
+        const storageKey = String(rawMedia.storageKey || "");
+        const meta = storageKey ? this.stores.media.meta(storageKey) : undefined;
+        const end = Number(meta?.durationMs ?? rawMedia.durationMs) / 1000;
+        const start = TELA_VIDEO_CONTINUATION_PREFIX_FRAMES / 24;
+        if (!storageKey || !meta?.mimeType.startsWith("video/") || !/^[a-f0-9]{64}$/i.test(String(meta.sha256 || ""))
+            || !Number.isFinite(end) || end <= start) {
+            throw new Error("Tela continuation output did not contain a verifiable video long enough to remove its locked AV prefix");
+        }
+        const trimmed = await this.trimArchivedRange(taskId, storageKey, start, end,
+            "tela_video_continuation_prefix_trim",
+            { sourceStorageKey: storageKey, sourceSha256: String(meta.sha256).toLowerCase(),
+                prefixFrames: TELA_VIDEO_CONTINUATION_PREFIX_FRAMES, prefixSeconds: start,
+                rawDurationMs: Math.round(end * 1000) },
+            "Tela continuation prefix trim");
+        const trimmedKey = String(trimmed.storageKey || "");
+        const trimmedMeta = this.stores.media.meta(trimmedKey);
+        this.stores.tasks.addEvent(taskId, "tela_video_continuation_ready", {
+            rawStorageKey: storageKey, rawSha256: String(meta.sha256).toLowerCase(),
+            storageKey: trimmedKey, sha256: String(trimmedMeta?.sha256 || "").toLowerCase(),
+            durationMs: trimmedMeta?.durationMs,
+        });
+        return trimmed;
+    }
+
+    /** 归档视频按区间裁切并落回归档：等裁切任务结束，返回带可核验 SHA-256 的归档件。 */
+    private async trimArchivedRange(taskId: string, storageKey: string, start: number, end: number,
+        event: string, payload: Record<string, unknown>, failureLabel: string) {
+        const trimTaskId = `tela-continuation-trim-${taskId}`;
+        this.stores.tasks.addEvent(taskId, event, { ...payload, trimTaskId });
+        const task = await this.concat.trim(storageKey, start, end, trimTaskId, taskId);
+        const deadline = Date.now() + 30 * 60_000;
+        for (;;) {
+            this.assertActive(taskId);
+            const current = this.stores.tasks.get(task.id);
+            if (!current) throw new Error(`${failureLabel} task disappeared; the original clip remains archived`);
+            if (current.status === "failed" || current.status === "cancelled") {
+                throw new Error(`${failureLabel} ${current.status}: ${current.error || "no result"}; the original clip remains archived`);
+            }
+            if (current.status === "succeeded") {
+                const media = (current.result as Record<string, unknown> | undefined)?.media;
+                const trimmed = media && typeof media === "object" ? media as Record<string, unknown> : undefined;
+                const trimmedKey = String(trimmed?.storageKey || "");
+                const trimmedMeta = trimmedKey ? this.stores.media.meta(trimmedKey) : undefined;
+                if (!trimmed || !trimmedMeta || !/^[a-f0-9]{64}$/i.test(String(trimmedMeta.sha256 || ""))) {
+                    throw new Error(`${failureLabel} completed without a verifiable archived MP4; the original clip remains archived`);
+                }
+                return trimmed;
+            }
+            if (Date.now() >= deadline) throw new Error(`${failureLabel} timed out; the original clip remains archived`);
+            await new Promise(resolve => setTimeout(resolve, 100));
         }
     }
 

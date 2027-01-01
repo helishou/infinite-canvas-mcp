@@ -471,10 +471,19 @@ export class BackendClient {
     }>(`/canvas/projects/${encodeURIComponent(projectId)}/diagnostics`);
   }
 
+  /**
+   * h3-run 一律按「作者已手工保存输入」提交：后端在 Agent 持有本集创作权时要求显式纯执行
+   * （native-generation.ts 的 EXECUTION_ONLY_MODE_REQUIRED），网页端在 startCanvasGeneration
+   * 里补同一字段，这里补齐 MCP 侧，两个入口共用一条命令。
+   */
+  private manualH3Run<T extends CanvasGenerationCommand>(command: T): T {
+    return command.operation === "h3-run" ? { ...command, manualSavedInput: true } : command;
+  }
+
   async canvasRunGeneration(input: CanvasGenerationCommand) {
     const data = await this.post<{ ok: boolean } & CanvasGenerationStartResult>(
       CANVAS_GENERATION_PATH,
-      input,
+      this.manualH3Run(input),
     );
     if (!data.task && !data.taskId)
       throw new BackendClientError(
@@ -491,7 +500,8 @@ export class BackendClient {
 
   async canvasRunGenerationBatch(input: CanvasGenerationBatchInput, signal?: AbortSignal) {
     try {
-      return await this.post<CanvasGenerationBatchResult>(CANVAS_GENERATION_BATCH_PATH, input, signal);
+      const command = input.command ? { ...input, command: this.manualH3Run(input.command) } : input;
+      return await this.post<CanvasGenerationBatchResult>(CANVAS_GENERATION_BATCH_PATH, command, signal);
     } catch (error) {
       if (error instanceof BackendClientError && error.status === 400 && Array.isArray(error.details?.failures)) {
         return { ok: false, tasks: [], failures: error.details.failures as CanvasGenerationBatchResult["failures"] };
@@ -501,7 +511,7 @@ export class BackendClient {
   }
 
   async previewH3Generation(input: CanvasGenerationCommand) {
-    return this.post<import('../canvas/generation-contract.js').H3ExecutionPreview>(H3_EXECUTION_PREVIEW_PATH, input);
+    return this.post<import('../canvas/generation-contract.js').H3ExecutionPreview>(H3_EXECUTION_PREVIEW_PATH, this.manualH3Run(input));
   }
 
   // ── Assets ───────────────────────────────────────────────────────────

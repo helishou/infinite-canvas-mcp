@@ -20,7 +20,7 @@ import {
     AlertCircle, LoaderCircle, Loader2, Check, Eye, Info, Scissors, Wand2, Pencil, Quote, Save, ScanSearch,
     ArrowUpToLine, ArrowDownToLine, ArrowUp, ArrowDown, RotateCcw, Wrench,
     Trash2, AlertTriangle, CheckCircle2, MessageCircle, Volume2, VolumeX,
-    ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown, Pause,
+    ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown, Pause, Link2,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, cancelDramaPipelineJob, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
@@ -47,6 +47,7 @@ import { StudioDialogueAudit } from "./studio-dialogue-audit";
 import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-review";
 import type { CutpointReview } from "./studio-cutpoint";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
+import { batchContinuityLabel, batchContinuityMode, batchContinuityOps } from "./studio-batch-continuity";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage, type StudioSubmissionPreview, type StudioSubmissionReceipt } from "@/services/backend-api";
 import { StudioSubmissionDetail } from "./studio-submission-detail";
@@ -3031,6 +3032,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const batchVideoModel = selectedModels.size === 1 ? ([...selectedModels][0] || "") : "";
     /** 批选分辨率档位：""=本次请求不带标准尺寸参数，沿用各段与模型默认。 */
     const [batchVideoResolution, setBatchVideoResolution] = useState("");
+    /** 批选承接方式：由所选段的正式上一段边界推导，写入时统一改这些边界。 */
+    const [batchContinuityBusy, setBatchContinuityBusy] = useState(false);
+    const batchContinuity = batchContinuityMode(cards.filter(card => selected.has(card.id)));
     /** 正在把工具栏选中的模型写到各段（一次画布 ops），期间禁用下拉避免连点。 */
     const [batchModelBusy, setBatchModelBusy] = useState(false);
     const [batchGenerating, setBatchGenerating] = useState(false);
@@ -3117,7 +3121,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy);
     const batchSkipped = selected.size - toGenerate.length;
     const batchOwner = JSON.stringify([backendUrl, dramaId, ep.id, ep.canvasId]);
-    const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, includeCompleted, batchSettingsRevision, [...selected].sort()]);
+    const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, batchContinuity, includeCompleted, batchSettingsRevision, [...selected].sort()]);
     const batchScope = JSON.stringify([batchIntent, production?.revision,
         toGenerate.map(card => [card.id, segmentVideoModels[card.id]]), config.videoModel]);
     const batchScopeRef = useRef(batchScope);
@@ -3143,6 +3147,25 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         } catch (error) {
             message.error(t("director.studio.clipModel.saveError", { error: (error as Error).message }));
         } finally { setBatchModelBusy(false); }
+    };
+    const applyBatchContinuity = async (mode: string) => {
+        if (!production || production.archivedAt || batchContinuityBusy || batchGenerating || batchModelBusy || Boolean(changingModel) || !selected.size) return;
+        const boundaries = cards.filter(card => selected.has(card.id) && card.tailBoundary).map(card => card.tailBoundary!);
+        if (!boundaries.length) return void message.warning("所选段没有可设置的上一段边界");
+        invalidateBatchApproval();
+        setBatchContinuityBusy(true);
+        try {
+            const ops = batchContinuityOps(boundaries, mode as Exclude<typeof batchContinuity, "">);
+            if (!ops.length) return void message.warning("所选段没有可设置的上一段边界");
+            const saved = await editEpisodeProduction(ep.id, production.revision, ops);
+            if (!saved.ok) throw new Error("设置未保存");
+            await refreshPanelSnapshot();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "保存承接方式失败");
+            await refreshPanelSnapshot().catch(() => undefined);
+        } finally {
+            setBatchContinuityBusy(false);
+        }
     };
     const handleBatchGenerate = async (approval?: BatchApproval, force = approval?.force === true) => {
         if (batchAbortRef.current || batchGenerating || batchModelBusy || changingModel) return;
@@ -4316,6 +4339,26 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     所选模型可能不支持 {batchVideoResolution}，生成前按各段工作流核对，不自动降档。
                                 </span>
                             ) : null}
+                            <Tooltip title="为所选段的上一段边界统一设置尾帧参考或视频接续；不改已有成片，生成前需重新体检">
+                                <Dropdown trigger={["click"]}
+                                    disabled={batchGenerating || batchContinuityBusy || batchModelBusy || Boolean(changingModel) || Boolean(production?.archivedAt)}
+                                    menu={{
+                                        selectedKeys: [batchContinuity],
+                                        items: [
+                                            { key: "", label: "沿用各段已保存" },
+                                            { key: "tail-frame", label: "尾帧参考" },
+                                            { key: "video-continuation", label: "视频接续（Tela 原生 / 工作流续写）" },
+                                            { key: "off", label: "关闭段间接续" },
+                                        ],
+                                        onClick: ({ key }) => { if (key !== batchContinuity) void applyBatchContinuity(key); },
+                                    }}>
+                                    <button type="button" className="flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground disabled:opacity-50"
+                                        data-studio-segment-batch-continuity>
+                                        <Link2 className="size-3 shrink-0" /><span className="truncate">{batchContinuityLabel(batchContinuity)}</span>
+                                        <ChevronRight aria-hidden className="size-3 rotate-90" />
+                                    </button>
+                                </Dropdown>
+                            </Tooltip>
                             <Dropdown trigger={["click"]} disabled={batchGenerating || batchModelBusy || Boolean(changingModel)}
                                 menu={{
                                     selectedKeys: [includeCompleted ? "all" : "missing"],

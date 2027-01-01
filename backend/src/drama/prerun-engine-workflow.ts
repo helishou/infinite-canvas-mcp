@@ -147,8 +147,15 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
                 for (let i = 0; i < (segment.runtimeImageCount || 0); i++) images.push({ label: "尾帧", storageKey: "" });
                 projectTelaPictures(images, segment.prompt, String(values.taskMode ?? values.mode ?? segment.taskMode ?? ""), mapH3PromptOutsideDialogue);
                 telaRequestSettings(values, output.size, segment.sourceClipTiming ? duration : undefined);
-                if (segment.videoContinuation || values.latent_save === true || values.latent_prev_task || values.prev_video) {
-                    throw new Error("Tela H3 不支持 ComfyUI 视频/latent 续接");
+                // ComfyUI 专属的 latent / 上一段视频字段在 Tela 路线上不存在（dispatcher 对 tela 一律
+                // save_latent=false），仍判不通过。segment.videoContinuation 走的是另一条路：
+                // dispatch 用 /v1/videos/continuation 做 Tela 原生视频续写，种子取上一段选中成片，
+                // 缺种子时由 dispatcher 明确报错，这里不再折叠成「工作流不支持」。
+                if (values.latent_save === true || values.latent_prev_task || values.prev_video) {
+                    throw new Error("Tela H3 不支持 ComfyUI latent 续接，请改用尾帧参考或 ComfyUI 路线");
+                }
+                if (segment.videoContinuation === true) {
+                    warn("本段用上一段选中成片做 Tela 原生视频续写；缺上一段成片时提交阶段会报错");
                 }
                 return;
             }

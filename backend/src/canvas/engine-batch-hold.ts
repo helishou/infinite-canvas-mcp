@@ -58,27 +58,22 @@ async function postJson(fetchImpl: typeof fetch, url: string, token: string | un
  * 即使调用方进程崩溃，标志也会在 TTL 后自动失效，不会永久锁死引擎。
  * 对端不支持该接口（旧网关/非网关本地服务）时静默跳过，不影响生成主流程。
  */
-export async function acquireLocalBatchHolds(
-    aiConfig: unknown,
+export async function acquireLocalBatchHoldForTarget(
+    target: HoldTarget,
     holdId: string,
-    models: Iterable<string>,
     fetchImpl: typeof fetch = fetch,
     refreshMs = HOLD_REFRESH_MS,
 ): Promise<() => Promise<void>> {
     const id = String(holdId || "").trim();
-    const targets = id ? localBatchHoldTargets(aiConfig, models) : [];
-    if (!targets.length) return async () => {};
-
-    const results = await Promise.all(targets.map(async target => {
-        try {
-            return await postJson(fetchImpl, `${target.baseUrl}/api/local-engines/calls/batch-hold`, target.token, { id, ttlMs: HOLD_TTL_MS })
-                ? target : undefined;
-        } catch {
-            return undefined;
-        }
-    }));
-    const held = results.filter((target): target is HoldTarget => Boolean(target));
-    if (!held.length) return async () => {};
+    const baseUrl = String(target?.baseUrl || "").trim().replace(/\/+$/, "");
+    if (!id || !isLoopbackHttp(baseUrl)) return async () => {};
+    const resolved: HoldTarget = { baseUrl, ...(target.token ? { token: target.token } : {}) };
+    let ok = false;
+    try {
+        ok = await postJson(fetchImpl, `${resolved.baseUrl}/api/local-engines/calls/batch-hold`, resolved.token, { id, ttlMs: HOLD_TTL_MS });
+    } catch { ok = false; }
+    if (!ok) return async () => {};
+    const held = [resolved];
 
     let released = false;
     let releaseFlight: Promise<void> | undefined;
@@ -102,6 +97,25 @@ export async function acquireLocalBatchHolds(
             await Promise.all(held.map(target =>
                 postJson(fetchImpl, `${target.baseUrl}/api/local-engines/calls/batch-hold/release`, target.token, { id }).catch(() => {})));
         })();
+        return releaseFlight;
+    };
+}
+
+export async function acquireLocalBatchHolds(
+    aiConfig: unknown,
+    holdId: string,
+    models: Iterable<string>,
+    fetchImpl: typeof fetch = fetch,
+    refreshMs = HOLD_REFRESH_MS,
+): Promise<() => Promise<void>> {
+    const id = String(holdId || "").trim();
+    const targets = id ? localBatchHoldTargets(aiConfig, models) : [];
+    if (!targets.length) return async () => {};
+    const releases = await Promise.all(targets.map(target => acquireLocalBatchHoldForTarget(target, id, fetchImpl, refreshMs)));
+    let releaseFlight: Promise<void> | undefined;
+    return () => {
+        if (releaseFlight) return releaseFlight;
+        releaseFlight = Promise.all(releases.map(release => release())).then(() => {});
         return releaseFlight;
     };
 }

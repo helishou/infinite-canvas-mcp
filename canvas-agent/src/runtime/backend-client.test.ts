@@ -199,3 +199,28 @@ test("episode search uses the shared paginated URL with a literal Chinese keywor
     assert.deepEqual((await client.searchDramaEpisodes("极乐圣地·四手局 & 别名", 2, 4, "drama")).matches, []);
   });
 });
+test("h3-run 提交与预检都带手工保存输入标志，其他操作原样透传", async () => {
+  const seen: Array<{ path: string; command: Record<string, unknown> }> = [];
+  const h3 = { mode: "video", operation: "h3-run", projectId: "project-1", nodeId: "h3-1", segmentId: "clip-1" };
+  await withFetch(async (_input, init) => {
+    const url = new URL(String(_input));
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    seen.push({ path: url.pathname, command: (body.command ?? body) as Record<string, unknown> });
+    return Response.json({ ok: true, task: { id: "task-1" }, planHash: "h".repeat(64), clips: [] });
+  }, async () => {
+    await client.canvasRunGeneration({ ...h3 } as never);
+    await client.previewH3Generation({ ...h3 } as never);
+    await client.canvasRunGenerationBatch({ command: { ...h3 } as never, targets: [{ nodeId: "h3-1", segmentId: "clip-1" }] });
+    await client.canvasRunGeneration({ mode: "video", operation: "h3-run", projectId: "project-1", nodeId: "h3-1", manualSavedInput: true } as never);
+  });
+  assert.deepEqual(seen.map((row) => row.command.manualSavedInput), [true, true, true, true], "四个 h3-run 入口都带同一标志");
+  assert.deepEqual(seen.map((row) => row.path), ["/canvas/generation", "/canvas/generation/h3-preview", "/canvas/generation/batch", "/canvas/generation"]);
+  await withFetch(async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    assert.equal("manualSavedInput" in body, false, "非 h3-run 不塞字段");
+    return Response.json({ ok: true, task: { id: "task-2" } });
+  }, async () => {
+    await client.canvasRunGeneration({ mode: "image", operation: "image-generate", projectId: "project-1" } as never);
+  });
+});
+

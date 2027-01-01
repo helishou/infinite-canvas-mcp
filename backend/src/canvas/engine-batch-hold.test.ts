@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { acquireLocalBatchHolds, localBatchHoldTargets } from "./engine-batch-hold.js";
+import { acquireLocalBatchHoldForTarget, acquireLocalBatchHolds, localBatchHoldTargets } from "./engine-batch-hold.js";
 
 const aiConfig = {
     channels: [
@@ -32,6 +32,26 @@ test("acquireLocalBatchHolds registers hold once and releases exactly once", asy
     await release();
     await release();
     assert.equal(calls.length, 2, "重复释放只发送一次释放请求");
+    assert.equal(calls[1].url, "http://127.0.0.1:8300/api/local-engines/calls/batch-hold/release");
+});
+
+test("acquireLocalBatchHoldForTarget holds one explicit loopback gateway and ignores remote targets", async () => {
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchImpl = (async (url: unknown, init?: RequestInit) => {
+        calls.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+        return new Response("{}", { status: 200 });
+    }) as typeof fetch;
+    const remoteRelease = await acquireLocalBatchHoldForTarget({ baseUrl: "https://remote.example.com" }, "tela-continuation-trim-1", fetchImpl);
+    await remoteRelease();
+    assert.equal(calls.length, 0, "远端网关不接收内部持有接口");
+
+    const release = await acquireLocalBatchHoldForTarget({ baseUrl: "http://127.0.0.1:8300" }, "tela-continuation-trim-1", fetchImpl);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://127.0.0.1:8300/api/local-engines/calls/batch-hold");
+    assert.equal(calls[0].body.id, "tela-continuation-trim-1");
+    await release();
+    await release();
+    assert.equal(calls.length, 2);
     assert.equal(calls[1].url, "http://127.0.0.1:8300/api/local-engines/calls/batch-hold/release");
 });
 
