@@ -229,6 +229,51 @@ test("folder Studio append and insert are stable, preserve originals and survive
     assert.deepEqual((await post("/open",{directory:root})).data.project.episodes,["new","first"]);
 });
 
+test("folder Studio batch creates stable linked chapters in one publication, refuses stale originals, and resumes interruption",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-batch-create-")),root=path.join(tmp,"show");
+    t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));initFolderProject(root,{id:"batch",title:"Fixture"});
+    const put=(file:string,text:string)=>{const dest=path.join(root,file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,text);};
+    const a="story/chapters/000001-a.md",b="story/chapters/000002-b.md",c="story/chapters/000004-c.md",ignored="story/notes.md";
+    const originals={[a]:"# 第一章\n第一章原文",[b]:"# 第二章\n第二章原文",[c]:"第四章原文",[ignored]:"不属于章节"};
+    for(const [file,text] of Object.entries(originals))put(file,text);
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"});
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const post=async(route:string,body:unknown,token="test")=>{const r=await fetch(url+route,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
+    const opened=await post("/open",{directory:root});assert.equal(opened.status,200);
+    const route="/"+opened.data.sessionId+"/episodes/batch-create";
+    const hash=(file:string)=>opened.data.files.find((r:any)=>r.file===file).sha256;
+    const request={expectedManifestHash:hash("project.json"),chapters:{[a]:hash(a),[b]:hash(b),[c]:hash(c)},perEpisode:2};
+    assert.equal((await post(route,request,"bad")).status,403);
+    assert.equal((await post(route,{...request,chapters:{[a]:hash(a)}})).status,409);
+    put(b,"外部变化");assert.equal((await post(route,request)).status,409);put(b,originals[b]);
+    put("story/chapters/000003-d.md","额外章节");assert.equal((await post(route,request)).status,409);
+    fs.unlinkSync(path.join(root,"story/chapters/000003-d.md"));
+    assert.deepEqual(fs.readdirSync(path.join(root,"episodes")),[]);
+    // Interrupt after staging every episode: no partial episode may be visible.
+    const rename=fs.renameSync.bind(fs);
+    const hook=t.mock.method(fs,"renameSync",(from:fs.PathLike,to:fs.PathLike)=>{
+        if(String(to)===path.join(root,"project.json"))throw Error("Injected batch publication failure");
+        rename(from,to);
+    });
+    try{assert.equal((await post(route,request)).status,400);}finally{hook.mock.restore();}
+    assert.deepEqual((await post("/open",{directory:root})).data.project.episodes,[]);
+    const staged=fs.readdirSync(path.join(root,"episodes"));assert.equal(staged.length,2);
+    const created=await post(route,request);assert.equal(created.status,200,JSON.stringify(created.data));
+    const {episodeIds,writes}=created.data.receipt;assert.equal(writes,1);assert.equal(episodeIds.length,2);
+    assert.deepEqual(new Set(episodeIds),new Set(staged));
+    const [one,two]=episodeIds.map((id:string)=>created.data.episodes[id]);
+    assert.deepEqual(one.sourceChapterFiles.map((row:any)=>row.file),[a,b]);assert.deepEqual(two.sourceChapterFiles.map((row:any)=>row.file),[c]);
+    assert.deepEqual([one.title,two.title],["第一章 等 2 章","第 4 章"]);
+    for(const episode of [one,two]){assert.equal(episode.script,"");assert.deepEqual(episode.selections,{});}
+    for(const [file,text] of Object.entries(originals))assert.equal(fs.readFileSync(path.join(root,file),"utf8"),text);
+    assert.equal(created.data.mediaSubmitted,false);
+    assert.equal((await post(route,request)).data.receipt.writes,0);
+    assert.equal((await post(route,{...request,perEpisode:1})).status,409);
+    assert.equal((await post(route,{...request,expectedManifestHash:created.data.files.find((row:any)=>row.file==="project.json").sha256})).status,400);
+    assert.deepEqual((await post("/open",{directory:root})).data.project.episodes,episodeIds);
+});
+
 test("source chapter edit checks exact episode ownership and merges no unrelated writes",async t=>{
     const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-original-edit-")),root=path.join(tmp,"show");
     t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));initFolderProject(root,{id:"source",title:"Fixture"});

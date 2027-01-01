@@ -38,6 +38,8 @@ export type FolderHistory={selectionHash:string;selectionVersion?:string;attempt
 const route=(sessionId:string,action:string)=>base+"/"+encodeURIComponent(sessionId)+"/"+action;
 export type FolderEpisodeCreate={episodeId:string;expectedManifestHash:string;title:string;sourceFormat:"novel"|"script"|"storyboard";sourceText:string;anchor?:{episodeId:string;position:"before"|"after"}};
 export const createFolderEpisode=(sessionId:string,input:FolderEpisodeCreate)=>request<FolderSnapshot&{receipt:{episodeId:string;episodeNumber:number;writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"episodes/create"),input);
+export type FolderEpisodeBatchCreate={expectedManifestHash:string;chapters:Record<string,string>;perEpisode:number};
+export const batchCreateFolderEpisodes=(sessionId:string,input:FolderEpisodeBatchCreate)=>request<FolderSnapshot&{receipt:{created:number;writes:number;episodeIds:string[];mediaSubmitted:false}}>("POST",route(sessionId,"episodes/batch-create"),input);
 export type FolderEpisodeMembership={episodeId:string;expectedManifestHash:string;action:"retire"|"restore";confirmText?:string};
 export const changeFolderEpisodeMembership=(sessionId:string,input:FolderEpisodeMembership)=>request<FolderSnapshot&{receipt:{episodeId:string;action:"retire"|"restore";writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"episodes/membership"),input);
 export const folderModels=(sessionId:string)=>request<{models:{id:string;name:string}[]}>("GET",route(sessionId,"models"));

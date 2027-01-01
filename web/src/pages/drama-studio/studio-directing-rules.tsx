@@ -139,13 +139,13 @@ function RuleEditor({dramaId,episodeId,folder,onSaved}:Props) {
             <div className="text-xs text-muted-foreground">{hasRules(basis.rules)?"已登记正式规则":"本范围未登记正式规则"} · {scope==="episode"?"留空沿用剧目/系统规则":"留空沿用系统规则"}</div>
             <fieldset disabled={saving} className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                 {fields.map(([key,label,options])=><label key={key} className="grid gap-1 text-xs">{label}
-                    <select className={inputClass} value={draft[key]??""} onChange={e=>change(key,(e.target.value||undefined) as DirectingRules[typeof key])}>
+                    <select aria-label={label} className={inputClass} value={draft[key]??""} onChange={e=>change(key,(e.target.value||undefined) as DirectingRules[typeof key])}>
                         <option value="">未单独设置</option>{options.map(([value,name])=><option value={value} key={value}>{name}</option>)}
                     </select>
                     <span className="text-muted-foreground">{effective&&`生效来源：${sourceLabel[effective.sources[key]]}`}</span>
                 </label>)}
                 {numbers.map(([key,label,min,max])=><label key={key} className="grid gap-1 text-xs">{label}
-                    <input type="number" className={inputClass} min={min} max={max} step={1} placeholder="未单独设置" value={draft[key]??""}
+                    <input aria-label={label} type="number" className={inputClass} min={min} max={max} step={1} placeholder="未单独设置" value={draft[key]??""}
                         onChange={e=>change(key,e.target.value===""?undefined:Number(e.target.value))}/>
                 </label>)}
                 <div className="grid gap-1 text-xs">

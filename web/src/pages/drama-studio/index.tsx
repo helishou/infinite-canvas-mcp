@@ -3407,7 +3407,7 @@ function DramaStudioInner() {
                             <button
                                 type="button"
                                 onClick={handleBatchCreateEpisodes}
-                                disabled={busy === "add"}
+                                disabled={busy === "add" || (source.kind === "folder" && !folderSnapshot)}
                                 title="读取剧目原文，按章节一次性建好全部集"
                                 className="flex h-9 w-full items-center justify-center gap-1 rounded-md border border-primary/40 bg-primary/5 px-2 text-[11px] text-primary transition hover:bg-primary/10 disabled:opacity-60"
                             >

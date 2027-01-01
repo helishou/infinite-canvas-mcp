@@ -11,7 +11,7 @@ import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, folderIdSchema, folderIdPathRegExp, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
-import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode, changeFolderEpisodeMembership } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode, batchCreateFolderEpisodes, changeFolderEpisodeMembership } from "@basketikun/canvas-agent/drama/folder-transactions";
 import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingRestore,applyFolderMissingRestore} from "@basketikun/canvas-agent/drama/folder-edit-history";
 import {listFolderQualityReviews,recordFolderQualityReview} from "@basketikun/canvas-agent/drama/folder-quality-review";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
@@ -220,6 +220,14 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 sourceText:z.string(),anchor:z.object({episodeId:folderIdSchema,position:z.enum(["before","after"])}).strict().optional(),
             }).strict().parse(req.body);
             const receipt=createFolderEpisode(s.root,s.projectId,input);
+            res.json({ok:true,...snapshot(s,load(s)),receipt});
+        }catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/episodes/batch-create",(req,res)=>{
+        try{
+            const s=sessionOf(req),input=z.object({expectedManifestHash:z.string().regex(/^[a-f0-9]{64}$/),
+                chapters:z.record(z.string(),z.string().regex(/^[a-f0-9]{64}$/)),perEpisode:z.number().int().min(1).max(12)}).strict().parse(req.body);
+            const receipt=batchCreateFolderEpisodes(s.root,s.projectId,input);
             res.json({ok:true,...snapshot(s,load(s)),receipt});
         }catch(error){handle(res,error);}
     });

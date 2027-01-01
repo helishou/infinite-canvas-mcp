@@ -2928,6 +2928,19 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         setEditPrompt(prompt);
         setPromptBaseline(prompt);
     }, [panelSnapshot.target, promptBaseline, editPrompt, savingPrompt]);
+    // File refinement may commit a new formal prompt without a database
+    // canvas revision. Follow the exact current file while the editor is
+    // clean; retain a competing draft and display the same conflict UI.
+    const formalFolderPrompt = editingSegmentId ? speechEpisode?.prompts[editingSegmentId] : undefined;
+    useLayoutEffect(() => {
+        if (formalFolderPrompt === undefined || !editingSegmentId || !draftReady || savingPrompt || formalFolderPrompt === promptBaseline) return;
+        if (editPrompt === promptBaseline || editPrompt === formalFolderPrompt) {
+            studioPromptDrafts.confirm(draftKey(editingSegmentId), formalFolderPrompt);
+            setEditPrompt(formalFolderPrompt); setPromptBaseline(formalFolderPrompt); setPromptConflict(null);
+        } else if (promptConflict?.current !== formalFolderPrompt) {
+            setPromptConflict(new StudioPromptConflict(formalFolderPrompt));
+        }
+    }, [formalFolderPrompt, editingSegmentId, draftReady, savingPrompt, promptBaseline, editPrompt, promptConflict, promptDraftOwner]);
     // A late preview must not overwrite a newer raw copy, draft or another Clip's clipboard.
     const pendingCopy = useRef<AbortController | null>(null);
     const [submissionDetailOpen,setSubmissionDetailOpen]=useState(false);
@@ -5192,7 +5205,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                         </span>
                         {/* 影策 segment-dialog 头部动作：精修镜头下拉 + 上一段/下一段，和关闭按钮同一行。 */}
                         <span className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                            {speechProject.kind === "folder" && editingSegmentId ? <FolderClipRefinement key={JSON.stringify([ep.id,editingSegmentId])} episodeId={ep.id} clipId={editingSegmentId} disabled={savingPrompt||promptDirty||speechProject.folder.loading||!!speechProject.folder.error||!!speechProject.folder.conflict} onAdopted={()=>{setVersionReload(n=>n+1);onChanged?.();}}/> : <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
+                            {speechProject.kind === "folder" && editingSegmentId ? <FolderClipRefinement key={JSON.stringify([ep.id,editingSegmentId])} episodeId={ep.id} clipId={editingSegmentId} disabled={!draftReady||savingPrompt||promptDirty||!!promptConflict||speechProject.folder.loading||!!speechProject.folder.error||!!speechProject.folder.conflict} onAdopted={()=>{setVersionReload(n=>n+1);onChanged?.();}}/> : <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
                                 style={{ fontSize: 13 }} className="flex h-[34px] items-center gap-[6px] rounded-[8px] border border-border px-2 text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-seg-refine>
                                 <Wand2 className="size-4" /> 精修镜头
                             </button>}
@@ -6012,15 +6025,15 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                                                 <Eye className="size-3" /> 预览
                                                             </button>
                                                         ) : null}
-                                                        {!v.previewOnlyReason && v.storageKey && (v.canvasKept ? !v.current : v.version !== null) ? (
+                                                        {!v.previewOnlyReason && v.storageKey && ((v.canvasKept || v.folderSha256) ? !v.current : v.version !== null) ? (
                                                             <Popconfirm
                                                                 title={`把 V${v.version ?? "?"} 设为本段当前视频？`}
-                                                                description={v.canvasKept ? "此版本只留存了视频，提示词和分镜保持不变。" : "恢复此版本保存的提示词和分镜。旧记录可能不完整，不会重新生成或删除其他版本。"}
+                                                                description={v.folderSha256 ? "切换正式选片，保留当前提示词和分镜；不会重新生成。" : v.canvasKept ? "此版本只留存了视频，提示词和分镜保持不变。" : "恢复此版本保存的提示词和分镜。旧记录可能不完整，不会重新生成或删除其他版本。"}
                                                                 okText="设为当前"
                                                                 cancelText="取消"
                                                                 onConfirm={() => void handleSetCurrentVersion(v)}
                                                             >
-                                                                <button type="button" disabled={Boolean(settingVersionId) || savingPrompt || promptDirty} title={promptDirty ? "请先保存提示词" : "切换视频并恢复该版本保存的提示词和分镜"} className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition hover:border-foreground/25 hover:bg-foreground/5 disabled:opacity-50" data-studio-version-set-current>
+                                                                <button type="button" disabled={Boolean(settingVersionId) || savingPrompt || promptDirty} title={promptDirty ? "请先保存提示词" : v.folderSha256 ? "仅切换正式选片，保留当前创作稿" : "切换视频并恢复该版本保存的提示词和分镜"} className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition hover:border-foreground/25 hover:bg-foreground/5 disabled:opacity-50" data-studio-version-set-current>
                                                                     {settingVersionId === v.id ? "设置中…" : v.current ? "恢复该版编辑" : "设为当前"}
                                                                 </button>
                                                             </Popconfirm>

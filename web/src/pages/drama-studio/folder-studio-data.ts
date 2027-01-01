@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake,createFolderEpisode,changeFolderEpisodeMembership } from "@/services/folder-project-api";
+import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake,createFolderEpisode,batchCreateFolderEpisodes,changeFolderEpisodeMembership } from "@/services/folder-project-api";
 import { BackendApiError } from "@/services/backend-api";
 import type { StudioSegmentVersion, EpisodeSourcePayload } from "./use-studio-data";
 import type { StudioProjectProvider } from "./studio-project-source";
@@ -74,6 +74,25 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         return {id:next.receipt.episodeId,episodeNumber:next.receipt.episodeNumber};
     };
 
+    const pendingBatch=useRef<{key:string;request:import("@/services/folder-project-api").FolderEpisodeBatchCreate}|null>(null);
+    const batchCreateEpisodes=async()=>{
+        if(!snapshot)throw Error("文件工程尚未打开");
+        const manifest=snapshot.files.find(row=>row.file==="project.json");
+        if(!manifest)throw Error("工程清单缺失");
+        const key=JSON.stringify([snapshot.directory,snapshot.project.id]);
+        if(pendingBatch.current?.key!==key){
+            const chapters=Object.fromEntries(snapshot.files.filter(row=>/^story\/chapters\/[0-9]+[^/]*\.md$/.test(row.file)&&row.text.trim()).map(row=>[row.file,row.sha256]));
+            if(!Object.keys(chapters).length)throw Error("没有章节原文，请在工程的 story/chapters 下保存按章编号的 Markdown 文件");
+            pendingBatch.current={key,request:{expectedManifestHash:manifest.sha256,chapters,perEpisode:1}};
+        }
+        try{
+            const next=await batchCreateFolderEpisodes(snapshot.sessionId,pendingBatch.current.request);
+            folder.acceptSnapshot(next);pendingBatch.current=null;return next.receipt.created;
+        }catch(error){
+            if(error instanceof BackendApiError&&error.status===409&&error.details.code==="FOLDER_EDIT_CONFLICT"){pendingBatch.current=null;await folder.refresh();}
+            throw error;
+        }
+    };
     return {
         dramaId: snapshot?.project.id ?? null,
         episodeId: currentEpisodeId,
@@ -94,7 +113,7 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         error: folder.error ? new Error(folder.error) : null,
         connected: true,
         refreshAll: folder.refresh,
-        addEpisode: (title?:string,source?:EpisodeSourcePayload)=>createEpisode(title,source), batchCreateEpisodes: unsupported("批量建集"),
+        addEpisode: (title?:string,source?:EpisodeSourcePayload)=>createEpisode(title,source), batchCreateEpisodes,
         insertEpisode: async (atNo:number,position:"before"|"after",title?:string,_synopsis?:string,source?:EpisodeSourcePayload)=>{
             const anchor=episodes.find(row=>row.no===atNo);
             if(!anchor)throw Error("插入位置已变化，请刷新");

@@ -176,6 +176,26 @@ try{
         assert.equal(JSON.parse(fs.readFileSync(path.join(root,"episodes",newId,"episode.json"),"utf8")).sourceText,"追加后的正式原文");
         assert.equal((await (await fetch(api+"/fixture-count")).json()).sent,1);
         console.log("PASS Studio cross-shot edit, episode append, retire and restore");
+        // A brand new project with numbered original chapters uses the same
+        // original Studio batch-create action. No copied database episode IDs.
+        const blank=path.join(tmp,"blank-project");
+        initFolderProject(blank,{id:"blank",title:"新工程"});
+        fs.mkdirSync(path.join(blank,"story","chapters"));
+        const chapters=["000001-a.md","000002-b.md"];
+        for(const [i,name] of chapters.entries())fs.writeFileSync(path.join(blank,"story","chapters",name),"# 原文"+(i+1)+"\n原文正文"+(i+1));
+        await page.goto(origin+"/tests/studio-refresh.html?source=folder&dir="+encodeURIComponent(blank));
+        await page.getByRole("button",{name:"按原文批量建集",exact:true}).click();
+        await page.getByRole("button",{name:"添加第 3 集",exact:true}).first().waitFor();
+        const batchIds=JSON.parse(fs.readFileSync(path.join(blank,"project.json"),"utf8")).episodes;
+        assert.equal(batchIds.length,2);
+        for(const [i,id] of batchIds.entries()){
+            const ep=JSON.parse(fs.readFileSync(path.join(blank,"episodes",id,"episode.json"),"utf8"));
+            assert.deepEqual(ep.sourceChapterFiles.map(row=>row.file),["story/chapters/"+chapters[i]]);
+            assert.equal(fs.readFileSync(path.join(blank,"episodes",id,"script.md"),"utf8"),"");
+        }
+        assert.equal((await (await fetch(api+"/fixture-count")).json()).sent,1);
+        console.log("PASS Studio atomic batch-create from independent original chapters");
+
     }catch(e){console.log(errors, (await page.locator("body").innerText()).slice(-900));throw e;}
     }else{
     const url=origin+"/tests/folder-project.html?theme="+(process.argv.includes("--dark")?"dark":"light");

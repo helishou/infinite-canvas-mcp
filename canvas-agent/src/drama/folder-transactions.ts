@@ -4,7 +4,7 @@ import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
 import {folderAssetRelativePath,folderEpisodeSchema,folderProjectSchema,hashFolderFile, readFolderProject, resolveFolderPath, type FolderProject} from "./folder-project.js";
 import {folderIdPathRegExp,isFolderId} from "./folder-id.js";
-import {EPISODE_SOURCE_CHARS} from "./chapter-episodes.js";
+import {EPISODE_SOURCE_CHARS,MAX_CHAPTERS_PER_EPISODE,groupChaptersIntoEpisodes,episodeTitleForGroup} from "./chapter-episodes.js";
 import {recordFolderEditSnapshot,listFolderEditSnapshots} from "./folder-edit-history.js";
 import {canonicalProduction} from "./production-canonical.js";
 
@@ -419,6 +419,34 @@ export type FolderEpisodeCreateRequest={
     anchor?:{episodeId:string;position:"before"|"after"};
 };
 
+function stageFolderEpisode(root:string,episodeId:string,files:Record<string,string>) {
+    const episodesDir=path.join(path.resolve(root),"episodes");
+    const dirStat=fs.lstatSync(episodesDir);
+    if(!dirStat.isDirectory()||dirStat.isSymbolicLink())throw Error("Unsafe episode directory");
+    const dest=path.join(episodesDir,episodeId);
+    const sameName=fs.readdirSync(episodesDir).find(name=>name.toLowerCase()===episodeId.toLowerCase());
+    if(sameName&&sameName!==episodeId)throw new FolderEditConflict(["episodes/"+episodeId]);
+    if(!sameName){
+        // An incomplete stage is never part of the active manifest.
+        const stage=fs.mkdtempSync(path.join(episodesDir,".episode-stage-"));
+        for(const [name,value] of Object.entries(files)){
+            const fd=fs.openSync(path.join(stage,name),"wx",0o600);
+            try{fs.writeFileSync(fd,value,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+        }
+        fs.mkdirSync(path.join(stage,"scenes"));fs.mkdirSync(path.join(stage,"prompts"));fsyncDirectory(stage);
+        if(fs.lstatSync(dest,{throwIfNoEntry:false}))throw new FolderEditConflict(["episodes/"+episodeId]);
+        fs.renameSync(stage,dest);fsyncDirectory(episodesDir);
+    }
+    // A prior interrupted publication can only be resumed with the exact
+    // authored bytes and request identity; never overwrite retired IDs.
+    const stat=fs.lstatSync(dest);
+    if(!stat.isDirectory()||stat.isSymbolicLink()||
+        Object.entries(files).some(([name,value])=>hashFolderFile(root,"episodes/"+episodeId+"/"+name)!==sha(value))||
+        ["scenes","prompts"].some(name=>{const dir=path.join(dest,name),entry=fs.lstatSync(dir,{throwIfNoEntry:false});return !entry||!entry.isDirectory()||entry.isSymbolicLink()||fs.readdirSync(dir).length>0;})||
+        fs.readdirSync(dest).some(name=>!Object.hasOwn(files,name)&&!["scenes","prompts"].includes(name)))
+        throw new FolderEditConflict(["episodes/"+episodeId]);
+}
+
 /** Stage only the new episode; publishing the project manifest is the sole
  * visibility boundary. The stable request ID permits exact replay after an
  * interrupted publish without accessing or changing any existing episode. */
@@ -451,31 +479,7 @@ export function createFolderEpisode(root:string,expectedProjectId:string,request
         const at=index+(anchor?.position==="after"?1:0);
         order.splice(at,0,episodeId);
         const next=encode(folderProjectSchema.parse({...JSON.parse(before.sourceFiles!["project.json"]),episodes:order}));
-        const episodesDir=path.join(path.resolve(root),"episodes");
-        const dirStat=fs.lstatSync(episodesDir);
-        if(!dirStat.isDirectory()||dirStat.isSymbolicLink())throw Error("Unsafe episode directory");
-        const dest=path.join(episodesDir,episodeId);
-        const sameName=fs.readdirSync(episodesDir).find(name=>name.toLowerCase()===episodeId.toLowerCase());
-        if(sameName&&sameName!==episodeId)throw new FolderEditConflict(["episodes/"+episodeId]);
-        if(!sameName){
-            // An incomplete stage is never part of the active manifest.
-            const stage=fs.mkdtempSync(path.join(episodesDir,".episode-stage-"));
-            for(const [name,value] of Object.entries(files)){
-                const fd=fs.openSync(path.join(stage,name),"wx",0o600);
-                try{fs.writeFileSync(fd,value,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
-            }
-            fs.mkdirSync(path.join(stage,"scenes"));fs.mkdirSync(path.join(stage,"prompts"));fsyncDirectory(stage);
-            if(fs.lstatSync(dest,{throwIfNoEntry:false}))throw new FolderEditConflict(["episodes/"+episodeId]);
-            fs.renameSync(stage,dest);fsyncDirectory(episodesDir);
-        }
-        // A prior interrupted publication can only be resumed with the exact
-        // authored bytes and request identity; never overwrite retired IDs.
-        const stat=fs.lstatSync(dest);
-        if(!stat.isDirectory()||stat.isSymbolicLink()||
-            Object.entries(files).some(([name,value])=>hashFolderFile(root,"episodes/"+episodeId+"/"+name)!==sha(value))||
-            ["scenes","prompts"].some(name=>{const dir=path.join(dest,name),entry=fs.lstatSync(dir,{throwIfNoEntry:false});return !entry||!entry.isDirectory()||entry.isSymbolicLink()||fs.readdirSync(dir).length>0;})||
-            fs.readdirSync(dest).some(name=>!Object.hasOwn(files,name)&&!["scenes","prompts"].includes(name)))
-            throw new FolderEditConflict(["episodes/"+episodeId]);
+        stageFolderEpisode(root,episodeId,files);
         if(listFolderEditSnapshots(root).some(row=>row.operationId===operationId&&row.kind==="after"))
             throw new FolderEditConflict(["episodes/"+episodeId]);
         const prospective=readFolderProject(root,{includeSourceFiles:true,textOverrides:{"project.json":next}});
@@ -485,6 +489,75 @@ export function createFolderEpisode(root:string,expectedProjectId:string,request
         const final=readFolderProject(root,{includeSourceFiles:true});
         recordFolderEditSnapshot(root,final,{kind:"after",operationId});
         return {episodeId,episodeNumber:at+1,writes:1,mediaSubmitted:false as const};
+    });
+}
+
+export type FolderEpisodeBatchCreateRequest={expectedManifestHash:string;chapters:Record<string,string>;perEpisode:number};
+
+/** The Studio's empty-project "build episodes by original" action uses the
+ * existing grouping rule and a single manifest publication. Original Markdown
+ * stays authoritative and every episode records stable source chapter paths.
+ * No model call or video task is involved. */
+export function batchCreateFolderEpisodes(root:string,expectedProjectId:string,request:FolderEpisodeBatchCreateRequest){
+    const {expectedManifestHash,chapters,perEpisode}=request;
+    if(!hex(expectedManifestHash)||!Number.isInteger(perEpisode)||perEpisode<1||perEpisode>MAX_CHAPTERS_PER_EPISODE||
+        Object.entries(chapters).some(([name,hash])=>!/^story\/chapters\/[0-9]+[^/]*\.md$/.test(name)||!safeRelative(name)||!hex(hash)))
+        throw Error("Invalid batch chapter basis");
+    const operationId=sha(canonicalProduction([expectedProjectId,request]));
+    const encode=(v:unknown)=>JSON.stringify(v,null,2)+"\n";
+    return withFolderLock(root,operationId,()=>{
+        if(pendingFolderJournals(root).length)throw Error("An unfinished folder transaction exists");
+        const before=readFolderProject(root,{includeSourceFiles:true});
+        if(before.project.id!==expectedProjectId)throw Error("Project identity changed");
+        const history=listFolderEditSnapshots(root).filter(row=>row.operationId===operationId);
+        // The original batch may have been published before the HTTP reply.
+        // The identity marker survives later independent source edits.
+        const created=before.project.episodes.filter(id=>before.episodes[id].creationOperationId===operationId);
+        if(created.length){
+            const prior=history.find(row=>row.kind==="before");
+            if(!prior)throw Error("Batch episode creation receipt is missing");
+            const expected=Object.keys(chapters).sort();
+            const actual=created.flatMap(id=>before.episodes[id].sourceChapterFiles?.map(row=>row.file)??[]).sort();
+            if(canonicalProduction(expected)!==canonicalProduction(actual))throw new FolderEditConflict(["project.json"]);
+            if(!history.some(row=>row.kind==="after"))recordFolderEditSnapshot(root,before,{kind:"after",operationId});
+            return {created:created.length,writes:0,episodeIds:created,mediaSubmitted:false as const};
+        }
+        if(history.some(row=>row.kind==="after")||before.inputHashes["project.json"]!==expectedManifestHash)throw new FolderEditConflict(["project.json"]);
+        // The only current Studio entry is the empty-project action. Do not
+        // treat a partially built or retired project as a fresh book.
+        if(before.project.episodes.length||before.project.retiredEpisodes?.length||before.project.legacyMigration)throw Error("Batch creation requires an empty native project; existing, retired or migrated episodes are preserved");
+        const sources=Object.entries(before.sourceFiles!).filter(([file,text])=>/^story\/chapters\/[0-9]+[^/]*\.md$/.test(file)&&text.trim());
+        const live=Object.fromEntries(sources.map(([file])=>[file,before.inputHashes[file]]));
+        if(canonicalProduction(live)!==canonicalProduction(chapters))throw new FolderEditConflict([...new Set([...Object.keys(live),...Object.keys(chapters)])].filter(file=>live[file]!==chapters[file]));
+        if(!sources.length)throw Error("没有章节原文，请先在 story/chapters 下保存按章编号的 Markdown 文件");
+        const rows=sources.map(([file,text])=>{
+            const no=Number(/^story\/chapters\/([0-9]+)/.exec(file)![1]);
+            if(!Number.isSafeInteger(no)||no<=0)throw Error("Invalid chapter number: "+file);
+            const title=text.match(/^#{1,6}\s+([^\r\n]+)\s*$/m)?.[1].trim()||`第 ${no} 章`;
+            return {file,no,title,sourceFormat:"novel" as const,chars:Array.from(text).filter(c=>!/\s/.test(c)).length};
+        }).sort((a,b)=>a.no-b.no);
+        const grouping=groupChaptersIntoEpisodes(rows.map(row=>({position:row.no-1,title:row.title,chars:row.chars})),perEpisode);
+        if(grouping.oversized.length)throw Error(grouping.diagnostics.join("；"));
+        const byNumber=new Map(rows.map(row=>[row.no,row]));
+        const plans=grouping.groups.map(group=>{
+            const sourceChapterFiles=group.chapterPositions.map(position=>{const {chars,...binding}=byNumber.get(position+1)!;return binding;});
+            const episodeId="episode-"+sha(canonicalProduction([operationId,sourceChapterFiles.map(row=>row.file)])).slice(0,32);
+            const manifest=folderEpisodeSchema.parse({id:episodeId,title:episodeTitleForGroup(group),scenes:[],sourceChapterFiles,creationOperationId:operationId});
+            return {episodeId,files:{"episode.json":encode(manifest),"script.md":"","selections.json":"{}\n"}};
+        });
+        if(new Set(plans.map(row=>row.episodeId)).size!==plans.length)throw Error("Duplicate episode identity");
+        for(const plan of plans)stageFolderEpisode(root,plan.episodeId,plan.files);
+        const episodeIds=plans.map(row=>row.episodeId);
+        const next=encode(folderProjectSchema.parse({...JSON.parse(before.sourceFiles!["project.json"]),episodes:episodeIds}));
+        const prospective=readFolderProject(root,{includeSourceFiles:true,textOverrides:{"project.json":next}});
+        if(prospective.project.episodes.length!==episodeIds.length||episodeIds.some(id=>!prospective.episodes[id]))throw Error("Batch episode staging invalid");
+        const refreshed=Object.fromEntries(Object.entries(prospective.sourceFiles!).filter(([file,text])=>/^story\/chapters\/[0-9]+[^/]*\.md$/.test(file)&&text.trim()).map(([file])=>[file,prospective.inputHashes[file]]));
+        const changed=[...new Set([...Object.keys(chapters),...Object.keys(refreshed)])].filter(file=>chapters[file]!==refreshed[file]);
+        if(changed.length)throw new FolderEditConflict(changed);
+        recordFolderEditSnapshot(root,before,{kind:"before",operationId});
+        replaceFolderSource(root,{path:"project.json",beforeSha256:expectedManifestHash,after:next});
+        recordFolderEditSnapshot(root,readFolderProject(root,{includeSourceFiles:true}),{kind:"after",operationId});
+        return {created:episodeIds.length,writes:1,episodeIds,mediaSubmitted:false as const};
     });
 }
 

@@ -49,6 +49,11 @@ app.use((req:any,res:any,next:any)=>{res.setHeader("Access-Control-Allow-Origin"
 const [{BackendDatabase},{createStores},{FolderProductionOrchestrator},{folderClipInput,folderExecutionHash},{folderSelectionVersion}]=await Promise.all([
  import("../backend/src/db.js"),import("../backend/src/stores/index.js"),import("../backend/src/server/folder-orchestrator.js"),import("@basketikun/canvas-agent/drama/folder-execution"),import("@basketikun/canvas-agent/drama/folder-transactions")]);
 const db=new BackendDatabase(path.join(temp,"production.sqlite"));
+const stores=createStores(db);
+const execution=refine?new (await import("../backend/src/server/folder-execution-service.js")).FolderExecutionService(stores,{
+ start:async()=>{throw Error("Refinement fixture must never admit generation");}
+} as never):undefined;
+if(refine)stores.settings.set("ai.config",{channels:[{id:"fixture",kind:"api",apiFormat:"openai",baseUrl:"http://127.0.0.1:1",models:[{name:"video",capability:"video"},{name:"alternate",capability:"video"}]}]});
 const orchestrator=new FolderProductionOrchestrator(createStores(db),{
  scope:(p:any)=>folderExecutionHash([p.root,p.project.id]),history:()=>({attempts:[],takes:[]}),
  previewFrozen:async(p:any,target:any)=>({input:{clip:folderClipInput(p,target.episodeId,target.clipId),workflowRevision:"v1:"+"a".repeat(64),routeHash:"b".repeat(64)},selectionVersion:folderSelectionVersion(p,target.episodeId,target.clipId)}),
@@ -69,9 +74,8 @@ app.post("/folder-projects/:sessionId/batch-run",(req:any,res:any)=>{
  submitted.push(req.body);res.json({rows:req.body.requests.map((r:any)=>({...r,result:{attempt:{taskId:r.clipId},status:"queued"}}))});
 });
 }
-registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,orchestrator,refine?createStores(db):undefined);
+registerFolderProjectRoutes(app,{token:"test"},execution,undefined,undefined,orchestrator,refine?stores:undefined);
 if(refine){
- const stores=createStores(db);
  const {BackendEventBus}=await import("../backend/src/events.js"),events=new BackendEventBus();
  const {createLogger}=await import("../backend/src/logger.js");
  (await import("../backend/src/server/canvas-project-http-routes.js")).registerCanvasProjectHttpRoutes(app,{stores,db,events,logger:createLogger("fixture"),getSelectionRealtime:()=>undefined});
@@ -92,6 +96,8 @@ try{
  if(refine){
     const {checkRefinement}=await import("./check-folder-refinement.mts");
     await checkRefinement(page,web,root,db);
+    const {checkClipRefinement}=await import("./check-folder-refinement.mts");
+    await checkClipRefinement(page,web,root,stores);
  }else{
  await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(root)+"&episodeId=ep&workspace=shots",{waitUntil:"domcontentloaded"});
  await page.getByRole("button",{name:"在画布中打开本集"}).waitFor({timeout:90000});
