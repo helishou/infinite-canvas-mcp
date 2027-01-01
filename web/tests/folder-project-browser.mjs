@@ -148,7 +148,7 @@ try{
         const created=JSON.parse(fs.readFileSync(path.join(root,"episodes",newId,"episode.json"),"utf8"));
         assert.equal(created.sourceText,"新集原文");
         assert.equal(created.sourceFormat,"script");
-        await page.locator('[data-studio-workspace="script"]').click();
+        await page.locator('[data-studio-workspace="story"]').click();
         await page.locator("[data-studio-chapter-edit-open]").click();
         const sourceEdit=page.getByRole("dialog",{name:"按章编辑原文"});
         await sourceEdit.getByRole("textbox",{name:"第 2 章正文"}).fill("追加后的正式原文");

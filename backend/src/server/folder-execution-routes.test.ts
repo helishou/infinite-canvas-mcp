@@ -59,6 +59,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     };
     const action=(name:string,body?:unknown)=>call("/"+session+"/"+name,body);
     const history=()=>action("history?episodeId=ep&clipId=c");
+    const queue=async()=>{const result=await action("queue");assert.equal(result.status,200,JSON.stringify(result.data));return result.data.tasks;};
     const plan=()=>action("preview",{...target,model,size:"864x480"});
     await setup();
     assert.equal((await action("models")).data.models[0].id,model);
@@ -92,11 +93,13 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     allowExecution=false;assert.equal((await plan()).status,400);allowExecution=true;
     hold=true;const run=await action("run",initial);assert.equal(run.status,201,JSON.stringify(run.data));const taskId=run.data.attempt.taskId;
     const replay=await action("run",initial);assert.equal(replay.data.attempt.taskId,taskId);
+    const live=(await queue()).find((r:any)=>r.taskId===taskId);assert.ok(["queued","running"].includes(live.state));assert.equal(live.clipId,"c");assert.equal(live.episodeId,"ep");assert.equal(live.attemptId,initial.attemptId);
+    assert.equal((await queue()).length,1);
     assert.equal((await action("run",{...initial,attemptId:randomUUID()})).status,400);
     assert.equal((await action("capture",{...target,attemptId:initial.attemptId})).status,400);
     hold=false;
     for(let i=0;i<200&&stores.tasks.get(taskId)?.status!=="succeeded";i++){if(stores.tasks.get(taskId)?.status==="failed")throw Error(stores.tasks.get(taskId)?.error||"failed");await new Promise(r=>setTimeout(r,30));}
-    assert.equal(stores.tasks.get(taskId)?.status,"succeeded",JSON.stringify(stores.tasks.get(taskId)));assert.equal(requests.length,1);assert.equal(requests[0].prompt,"<Picture 1> walks.");assert.equal(requests[0].model,"fixed");
+    assert.equal(stores.tasks.get(taskId)?.status,"succeeded",JSON.stringify(stores.tasks.get(taskId)));assert.equal(requests.length,1);assert.equal((await queue()).find((r:any)=>r.taskId===taskId).state,"capturing");assert.equal(requests[0].prompt,"<Picture 1> walks.");assert.equal(requests[0].model,"fixed");
     assert.equal(requests[0].expected_workflow_revision,revision);assert.equal(requests[0].executionOnly??requests[0].execution_only,true);
     assert.ok(JSON.stringify(requests[0]).includes(PNG.toString("base64")));
     assert.equal(stores.projects.list().length,0);
@@ -141,6 +144,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.throws(()=>dispatcher.retry(stores.tasks.get(taskId)!),/original folder/);
     // A copied folder with the same episode and clip IDs cannot claim the original task.
     const copy=path.join(tmp,"copy");fs.cpSync(root,copy,{recursive:true});const copied=await call("/open",{directory:copy});
+    const isolatedQueue=await call("/"+copied.data.sessionId+"/queue");assert.deepEqual(isolatedQueue.data.tasks,[]);
     const copiedHistory=await call("/"+copied.data.sessionId+"/history?episodeId=ep&clipId=c");assert.equal(copiedHistory.data.takes.find((x:any)=>x.id===take.id).verified,false);
     assert.equal((await call("/"+copied.data.sessionId+"/run",initial)).status,400);assert.equal(requests.length,1);
     // Crash between journal publication and task creation: unchanged input
@@ -153,6 +157,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal((await action("run",r1)).status,400);
     const registered=(await otherHistory()).data.attempts[0];
     assert.equal(registered.status,"registered");assert.equal(registered.canCloseUnsubmitted,true);
+    assert.equal((await queue()).find((r:any)=>r.taskId===registered.taskId).state,"registered");
     assert.equal(stores.tasks.get(registered.taskId),null);assert.equal(requests.length,1);
     await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
     failBeforeAdmission=false;
@@ -188,6 +193,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     for(let i=0;i<200&&stores.tasks.get(pendingId)?.status!=="failed";i++)await new Promise(r=>setTimeout(r,30));
     assert.equal(stores.tasks.get(pendingId)?.status,"failed");assert.equal(requests.length,4);
     const pending=await history();assert.equal(pending.data.attempts.find((x:any)=>x.taskId===pendingId).pending,true);
+    assert.equal((await queue()).find((r:any)=>r.taskId===pendingId).state,"reconciling");
     assert.equal((await action("run",{...second,attemptId:randomUUID()})).status,400);
     assert.equal((await action("run",second)).data.attempt.taskId,pendingId);
     await action("reclaim",{...target,attemptId:second.attemptId});

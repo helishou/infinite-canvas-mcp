@@ -3191,6 +3191,20 @@ export class BackendDatabase {
         if(!row||(["taskId","root","projectId","episodeId","clipId","attemptId","scope","inputHash","selectionVersion"] as const).some(key=>row[key]!==input[key]))throw Error("Folder capture intent already has different identity or selection policy");
         return row;
     }
+    /** A compact queue projection; filter by exact original scope before joins. */
+    listFolderCaptureIntents(scope:string) {
+        return this.db.prepare(`SELECT c.task_id,c.root,c.project_id,c.episode_id,c.clip_id,c.attempt_id,c.input_hash,c.state,c.reason,
+            a.scope admission_scope,a.attempt_id admission_attempt_id,a.input_hash admission_input_hash,a.state admission_state,
+            t.kind task_kind,t.status task_status,t.model,t.progress,t.error,t.updated_at task_updated_at,h.terminal_status pruned_status
+            FROM folder_capture_intents c
+            LEFT JOIN folder_execution_admissions a ON a.task_id=c.task_id
+            LEFT JOIN tasks t ON t.id=c.task_id LEFT JOIN task_history_tombstones h ON h.task_id=c.task_id
+            WHERE c.scope=? ORDER BY c.updated_at DESC,c.task_id`).all(scope).map(row=>({
+                taskId:String(row.task_id),root:String(row.root),projectId:String(row.project_id),episodeId:String(row.episode_id),clipId:String(row.clip_id),attemptId:String(row.attempt_id),inputHash:String(row.input_hash),
+                state:String(row.state),reason:row.reason?String(row.reason):undefined,admissionScope:row.admission_scope,admissionAttemptId:row.admission_attempt_id,admissionInputHash:row.admission_input_hash,admissionState:row.admission_state,
+                taskKind:row.task_kind,taskStatus:row.task_status?String(row.task_status):undefined,model:row.model?String(row.model):undefined,progress:Number(row.progress??0),error:row.error?String(row.error):undefined,updatedAt:row.task_updated_at?String(row.task_updated_at):undefined,prunedStatus:row.pruned_status
+            }));
+    }
     listFolderCapturePending(limit:number) {
         return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
             JOIN tasks t ON t.id=c.task_id

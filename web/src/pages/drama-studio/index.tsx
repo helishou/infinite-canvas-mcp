@@ -3248,7 +3248,6 @@ function DramaStudioInner() {
                         clipId={folderRun.clipId} hasDraft={false} selected={!!folderSnapshot.episodes[folderRun.episodeId]?.selections[folderRun.clipId]}
                         accept={source.folder.acceptSnapshot} enabled={!source.folder.loading && !source.folder.error && !source.folder.conflict}/>
                 </Modal>}
-            {source.kind === "folder" && folderSnapshot && <FolderProductionPanel key={folderSnapshot.sessionId} snapshot={folderSnapshot} blocked={!!source.folder.error||source.folder.loading} />}
             {/* The original Studio stays mounted while the folder canvas is open. */}
             {source.kind === "folder" && folderCanvas && <FolderCanvasView key={JSON.stringify([source.folder.directory, folderCanvas.episodeId])} episodeId={folderCanvas.episodeId} focus={folderCanvas.focus} closeRequest={folderCanvasCloseRequest} onClose={() => setFolderCanvas(null)} />}
             {/* 主体两栏 */}
@@ -3956,6 +3955,12 @@ function DramaStudioInner() {
 
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
+            {source.kind === "folder" ? (folderSnapshot && <FolderProductionPanel key={folderSnapshot.sessionId} snapshot={folderSnapshot}
+                blocked={!!source.folder.error||source.folder.loading||!!source.folder.conflict} onInspect={row=>{
+                    if(!folderSnapshot.episodes[row.episodeId])return;
+                    openEpisodeWorkspace(row.episodeId,"shots");
+                    setFolderRun({sessionId:folderSnapshot.sessionId,episodeId:row.episodeId,clipId:row.clipId});
+                }}/>) : (
             <div className="studio-queue-bar relative shrink-0 border-t border-border bg-card" data-studio-queue-bar data-open={queueOpen} data-short={shortQueue}>
                 <div className="studio-queue-anchor" data-studio-short-queue={shortQueue || undefined}>{queueToggle}</div>
                 <div id="studio-queue-content" data-expanded={queueOpen}>
@@ -4093,7 +4098,7 @@ function DramaStudioInner() {
                         })()}
                     </div>
                 </div>
-            </div>
+            </div>)}
 
             {/* #2 导出剪映草稿预检：真预检 API 的三分类清单 + 跳过勾选 */}
             <Modal

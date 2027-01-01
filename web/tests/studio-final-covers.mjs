@@ -81,7 +81,7 @@ export async function checkFinalCovers(page, origin, theme) {
     assert.equal(await final.locator('[data-studio-thumb-index]').count(), 44);
     await page.waitForFunction(() => document.querySelector('[data-studio-thumb-index="0"] img')?.naturalWidth > 0);
     await row(2).getByText("暂无画面").waitFor();
-    await page.waitForFunction(() => document.querySelector("[data-studio-player] video")?.readyState >= 2);
+    await page.waitForFunction(() => document.querySelector("[data-studio-player] video[data-studio-video]")?.readyState >= 2);
     assert.equal(await final.locator("video").count(), 1);
     assert.equal(await final.locator("[data-studio-segment-resolution-probe]").count(), 0);
     const finalVideoSources = [...new Set(reads.slice(finalReadStart)
@@ -97,7 +97,12 @@ export async function checkFinalCovers(page, origin, theme) {
     const initial = reads.filter(r => r.kind === "poster").length;
     assert.ok(initial < 45);
     await final.locator("[data-studio-preview-row]").nth(1).press("Enter");
-    await page.waitForFunction(() => (document.querySelector("[data-studio-player] video")?.currentTime ?? 0) > 0.2);
+    try {
+        await page.waitForFunction(() => (document.querySelector("[data-studio-player] video[data-studio-video]")?.currentTime ?? 0) > 0.2);
+    } catch (error) {
+        console.error("Final seek diagnostics",await page.locator("[data-studio-player]").evaluate(el=>Array.from(el.querySelectorAll("video")).map(v=>({src:v.getAttribute("src"),active:v.dataset.studioVideo,time:v.currentTime,duration:v.duration,ready:v.readyState,paused:v.paused,seekable:Array.from({length:v.seekable.length},(_,i)=>[v.seekable.start(i),v.seekable.end(i)])}))));
+        throw error;
+    }
     const follow = final.locator("[data-studio-preview-follow]");
     const list = final.locator("[data-studio-preview-list]");
     const checkAligned = () => page.waitForFunction(() => {
@@ -118,10 +123,10 @@ export async function checkFinalCovers(page, origin, theme) {
     assert.match(await follow.innerText(), /跟随播放 开/, "the follow button must not turn itself off when the playhead is far away");
     await checkAligned();
     assert.equal(await follow.getAttribute("aria-pressed"), "true");
-    const video = final.locator("video");
+    const video = final.locator("video[data-studio-video]");
     await video.evaluate(el => { el.currentTime = 12; });
     await page.waitForFunction(() => {
-        const video = document.querySelector("[data-studio-player] video");
+        const video = document.querySelector("[data-studio-player] video[data-studio-video]");
         const index = document.querySelector('[data-studio-preview-row][data-active="true"] [data-studio-thumb-index]');
         return !video?.seeking && Math.abs(video?.currentTime - 12) < 0.1 && Number(index?.dataset.studioThumbIndex) > 20;
     }, null, { timeout: 8_000 });
@@ -135,6 +140,7 @@ export async function checkFinalCovers(page, origin, theme) {
     await follow.getByText("跟随播放 开").waitFor();
     await row(43).scrollIntoViewIfNeeded();
     await page.waitForFunction(() => document.querySelector('[data-studio-thumb-index="43"] img')?.naturalWidth > 0);
-    assert.equal(await final.locator("video").count(), 1);
+    assert.equal(await final.locator("video[data-studio-video]").count(), 1);
+    assert.ok(await final.locator("video").count()<=2);
     console.log(theme, { shots: 44, initialPosterRequests: initial, uniqueVideoSources: finalVideoSources.length, seek: "pass", lazyScroll: "pass", follow: "pass" });
 }

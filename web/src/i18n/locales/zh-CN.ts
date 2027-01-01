@@ -441,6 +441,10 @@ export default {
         changed: "正式图片已变化，请重新打开画布核对。",
     },
     folderProject: {
+        queue_all: "全部",
+        queue_active: "进行中",
+        queue_failed: "需处理",
+        queueEmpty: "暂无生产任务",
         "productionTitle": "后台生产",
         "productionProgress": "生产进度",
         "productionOpen": "整集生产",

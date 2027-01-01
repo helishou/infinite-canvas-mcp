@@ -94,6 +94,9 @@ export type FolderProductionState="pending"|"waiting-tailframe"|"submitting"|"ru
 export type FolderProductionStatus={planId:string;state:"running"|"paused"|"cancelled"|"finished";rows:Array<FolderProductionTarget&{ordinal:number;attemptId:string;taskId?:string;state:FolderProductionState;reason?:string}>;counts:Record<string,number>};
 export const folderProductionPreview=(sessionId:string,input:{targets:FolderTarget[];model?:string;size?:string;skipCurrentSelected:boolean})=>request<{plan:FolderReviewedProductionPlan}>("POST",route(sessionId,"production/preview"),input);
 export const folderProductionStart=(sessionId:string,plan:FolderReviewedProductionPlan)=>request<FolderProductionStatus>("POST",route(sessionId,"production/start"),plan);
+export type FolderQueueTask={episodeId:string;clipId:string;attemptId:string;taskId:string;state:string;reason?:string;model?:string;progress:number;updatedAt?:string};
+export type FolderQueueSnapshot={tasks:FolderQueueTask[];runs:FolderProductionStatus[]};
+export const folderQueue=(sessionId:string,signal?:AbortSignal)=>request<FolderQueueSnapshot>("GET",route(sessionId,"queue"),undefined,{signal});
 export const folderProductionStatus=(sessionId:string,signal?:AbortSignal)=>request<{runs:FolderProductionStatus[]}>("GET",route(sessionId,"production/status"),undefined,{signal});
 export const folderProductionControl=(sessionId:string,planId:string,action:"pause"|"resume"|"cancel")=>request<FolderProductionStatus>("POST",route(sessionId,"production/control"),{planId,action});
 

@@ -440,6 +440,10 @@ export default {
         changed: "The current image changed. Reopen the canvas to review it.",
     },
     folderProject: {
+        queue_all: "All",
+        queue_active: "Active",
+        queue_failed: "Needs attention",
+        queueEmpty: "No production tasks",
         "productionTitle": "Background production",
         "productionProgress": "Production progress",
         "productionOpen": "Produce episodes",

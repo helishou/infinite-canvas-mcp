@@ -81,7 +81,14 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const proxy=createStableBackendProxy({port:0,targetPort:(server.address() as any).port,listenHost:"0.0.0.0",folderLocalProof:proxyProof});
     await once(proxy.server,"listening");proxy.setBackendReady(true);t.after(()=>proxy.close());
     const url="http://127.0.0.1:"+proxy.server.address().port;
-    const call=async(action:string,body:unknown,token="test")=>{const r=await fetch(url+"/folder-projects/migration/"+action,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
+    const call=async(action:string,body:unknown,token="test")=>{
+        try{
+            // Each fixture request has its own connection. On Windows a busy
+            // synchronous migration can outlive a pooled keep-alive socket.
+            const r=await fetch(url+"/folder-projects/migration/"+action,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json",connection:"close"},body:JSON.stringify(body)});
+            return {status:r.status,data:await r.json()};
+        }catch(error){throw new Error(`Migration fixture ${action} transport failed`,{cause:error});}
+    };
     const sourceRequest={dramaId:"show",episodeIds:["ep"]};
     // A valid credential alone never turns a remote or forwarded request into local.
     const rejected=async(headers:Record<string,string>,base=url)=>{

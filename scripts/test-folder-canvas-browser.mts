@@ -250,6 +250,12 @@ try{
  await prodDialog.getByRole("button",{name:"暂停生产"}).waitFor();
  const status=await (await fetch(endpoint+"/folder-projects/production/status?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root})})).json();
  assert.equal(status.runs.length,1);assert.equal(status.runs[0].rows.length,2);
+ await prodDialog.getByRole("button",{name:"关闭"}).click();await prodDialog.waitFor({state:"hidden"});
+ await productionPanel.locator('[data-studio-queue-toggle]').click();
+ await productionPanel.locator('[data-studio-queue-row]').first().waitFor();
+ assert.equal(await productionPanel.locator('[data-studio-queue-row]').count(),2);
+ assert.equal((await productionPanel.locator('[data-studio-queue-count="waiting"] b').innerText()).trim(),"2");
+ assert.equal(await page.locator('[data-studio-queue-bar]').count(),1);
  const planId=status.runs[0].planId;
  fs.unlinkSync(path.join(root,"episodes/ep/prompts/c2.md"));
  const cancellation=await (await fetch(endpoint+"/folder-projects/production/control?token=test",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({directory:root,planId,action:"cancel"})})).json();

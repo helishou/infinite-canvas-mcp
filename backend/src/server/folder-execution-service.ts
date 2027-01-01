@@ -63,6 +63,34 @@ export class FolderExecutionService {
     }
     scope(p:Pick<FolderProject,"root"|"project">){return this.scopeOf(p);}
     private scopeOf(p:Pick<FolderProject,"root"|"project">){return folderExecutionHash([this.instanceId,p.root,p.project.id]);}
+    /** No story compilation, archive hashing or engine calls: read the local
+     * durable admission/capture records and actual task status. Full evidence
+     * is read only when a user opens one Clip's execution history. */
+    queue(project:Pick<FolderProject,"root"|"project">){
+        const scope=this.scopeOf(project);
+        return this.stores.tasks.listFolderCaptureIntents(scope).filter(row=>row.root===project.root&&row.projectId===project.project.id).map(row=>{
+            const exact=row.taskId===taskIdOf(scope,row.attemptId)&&row.admissionScope===scope&&row.admissionAttemptId===row.attemptId&&row.admissionInputHash===row.inputHash&&(!row.taskStatus||row.taskKind==="canvas-video");
+            let state="reconciling",reason=row.reason;
+            if(!exact)reason="Original task identity is not verified";
+            else if(row.taskStatus){
+                reason=row.error??row.reason;
+                if(row.taskStatus==="queued"||row.taskStatus==="running")state=row.taskStatus;
+                else if(row.taskStatus==="awaiting_confirmation")state="reconciling";
+                else if(row.taskStatus==="succeeded")state=["captured","selected","selection-skipped"].includes(row.state)?(row.state==="selection-skipped"?"selection-skipped":"completed"):row.state==="blocked"?"reconciling":"capturing";
+                else {
+                    // Terminal observations may still have an unknown upstream
+                    // receipt. Read exact task/events only for these exceptions.
+                    const task=this.stores.tasks.get(row.taskId);
+                    if(task&&!(videoSubmissionNeedsReconciliation(task,this.stores.tasks.events(task.id))||archivedVideoReceipt(task)))state=row.taskStatus;
+                }
+            }else if(row.admissionState==="closed"&&!row.prunedStatus)state="cancelled";
+            else if(row.prunedStatus==="succeeded"&&["captured","selected","selection-skipped"].includes(row.state))state=row.state==="selection-skipped"?"selection-skipped":"completed";
+            else if(!row.prunedStatus&&row.admissionState==="reserved"){state="registered";reason="Original attempt registered; resume or close the same receipt";}
+            else reason="Original admitted task is unavailable; reconcile the receipt";
+            return {episodeId:row.episodeId,clipId:row.clipId,attemptId:row.attemptId,taskId:row.taskId,state,reason,model:exact?row.model:undefined,progress:exact?row.progress:0,updatedAt:exact?row.updatedAt:undefined};
+        });
+    }
+
     models(){
         const config=this.stores.settings.get("ai.config");
         return configuredModelCatalog(config,{capability:"video"}).filter(m=>resolveVideoEngineTarget(config,m.id)&&!resolveModelScript(config,m.id));

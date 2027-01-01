@@ -19,6 +19,7 @@ export function createTaskStore(db: BackendDatabase): Stores["tasks"] {
         folderCaptureIntent: id=>db.folderCaptureIntent(id),
         reserveFolderCaptureIntent: input=>db.reserveFolderCaptureIntent(input),
         listFolderCapturePending: limit=>db.listFolderCapturePending(limit),
+        listFolderCaptureIntents: scope=>db.listFolderCaptureIntents(scope),
         settleFolderCaptureIntent: (...args)=>db.settleFolderCaptureIntent(...args),
         folderAdmission: id=>db.folderAdmission(id),
         reserveFolderAdmission: (...args)=>db.reserveFolderAdmission(...args),

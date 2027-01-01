@@ -318,6 +318,17 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             res.json({ok:true,effective,...auditFolderRhythm(p,episodeId,{settings:effective.settings,targetEpisodeSeconds:effective.rules.episodeSeconds})});
         }catch(error){handle(res,error);}
     });
+    // One read for the bottom queue, even while a creative file is invalid.
+    if(execution||production)app.get(base+"/:sessionId/queue",(req,res)=>{
+        try{
+            const s=sessionOf(req),root=directory(s.root),project=folderProjectSchema.parse(JSON.parse(fs.readFileSync(resolveFolderPath(root,"project.json"),"utf8")));
+            if(project.id!==s.projectId)throw Error("Project identity changed; reopen explicitly");
+            const identity={root,project};
+            const tasks=execution?.queue(identity)??[];
+            const result=production?.status(identity);
+            res.json({ok:true,tasks,runs:result&&"runs" in result?result.runs:[]});
+        }catch(error){handle(res,error);}
+    });
     if(production){
         const productionId=z.string().regex(/^[a-f0-9]{64}$/);
         // Status and cancellation must remain usable while an authoring file
