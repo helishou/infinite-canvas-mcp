@@ -121,3 +121,24 @@ test("saved per-Clip size drives mixed episode plans and is part of frozen creat
     assert.throws(()=>verifyFolderProductionPlanCurrent(readFolderProject(f.root),plan),/basis changed/);
     assert.deepEqual(previewFolderProductionPlan(f.root,{...request,size:"960x544"}).targets.map(r=>r.size),["960x544","960x544","960x544"]);
 });
+
+
+test("project and episode video size defaults apply only where no Clip override exists",t=>{
+    const f=fixture(t,["e","e2"],3),scene="episodes/e/scenes/sc.json",episode="episodes/e/episode.json";
+    const manifest=JSON.parse(f.read("project.json")),ep=JSON.parse(f.read(episode)),doc=JSON.parse(f.read(scene));
+    doc.clips[0].videoSize="864x480";
+    f.write(scene,json(doc));f.write(episode,json({...ep,defaults:{videoSize:"1280x704"}}));
+    f.write("project.json",json({...manifest,videoSize:"480x864"}));
+    const req={episodeIds:["e","e2"],model:"model"};
+    const plan=previewFolderProductionPlan(f.root,req);
+    assert.deepEqual(plan.targets.map(r=>r.size),["864x480","1280x704","1280x704","480x864","480x864","480x864"]);
+    const current=readFolderProject(f.root);
+    assert.equal(folderClipInput(current,"e2","c0").savedVideoSize,"480x864");
+    assert.equal(folderClipInput(current,"e","c0").savedVideoSize,"864x480");
+    f.write("project.json",json({...manifest,videoSize:"704x1280"}));
+    assert.throws(()=>verifyFolderProductionPlanCurrent(readFolderProject(f.root),plan),/basis changed/);
+    const changed=previewFolderProductionPlan(f.root,req);
+    assert.deepEqual(changed.targets.map(r=>r.size),["864x480","1280x704","1280x704","704x1280","704x1280","704x1280"]);
+    assert.equal(changed.targets[0].creativeInputHash,plan.targets[0].creativeInputHash);
+    assert.notEqual(changed.targets[3].creativeInputHash,plan.targets[3].creativeInputHash);
+});

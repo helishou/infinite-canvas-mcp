@@ -11,13 +11,14 @@ const virtualPromptPath = folderIdPathRegExp("episodes\\/{id}\\/prompts\\/{id}\\
 const relativeFile = z.string().refine(value => value.split("/").every(portablePart), "Expected a portable relative path");
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const title = z.string().min(1);
+const videoSize=z.string().regex(/^[1-9]\d*x[1-9]\d*$/);
 const castSchema = z.record(identifier, z.object({lookId:identifier}).passthrough());
 const assetRef = z.object({assetId:identifier,lookId:identifier.optional()}).passthrough();
 const lookSchema = z.object({
     portrait:relativeFile.optional(),fullbody:relativeFile.optional(),main:relativeFile.optional(),
     description:z.string().optional(),
 }).passthrough();
-export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier),retiredEpisodes:z.array(z.object({id:identifier,title,position:z.number().int().nonnegative(),operationId:digest,retiredAt:z.string()}).strict()).optional(),episodeMembershipReceipts:z.record(identifier,z.object({action:z.enum(["retire","restore"]),operationId:digest}).strict()).optional(),videoModel:z.string().trim().min(1).optional(),directingRules:directingRulesSchema.optional()}).passthrough();
+export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier),retiredEpisodes:z.array(z.object({id:identifier,title,position:z.number().int().nonnegative(),operationId:digest,retiredAt:z.string()}).strict()).optional(),episodeMembershipReceipts:z.record(identifier,z.object({action:z.enum(["retire","restore"]),operationId:digest}).strict()).optional(),videoModel:z.string().trim().min(1).optional(),videoSize:videoSize.optional(),directingRules:directingRulesSchema.optional()}).passthrough();
 export const folderAssetSchema = z.object({
     id:identifier,name:title,kind:z.enum(["character","scene","prop"]),defaultLook:identifier,
     looks:z.record(identifier,lookSchema),
@@ -33,7 +34,7 @@ export const folderShotSchema = z.object({
 // `lookId` is only needed when one asset contributes several Pictures with the
 // same purpose to the same shots (two archived looks of one character).
 const pictureOrderSlot=z.object({assetId:identifier,purpose:z.enum(["identity","body","environment","prop"]),shotIds:z.array(identifier).min(1),lookId:identifier.optional()}).strict();
-export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoSize:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
+export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoSize:videoSize.optional(),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
 export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();
@@ -48,7 +49,7 @@ export const folderEpisodeSchema = z.object({
     directingRules:directingRulesSchema.optional(),
     boundaries:z.array(folderBoundarySchema).optional(),
     fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),
-    defaults:z.object({cast:castSchema.optional(),videoModel:z.string().trim().min(1).optional()}).passthrough().optional(),
+    defaults:z.object({cast:castSchema.optional(),videoModel:z.string().trim().min(1).optional(),videoSize:videoSize.optional()}).passthrough().optional(),
 }).passthrough();
 export const folderSelectionsSchema = z.record(identifier,z.object({file:relativeFile,sha256:digest.optional(),takeId:z.string().uuid().optional()}).passthrough());
 export type FolderProjectManifest = z.infer<typeof folderProjectSchema>;
@@ -83,7 +84,7 @@ export function folderSavedVideoSize(project:FolderProject,episodeId:string,clip
     const ep=project.episodes[episodeId];
     const clip=ep&&ep.scenes.flatMap(id=>ep.sceneRecords[id].clips).find(row=>row.id===clipId);
     if(!clip)throw Error("Unknown folder Clip: "+episodeId+"/"+clipId);
-    return clip.videoSize;
+    return clip.videoSize??ep.defaults?.videoSize??project.project.videoSize;
 }
 export type FolderIssue = {code:string;path:string;message:string};
 export class FolderValidationError extends Error {

@@ -272,6 +272,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             if(input.file==="project.json"){
                 const manifest=folderProjectSchema.parse(JSON.parse(merged));
                 if(manifest.id!==s.projectId)throw Error("Project identity is immutable in an open session");
+                if(manifest.videoModel!==p.project.videoModel&&manifest.videoModel&&execution&&!execution.models().some(m=>m.id===manifest.videoModel))throw Error("请选择已配置的固定视频工作流");
                 if(JSON.stringify([...manifest.episodes].sort())!==JSON.stringify([...p.project.episodes].sort())||JSON.stringify(manifest.retiredEpisodes??[])!==JSON.stringify(p.project.retiredEpisodes??[])||JSON.stringify(manifest.episodeMembershipReceipts??{})!==JSON.stringify(p.project.episodeMembershipReceipts??{}))throw Error("Use the explicit episode membership action");
             }
             if(/\/selections\.json$/.test(input.file)){
@@ -497,7 +498,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     // ordered resolved Picture slots, formal shots, incoming edge,
                     // FPS and authored text. Cache only this advisory result.
                     const scoped=clips.get(clipId),row=rows.get(clipId),cacheKey=episodeId+"/"+clipId;
-                    const basis=folderExecutionHash([scoped,ep.prompts[clipId],ep.fps_num,ep.fps_den,ep.boundaries?.filter(b=>b.to===clipId),row]);
+                    const basis=folderExecutionHash([scoped,ep.prompts[clipId],ep.fps_num,ep.fps_den,ep.boundaries?.filter(b=>b.to===clipId),scoped?.clip.videoSize??ep.defaults?.videoSize??p.project.videoSize,row]);
                     let compiled=s.cachedClipBasis.get(cacheKey);
                     if(compiled?.basis!==basis){
                         compiledClips++;

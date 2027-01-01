@@ -31,6 +31,8 @@ exports/
 {"formatVersion":1,"id":"show","title":"My show","episodes":["01-opening"]}
 ```
 
+Optional project defaults `videoModel` (registered fixed workflow ID) and `videoSize` (exact `WIDTHxHEIGHT` pixels) are editable in Studio → Settings. Explicit Clip values override episode `defaults`, which override project defaults. Clearing the project value follows the engine default. The effective saved size enters the frozen Clip basis; changing it invalidates only inheriting Clips, without replacing selected videos or editing prompts. Request-level overrides remain explicit.
+
 `assets/characters/hero/asset.json`:
 ```json
 {"id":"hero","name":"Hero","kind":"character","defaultLook":"day","looks":{"day":{"portrait":"day.png"},"night":{"portrait":"night.png"}}}

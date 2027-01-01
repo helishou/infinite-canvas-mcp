@@ -41,7 +41,8 @@ export function folderClipInput(project:FolderProject,episodeId:string,clipId:st
     });
     const shots=clip.shotIds.map(s=>scene.shots.find(row=>row.id===s)!);
     const incoming=ep.boundaries?.filter(b=>b.to===clipId);
-    return clipInputSchema.parse({episodeId,clipId,sceneId:scene.id,sourcePrompt:ep.prompts[clipId],compiledPrompt:compiled.compiledPrompt,...(ep.fps_num!==undefined||ep.fps_den!==undefined?{subtitleFps:[ep.fps_num??24,ep.fps_den??1]}:{}),shots,...(incoming?.length===1?{incomingBoundary:incoming[0]}:{}),seconds:shots.reduce((sum,s)=>sum+s.duration,0),...(clip.videoSize?{savedVideoSize:clip.videoSize}:{}),references:compiled.references,warnings:compiled.warnings});
+    const savedSize=clip.videoSize??ep.defaults?.videoSize??project.project.videoSize;
+    return clipInputSchema.parse({episodeId,clipId,sceneId:scene.id,sourcePrompt:ep.prompts[clipId],compiledPrompt:compiled.compiledPrompt,...(ep.fps_num!==undefined||ep.fps_den!==undefined?{subtitleFps:[ep.fps_num??24,ep.fps_den??1]}:{}),shots,...(incoming?.length===1?{incomingBoundary:incoming[0]}:{}),seconds:shots.reduce((sum,s)=>sum+s.duration,0),...(savedSize?{savedVideoSize:savedSize}:{}),references:compiled.references,warnings:compiled.warnings});
 }
 
 function historyDir(root:string,episodeId:string,clipId:string,create=false){

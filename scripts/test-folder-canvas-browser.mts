@@ -132,6 +132,17 @@ try{
  const initialPrompt=fs.readFileSync(path.join(root,"episodes/ep/prompts/c1.md"),"utf8");
  const initialSelection=fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8");
  await page.getByRole("button",{name:"设置",exact:true}).click();
+ const defaults=page.locator("[data-folder-production-settings]");await defaults.waitFor();
+ await defaults.getByRole("combobox",{name:"默认视频模型"}).click();
+ await page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content").filter({hasText:"Fixture model"}).click();
+ await defaults.getByLabel("默认视频尺寸").fill("864x480");
+ await defaults.getByRole("button",{name:"保存设置"}).click();
+ await page.getByText("剧目视频默认设置已保存").waitFor();
+ const written=JSON.parse(fs.readFileSync(path.join(root,"project.json"),"utf8"));
+ assert.equal(written.videoModel,"fixture-fixed");assert.equal(written.videoSize,"864x480");
+ await page.reload();await defaults.waitFor();
+ assert.equal(await defaults.getByLabel("默认视频尺寸").inputValue(),"864x480");
+ await defaults.getByText("Fixture model",{exact:true}).waitFor();
  const directorRules=page.locator("[data-studio-directing-rules]");await directorRules.waitFor();
  await directorRules.getByLabel("镜头节奏").selectOption("standard");
  await directorRules.getByRole("button",{name:"保存正式规则"}).click();

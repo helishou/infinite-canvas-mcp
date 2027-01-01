@@ -77,6 +77,24 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const reopened=await call("/open",{directory:root});
     assert.equal(reopened.data.episodes.ep.sceneRecords.sc.clips[1].videoModel,alternate);
     assert.equal((await saveModels(["other"],null,{other:alternate})).status,200);
+    // The ordinary folder save endpoint is shared by offline authoring and Studio.
+    const manifestRow=reopened.data.files.find((f:any)=>f.file==="project.json");
+    const initialManifest=JSON.parse(manifestRow.text);
+    const saveDefault=(value:any)=>action("save",{file:"project.json",baseline:manifestRow.text,baselineHash:manifestRow.sha256,text:JSON.stringify(value,null,2)+"\n"});
+    assert.equal((await saveDefault({...initialManifest,videoModel:"not-configured"})).status,400);
+    const savedDefaults=await saveDefault({...initialManifest,videoModel:alternate,videoSize:"480x864"});
+    assert.equal(savedDefaults.status,200,JSON.stringify(savedDefaults.data));
+    assert.equal((await action("preview",{episodeId:"ep",clipId:"other"})).data.input.model,alternate);
+    assert.equal((await action("preview",{episodeId:"ep",clipId:"other"})).data.input.size,"480x864");
+    assert.equal((await action("preview",target)).data.input.size,"864x480");
+    assert.equal((await action("preview",target)).data.input.model,model);
+    const batchWithDefaults=await action("batch-preview",{episodeId:"ep",clipIds:["c","other"]});
+    assert.deepEqual(batchWithDefaults.data.plan.requests.map((row:any)=>[row.model,row.size]),[[model,"864x480"],[alternate,"480x864"]]);
+    assert.equal((await saveDefault({...initialManifest,videoModel:model})).status,409);
+    const newManifest=savedDefaults.data.files.find((f:any)=>f.file==="project.json");
+    assert.equal((await action("save",{file:"project.json",baseline:newManifest.text,baselineHash:newManifest.sha256,text:manifestRow.text})).status,200);
+    assert.equal(requests.length,0);
+
     assert.equal((await action("segment-video-models?episodeId=ep")).data.models.other,model);
     const inherited=await action("preview",target);
     assert.equal(inherited.data.input.size,"864x480");

@@ -1,6 +1,7 @@
 import { FolderAssets } from "./folder-assets";
 import { FolderExecutionPanel } from "../folder-project/execution-panel";
 import {StudioDirectingRules} from "./studio-directing-rules";
+import {FolderProductionSettings} from "./folder-production-settings";
 import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
 import {FolderProductionPanel} from "@/pages/folder-project/production-panel";
 import {folderInboxItems,folderEpisodeQueueStatuses,folderCurrentQueue} from "./folder-studio-queue";
@@ -3964,9 +3965,11 @@ function DramaStudioInner() {
                             bulkRetryableCount={bulkRetryableCount}
                             onOpenSegment={(item) => source.kind==="folder"?openFolderTask(item.episodeId,item.segmentId):void openStudioSegment(item, "inbox")}
                         />
+                    ) : source.kind==="folder" ? (
+                        <FolderProductionSettings folder={source.folder} episodeId={current?.id??null}/>
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
-                            formalRules={<StudioDirectingRules dramaId={dramaId} episodeId={current?.id??null} folder={source.kind==="folder"?source.folder:undefined} onSaved={refreshAll}/>}
+                            formalRules={<StudioDirectingRules dramaId={dramaId} episodeId={current?.id??null} onSaved={refreshAll}/>}
                             editWork={query.get("studioSection") === "work"}
                             dramaId={dramaId}
                             settings={studioSettings}

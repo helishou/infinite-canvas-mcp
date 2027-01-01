@@ -80,6 +80,16 @@ test("392 selected clips: repeated polling hashes and compiles changed sources o
         scene.shots[99].duration=6;put("episodes/ep/scenes/sc.json",scene);sourceReads=0;
         const shotChanged=await poll();assert.equal(shotChanged.diagnostics.compiledClips,1);
         assert.equal(sourceReads,1);assert.equal(shotChanged.outdated["clip-100"],true);
+        // A project default is part of each inheriting Clip's frozen input,
+        // but a per-Clip explicit override is unaffected by changing it.
+        (scene.clips[0] as typeof scene.clips[number] & {videoSize?:string}).videoSize="864x480";
+        put("episodes/ep/scenes/sc.json",scene);
+        await poll();
+        put("project.json",{formatVersion:1,id:"pressure",title:"Pressure",episodes:["ep"],videoSize:"480x864"});
+        const defaultsChanged=await poll();
+        assert.equal(defaultsChanged.diagnostics.compiledClips,391);
+        assert.equal(Object.keys(defaultsChanged.outdated).length,392);
+        assert.equal((await poll()).diagnostics.compiledClips,0);
         t.diagnostic("392 clips: initial source reads "+warmSourceReads+", unchanged reads/compiles 0/0, one prompt 1/1, shared reference compiles 2, one shot 1/1");
     }finally{readMock.mock.restore();}
 });
