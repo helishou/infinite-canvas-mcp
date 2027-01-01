@@ -2,12 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { hashFolderFile, resolveFolderPath, folderBoundarySchema, type FolderProject } from "./folder-project.js";
+import { hashFolderFile, resolveFolderPath, folderBoundarySchema, folderIdSchema, type FolderProject } from "./folder-project.js";
 import { compileFolderPrompt,type FolderClipReferences } from "./folder-references.js";
 import { canonicalProduction } from "./production-canonical.js";
 import { mapH3PromptOutsideDialogue } from "../canvas/h3-subject-map.js";
 
-const id=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+const id=folderIdSchema;
 const uuid=z.string().uuid();
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
 const file=z.string().regex(/^media\/videos\/[A-Za-z0-9][A-Za-z0-9_.-]*\.(mp4|webm)$/i);

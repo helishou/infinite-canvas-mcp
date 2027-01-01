@@ -8,7 +8,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
-import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
+import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, folderIdSchema, folderIdPathRegExp, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot } from "@basketikun/canvas-agent/drama/folder-transactions";
@@ -165,7 +165,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
     // fails. The same authenticated local-only middleware governs these routes.
     const recoveryDirectory=z.object({directory:key}).strict();
     const recoveryScope=recoveryDirectory.extend({snapshotId:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
-    const recoveryEpisode=recoveryScope.extend({episodeId:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/)}).strict();
+    const recoveryEpisode=recoveryScope.extend({episodeId:folderIdSchema}).strict();
     app.post(base+"/recovery/history",(req,res)=>{
         try{
             const root=directory(recoveryDirectory.parse(req.body).directory);
@@ -236,7 +236,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             // Saving direct authoring text does not depend on the selected videos in
             // other Clips. The written file remains CAS protected and the complete
             // prospective project is still validated by the transaction.
-            const authoring=/^episodes\/[A-Za-z0-9_-]+\/(prompts\/[A-Za-z0-9_-]+\.md|scenes\/[A-Za-z0-9_-]+\.json)$/.test(input.file);
+            const authoring=folderIdPathRegExp("episodes\\/{id}\\/(prompts\\/{id}\\.md|scenes\\/{id}\\.json)").test(input.file);
             const scope=authoring?{readPaths:[input.file,input.file.split("/").slice(0,2).join("/")+"/episode.json"]}:undefined;
             const plan=buildFolderEditPlan(p.inputHashes,[{path:input.file,after:merged}],scope);
             const receipt=applyFolderEditPlan(s.root,plan);

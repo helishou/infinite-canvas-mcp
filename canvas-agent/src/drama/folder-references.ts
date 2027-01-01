@@ -5,6 +5,10 @@ import {
     type FolderProject, type FolderScene, type FolderShot, type FolderLook,
 } from "./folder-project.js";
 import { buildFolderEditPlan, type FolderEditPlan } from "./folder-transactions.js";
+import { folderIdPattern } from "./folder-id.js";
+
+// `{{character:陆沉.body@look}}`: an asset or look identity may be any folder id.
+const semanticReference=new RegExp("^(character|scene|prop):("+folderIdPattern+")(?:\\.([A-Za-z]+))?(?:@("+folderIdPattern+"))?$","u");
 import { mapH3PromptOutsideDialogue } from "../canvas/h3-subject-map.js";
 import { roleForPicturePurposes, type ReferenceRole } from "../canvas/reference-contract.js";
 import { canonicalProduction } from "./production-canonical.js";
@@ -125,7 +129,7 @@ export function resolveFolderReferences(project:FolderProject):FolderClipReferen
                 if(clip.pictureOrder){
                     const selected:FolderPicture[]=[],used=new Set<FolderPicture>();
                     for(const slot of clip.pictureOrder){
-                        const matches=ordered.filter(r=>r.assetId===slot.assetId&&r.purpose===slot.purpose&&
+                        const matches=ordered.filter(r=>r.assetId===slot.assetId&&r.purpose===slot.purpose&&(!slot.lookId||r.lookId===slot.lookId)&&
                             canonicalProduction([...r.shotIds].sort())===canonicalProduction([...slot.shotIds].sort()));
                         if(matches.length!==1||used.has(matches[0])){
                             issues.push({code:"PICTURE_ORDER_CONFLICT",assetId:slot.assetId,shotId:slot.shotIds[0],message:"Explicit Picture order no longer identifies exactly one live slot; review the Clip order"});continue;
@@ -184,7 +188,7 @@ function compileResolvedFolderPrompt(project:FolderProject,source:string,clip:Fo
         if(/<Picture\s*\d+>/iu.test(part))hasNumberedPictures=true;
         const result=part.replace(semanticTag,(_tag:string,value:string)=>{
             hasSemanticTags=true;
-            const m=/^(character|scene|prop):([A-Za-z0-9][A-Za-z0-9_-]*)(?:\.([A-Za-z]+))?(?:@([A-Za-z0-9][A-Za-z0-9_-]*))?$/u.exec(value);
+            const m=semanticReference.exec(value);
             if(!m)throw new Error("Invalid semantic reference: "+value);
             const [,kind,id,rawPurpose,lookId]=m,purpose=lookupPurpose(kind as AssetKind,rawPurpose);
             if(!purpose)throw new Error("Unknown reference purpose: "+value);

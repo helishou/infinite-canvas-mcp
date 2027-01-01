@@ -13,13 +13,13 @@ import { resolveVideoEngineTarget, normalizeWorkflowEngineUrl } from "../canvas/
 import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScript } from "../canvas/model-workflow.js";
 import { checkVideoPromptLength, videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../canvas/video-submission-recovery.js";
-import { readFolderProject, resolveFolderPath, hashFolderFile, folderSavedVideoModel,folderSavedVideoSize, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
+import { readFolderProject, resolveFolderPath, hashFolderFile, folderSavedVideoModel,folderSavedVideoSize, folderIdSchema, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake, type FolderExecutionInput } from "@basketikun/canvas-agent/drama/folder-execution";
 import {extractLastVideoFrame,inspectTailFrame} from "../engine-contract/tail-frame.js";
 import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { selectFolderVideo, folderSelectionVersion, folderSelectionCommitted, withFolderLock, pendingFolderJournals, FolderEditConflict } from "@basketikun/canvas-agent/drama/folder-transactions";
 
-const identity=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+const identity=folderIdSchema;
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
 const choice=z.object({episodeId:identity,clipId:identity,model:z.string().min(1),useSavedModel:z.literal(true).optional(),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional()}).strict();
 export const folderPreviewInput=choice.extend({model:choice.shape.model.optional()});

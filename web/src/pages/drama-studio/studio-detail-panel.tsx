@@ -25,6 +25,7 @@ import {
     ArrowUpToLine, ArrowDownToLine, ArrowUp, ArrowDown, RotateCcw, Wrench,
     Trash2, AlertTriangle, CheckCircle2, MessageCircle, Volume2, VolumeX,
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight, ChevronDown, Pause, Link2,
+    Lock, LockOpen, Archive, ArchiveRestore,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, fetchBackendTaskStatus, cancelBackendTask, cancelDramaPipelineJob, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, confirmBackendH3Output, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, saveStudioClipVideoResolutions, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
@@ -2647,6 +2648,11 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             promptBusy: Boolean(localWrite) || serverPromptStatus === "queued" || serverPromptStatus === "running",
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
             videoUrl, videoDimensions: clip?.videoDimensions, videoInputOutdated, videoStatus, videoDuration,
+            // 段级锁/归档真值（画布段字段，selectStudioClipMedia 已透传）。
+            inputLocked: clip?.inputLocked === true,
+            archived: clip?.archived === true,
+            inputLockedAt: clip?.inputLockedAt,
+            archivedAt: clip?.archivedAt,
             reviewOutputSha256: clip?.reviewOutputSha256, reviewTakeIdentity: clip?.reviewTakeIdentity,
             videoWaitKind: clip?.pipelineVideoJob?.waitKind,
             firstFrame,
@@ -2756,8 +2762,16 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const castNames = useMemo(() => Array.from(new Set(Object.values(assetNames || {}).map((n) => str(n)).filter((n) => n.length >= 2))).sort((a, b) => b.length - a.length), [assetNames]);
     const [localFilter, setLocalFilter] = useState<"all" | "outdated">(segmentFilter);
     const effectiveFilter = onSegmentFilterChange ? segmentFilter : localFilter;
-    const outdatedCards = studioEditorVisibleSegments(cards, "outdated");
-    const visibleCards = effectiveFilter === "outdated" ? outdatedCards : cards;
+    // 段归档视图：归档段默认从主列表隐藏，单独成视图，可一键恢复（不影响画布与成片）。
+    const [showArchived, setShowArchived] = useState(false);
+    // 段级锁 / 归档批量写在途动作（防连点 + 按钮转圈）。
+    const [flagBusy, setFlagBusy] = useState<"" | "lock" | "unlock" | "archive" | "unarchive">("");
+    const activeCards = useMemo(() => cards.filter(c => !c.archived), [cards]);
+    const archivedCards = useMemo(() => cards.filter(c => c.archived), [cards]);
+    const outdatedCards = studioEditorVisibleSegments(activeCards, "outdated");
+    const visibleCards = showArchived
+        ? archivedCards
+        : effectiveFilter === "outdated" ? outdatedCards : activeCards;
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
     const [wideCardDetails, setWideCardDetails] = useState(false);
     const [showBoundaries, setShowBoundaries] = useState(false);
@@ -3135,8 +3149,90 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     };
     const toGenerate = cards.filter((c) => selected.has(c.id) && Boolean(c.prompt) && !isVideoBusyCard(c));
     // 影策 storyboard.tsx:60-62,260,401：批量重写只提交 writable 段（排除排队/撰写中），按钮计数同源。
-    const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy);
+    // 锁定段的创作输入受保护，批量重写不纳入（用户可在段卡/弹窗显式解锁后再改）。
+    const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy && !c.inputLocked);
     const batchSkipped = selected.size - toGenerate.length;
+    // 选中段的锁/归档聚合态：全部处于同一态时，主按钮才显示反向动作（混合态按「执行正向动作」处理，幂等）。
+    const selectedCards = useMemo(() => cards.filter(c => selected.has(c.id)), [cards, selected]);
+    const selectedAllLocked = selectedCards.length > 0 && selectedCards.every(c => c.inputLocked);
+    const selectedAllArchived = selectedCards.length > 0 && selectedCards.every(c => c.archived);
+
+    /**
+     * 段级锁 / 归档统一写入口：card.id（=制作稿 targetId）→ 画布 H3 node/segment，
+     * 一个事务提交多个 update_h3_segment。锁的强制在后端 project-ops 咽喉（系统同步/投影/
+     * 对账同样绕不过），这里只负责用户显式操作；归档仅打标记 + 列表过滤，不动画布与成片。
+     */
+    const handleSetSegmentFlags = async (
+        action: "lock" | "unlock" | "archive" | "unarchive",
+        explicitIds?: string[],
+    ) => {
+        const ids = explicitIds && explicitIds.length ? explicitIds : [...selected];
+        if (!ids.length) { message.info("请先选择段落"); return; }
+        if (!ep.canvasId) { message.error("本集画布尚未就绪，请先在画布中打开本集"); return; }
+        const lockValue = action === "lock" ? true : action === "unlock" ? false : undefined;
+        const archiveValue = action === "archive" ? true : action === "unarchive" ? false : undefined;
+        setFlagBusy(action);
+        try {
+            const resolved = await resolveSegmentCanvasTargetsForPanel(ep, ids);
+            const ops: Array<Record<string, unknown>> = [];
+            const unresolved: number[] = [];
+            for (const id of ids) {
+                const target = resolved.targets.get(id);
+                if (!target) {
+                    const card = cards.find(c => c.id === id);
+                    if (card) unresolved.push(card.index + 1);
+                    continue;
+                }
+                const patch: Record<string, unknown> = {};
+                if (lockValue !== undefined) {
+                    patch.inputLocked = lockValue;
+                    // 加锁时间仅作审计/提示，不参与任何派生哈希。
+                    if (lockValue) patch.inputLockedAt = new Date().toISOString();
+                }
+                if (archiveValue !== undefined) {
+                    patch.archived = archiveValue;
+                    if (archiveValue) patch.archivedAt = new Date().toISOString();
+                }
+                ops.push({ type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.segmentId, patch });
+            }
+            if (!ops.length) {
+                message.error(`第 ${unresolved.filter(Boolean).join("、")} 段还没有同步到画布 H3 节点，本次未操作`);
+                return;
+            }
+            await applyBackendCanvasOperations(ep.canvasId, ops, resolved.canvasRevision);
+            // 真值在画布：刷新制作台查询，让锁/归档态与后端一致（不做本地派生缓存）。
+            await Promise.resolve(onChanged?.());
+            const verb = action === "lock" ? "锁定" : action === "unlock" ? "解锁" : action === "archive" ? "归档" : "取消归档";
+            message.success(`已${verb} ${ops.length} 段${unresolved.length ? `；第 ${unresolved.filter(Boolean).join("、")} 段未同步已跳过` : ""}`);
+            // 归档后段离开当前视图、锁/归档后批量栏不再需要保留这些目标，统一清选择。
+            setSelected(prev => {
+                const next = new Set(prev);
+                for (const id of ids) next.delete(id);
+                return next;
+            });
+        } catch (error) {
+            const verb = action === "lock" || action === "unlock" ? "锁定/解锁" : "归档/恢复";
+            message.error(`${verb}失败：${error instanceof Error ? error.message : String(error)}`);
+        } finally {
+            setFlagBusy("");
+        }
+    };
+    /**
+     * 用户在段弹窗显式保存 / AI 撰写 / 重试写回 = 明确修改意图：锁定段先静默解锁再放行，
+     * 否则后端锁会剥离 prompt，造成「提示保存成功、刷新后被还原」。不弹 toast、不清选择，
+     * 紧随其后的写入链会自行刷新；解锁本身是一次已确认的画布写（revision 由写入链重新拉取）。
+     */
+    const ensureSegmentUnlockedForEdit = async (segmentId: string): Promise<void> => {
+        const card = cards.find(c => c.id === segmentId);
+        if (!card?.inputLocked || !ep.canvasId) return;
+        const resolved = await resolveSegmentCanvasTargetsForPanel(ep, [segmentId]);
+        const target = resolved.targets.get(segmentId);
+        if (!target) return; // 无画布绑定：后续写入链会给出自己的目标错误，这里不抢先失败
+        await applyBackendCanvasOperations(ep.canvasId, [{
+            type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.segmentId,
+            patch: { inputLocked: false },
+        }], resolved.canvasRevision);
+    };
     const batchOwner = JSON.stringify([backendUrl, dramaId, ep.id, ep.canvasId]);
     const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, batchContinuity, includeCompleted, batchSettingsRevision, [...selected].sort()]);
     const batchScope = JSON.stringify([batchIntent, production?.revision,
@@ -4205,6 +4301,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         if (!retry || !onSaveSegmentPrompt) return void message.warning("没有可重试写回的提示词正文");
         markWriting(segmentId, "running");
         try {
+            await ensureSegmentUnlockedForEdit(segmentId);
             await onSaveSegmentPrompt(segmentId, retry.promptText, retry.write);
             setPromptWritebackRetryById((prev) => { const next = { ...prev }; delete next[segmentId]; return next; });
             message.success("提示词已写回画布");
@@ -4218,6 +4315,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         if (editingSegmentId === segmentId && promptDirty) return void message.warning("请先保存或放弃未保存的正文。");
         markWriting(segmentId, "running");
         try {
+            await ensureSegmentUnlockedForEdit(segmentId);
             const result = await onWriteSegmentPrompt(segmentId);
             // 写稿结果就地反馈即可：段弹窗内已有可改的「完整视频提示词」，不再弹只读副本。
             if (result.warnings.length) message.warning(`提示词已写入，请检查：${result.warnings.join("、")}`);
@@ -4280,6 +4378,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         } catch (error) { message.error(`保存失败：${(error as Error).message}`); return false; }
         setSavingPrompt(true);
         try {
+            await ensureSegmentUnlockedForEdit(card.id);
             await onSaveSegmentPrompt(card.id, savingText, undefined, promptBaseline);
             const key = draftKey(card.id);
             studioPromptDrafts.confirm(key, savingText);
@@ -4426,6 +4525,32 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                 </button>
                             </Tooltip>
                             {batchSkipped ? <span className="text-[11px] text-amber-500" data-studio-segment-batch-skipped>跳过 {batchSkipped} 段（未就绪/生成中）</span> : null}
+                            <Tooltip title={selectedAllLocked ? "解锁所选段：解锁后后台同步与批量操作可再次改写其输入" : "锁定所选段的创作输入：后台同步、参考/角色传播、批量投影与自动标脏都不会再改动这些段；生成视频不受影响"}>
+                                <button type="button"
+                                    disabled={Boolean(flagBusy) || batchGenerating}
+                                    onClick={() => void handleSetSegmentFlags(selectedAllLocked ? "unlock" : "lock")}
+                                    className={cn("flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] transition disabled:opacity-50",
+                                        selectedAllLocked ? "border-amber-500/50 text-amber-600 hover:bg-amber-500/10 dark:text-amber-400" : "border-border text-muted-foreground hover:border-foreground/25 hover:text-foreground")}
+                                    data-studio-segment-batch-lock={selectedAllLocked ? "locked" : "unlocked"}>
+                                    {flagBusy === "lock" || flagBusy === "unlock"
+                                        ? <Loader2 className="size-3 shrink-0 animate-spin" />
+                                        : selectedAllLocked ? <Lock className="size-3 shrink-0" /> : <LockOpen className="size-3 shrink-0" />}
+                                    <span className="truncate">{flagBusy === "lock" ? "锁定中…" : flagBusy === "unlock" ? "解锁中…" : selectedAllLocked ? "解锁所选" : "锁定输入"}</span>
+                                </button>
+                            </Tooltip>
+                            <Tooltip title={selectedAllArchived ? "把所选段恢复到主列表" : "归档所选段：从主列表隐藏，可在「已归档」视图查看并恢复；不影响画布与已生成视频"}>
+                                <button type="button"
+                                    disabled={Boolean(flagBusy) || batchGenerating}
+                                    onClick={() => void handleSetSegmentFlags(selectedAllArchived ? "unarchive" : "archive")}
+                                    className={cn("flex h-7 items-center gap-1 rounded-md border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground disabled:opacity-50",
+                                        selectedAllArchived && "border-sky-500/50 text-sky-600 dark:text-sky-400")}
+                                    data-studio-segment-batch-archive={selectedAllArchived ? "archived" : "active"}>
+                                    {flagBusy === "archive" || flagBusy === "unarchive"
+                                        ? <Loader2 className="size-3 shrink-0 animate-spin" />
+                                        : selectedAllArchived ? <ArchiveRestore className="size-3 shrink-0" /> : <Archive className="size-3 shrink-0" />}
+                                    <span className="truncate">{flagBusy === "archive" ? "归档中…" : flagBusy === "unarchive" ? "恢复中…" : selectedAllArchived ? "取消归档" : "归档"}</span>
+                                </button>
+                            </Tooltip>
                             <span className="flex-1" />
                             <button type="button" onClick={() => setSelected(new Set(visibleCards.map(c => c.id)))} className="h-7 rounded-md px-2 text-[11px] text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" data-studio-segment-select-all>全选</button>
                             <button type="button" onClick={() => setSelected(new Set())} className="h-7 rounded-md px-2 text-[11px] text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" data-studio-segment-clear-selection>取消选择</button>
@@ -4472,13 +4597,32 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
             {shotToolbarHost && !selected.size ? createPortal(toolbar, shotToolbarHost) : toolbar}
             <div className="flex flex-wrap items-center gap-2 px-2 py-1.5 text-xs" data-studio-segment-filter>
-                {(["all", "outdated"] as const).map(filter => <button key={filter} type="button" aria-pressed={effectiveFilter === filter}
+                {(["all", "outdated"] as const).map(filter => <button key={filter} type="button" aria-pressed={!showArchived && effectiveFilter === filter}
                     className="rounded-md border border-border px-2.5 py-1.5 aria-pressed:border-primary aria-pressed:bg-primary/10 aria-pressed:text-primary"
-                    onClick={() => { setSelected(new Set()); invalidateBatchApproval(); onSegmentFilterChange ? onSegmentFilterChange(filter) : setLocalFilter(filter); }}>
-                    {filter === "all" ? `全部 ${cards.length}` : `输入有变化 ${outdatedCards.length}`}
+                    onClick={() => { setShowArchived(false); setSelected(new Set()); invalidateBatchApproval(); onSegmentFilterChange ? onSegmentFilterChange(filter) : setLocalFilter(filter); }}>
+                    {filter === "all" ? `全部 ${activeCards.length}` : `输入有变化 ${outdatedCards.length}`}
                 </button>)}
+                <button type="button" aria-pressed={showArchived}
+                    onClick={() => { setShowArchived(value => !value); setSelected(new Set()); invalidateBatchApproval(); }}
+                    className={cn("inline-flex items-center gap-1 rounded-md border border-border px-2.5 py-1.5 transition",
+                        showArchived ? "border-sky-500 bg-sky-500 font-medium text-white shadow-sm hover:bg-sky-500/90" : "text-muted-foreground hover:border-foreground/25 hover:text-foreground")}
+                    data-studio-segment-filter-archived={showArchived ? "on" : "off"}>
+                    <Archive className="size-3.5" /> 已归档 {archivedCards.length}
+                </button>
+                {showArchived && archivedCards.length > 0 ? (
+                    <button type="button"
+                        disabled={Boolean(flagBusy)}
+                        onClick={() => void handleSetSegmentFlags("unarchive", archivedCards.map(card => card.id))}
+                        className="inline-flex h-[34px] items-center gap-1.5 rounded-md border border-sky-500/60 bg-sky-500/15 px-3 text-xs font-medium text-sky-700 transition hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-50 dark:text-sky-300"
+                        data-studio-segment-unarchive-all>
+                        {flagBusy === "unarchive" ? <Loader2 className="size-3.5 animate-spin" /> : <ArchiveRestore className="size-3.5" />}
+                        全部恢复（{archivedCards.length}）
+                    </button>
+                ) : null}
                 <button type="button" aria-pressed={wideCardDetails} onClick={() => setWideCardDetails(value => !value)} className="ml-auto rounded-md border border-border px-2.5 py-1.5">{wideCardDetails ? "紧凑卡片" : "展开参考与镜头"}</button>
-                {effectiveFilter === "outdated" && <span className="text-muted-foreground">当前选片仍保留，仅显示输入已变化的段</span>}
+                {showArchived
+                    ? <span className="text-muted-foreground">已归档段已从主列表与批量选择中隐藏；不影响画布与已生成视频，可单段恢复或点「全部恢复」</span>
+                    : effectiveFilter === "outdated" && <span className="text-muted-foreground">当前选片仍保留，仅显示输入已变化的段</span>}
             </div>
             <Modal open={directorAuditOpen} title="全集导演提示词检查" width={780} onCancel={() => setDirectorAuditOpen(false)} footer={null}>
                 <div className="space-y-3" data-studio-director-audit-report>
@@ -4590,7 +4734,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                     </div>
                 ) : null}
 
-            {!visibleCards.length && effectiveFilter === "outdated" && <p className="p-4 text-sm text-muted-foreground">本集没有已选片但输入发生变化的段。</p>}
+            {!visibleCards.length && !showArchived && effectiveFilter === "outdated" && <p className="p-4 text-sm text-muted-foreground">本集没有已选片但输入发生变化的段。</p>}
+            {!visibleCards.length && showArchived && <p className="p-4 text-sm text-muted-foreground" data-studio-archive-empty>还没有归档段。勾选段后点批量栏「归档」，或点段卡底部的归档图标，即可把暂时不用的段收进这里；归档不会删除画布内容或成片。</p>}
+            {!visibleCards.length && !showArchived && effectiveFilter === "all" && <p className="p-4 text-sm text-muted-foreground">本集还没有剧情段。</p>}
             <div ref={cardsRef} role="listbox" data-studio-segment-board aria-multiselectable aria-label="剧情段" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${boardLandscape ? 400 : 320}px), 1fr))` }} className="grid content-start items-stretch gap-2" aria-busy={modelsLoading}>
                 {visibleCards.map((c) => {
                     // 本段出片进行中：只认有效状态（子任务终态已覆盖画布残留），stale/blocked 不进 busy。
@@ -4657,6 +4803,18 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                             </label>
                             <span className="grid h-[22px] min-w-[22px] shrink-0 place-items-center rounded-[8px] bg-primary/10 px-2 text-[11px] font-semibold tabular-nums text-primary" data-studio-seg-num>{c.index + 1}</span>
                             <button type="button" onClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index); }} style={{ fontSize: 11 }} className="min-w-0 flex-1 cursor-pointer truncate text-left text-[11px] font-semibold leading-[1.6] transition hover:text-primary" title={c.title} data-studio-open-segment-title>{c.title}</button>
+                            <Tooltip title={c.inputLocked ? "输入已锁定：后台同步/批量改写不会改动提示词、参考与参数，也不会自动标脏；点击解锁" : "锁定本段输入，防止后台同步或批量操作改动（不影响视频生成）"}>
+                                <button type="button" aria-pressed={c.inputLocked}
+                                    aria-label={c.inputLocked ? `解锁第 ${c.index + 1} 段输入` : `锁定第 ${c.index + 1} 段输入`}
+                                    onClick={(e) => { e.stopPropagation(); setActive(c.id); void handleSetSegmentFlags(c.inputLocked ? "unlock" : "lock", [c.id]); }}
+                                    className={cn("grid size-6 shrink-0 place-items-center rounded transition",
+                                        c.inputLocked ? "text-amber-600 hover:bg-amber-500/10 dark:text-amber-400" : "text-muted-foreground/45 hover:bg-foreground/5 hover:text-foreground")}
+                                    data-studio-segment-lock={c.inputLocked ? "1" : "0"}>
+                                    {flagBusy === "lock" || flagBusy === "unlock"
+                                        ? <Loader2 className="size-3.5 animate-spin" />
+                                        : c.inputLocked ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
+                                </button>
+                            </Tooltip>
                             {c.state.tone === "failed" && c.state.detail ? (
                                 <Tooltip title={c.state.detail} mouseEnterDelay={0.3}>
                                     <button type="button" aria-label={`查看第 ${c.index + 1} 段失败原因`} className="grid size-6 shrink-0 place-items-center rounded text-rose-500 hover:bg-rose-500/10"
@@ -4717,7 +4875,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                         : c.state.tone === "review" ? <Info className="size-3 shrink-0" aria-hidden />
                                         : c.state.tone === "busy" ? (videoBusyPaused ? <Pause className="size-3" aria-hidden /> : <Loader2 className="size-3 animate-spin" />)
                                         : <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden />}
-                                    <span className="truncate">{videoBusy && c.state.tone === "busy" ? videoBusyLabel : c.videoInputOutdated && c.videoUrl ? "输入有变化" : compactStateLabel(c.state.label)}</span>
+                                    <span className="truncate">{videoBusy && c.state.tone === "busy" ? videoBusyLabel : c.videoInputOutdated && c.videoUrl && !c.inputLocked ? "输入有变化" : compactStateLabel(c.state.label)}</span>
                                 </span>
                             </Tooltip>
                             {speechCounts.has(c.id) && <span className="truncate text-muted-foreground">{t("clipSpeech.title",{n:speechCounts.get(c.id)})}</span>}
@@ -4884,6 +5042,19 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                             }}
                             onDoubleClick={(e) => e.stopPropagation()}
                             data-studio-segment-foot>
+                            <Tooltip title={c.archived ? "取消归档：恢复到主列表" : "归档本段：从主列表隐藏，可在「已归档」视图恢复；不影响画布与成片"}>
+                                <button type="button"
+                                    aria-label={c.archived ? `取消归档第 ${c.index + 1} 段` : `归档第 ${c.index + 1} 段`}
+                                    aria-pressed={c.archived}
+                                    onClick={(e) => { e.stopPropagation(); setActive(c.id); void handleSetSegmentFlags(c.archived ? "unarchive" : "archive", [c.id]); }}
+                                    className={cn("grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[8px] border transition",
+                                        c.archived ? "border-sky-500/50 text-sky-600 hover:bg-sky-500/10 dark:text-sky-400" : "border-border text-muted-foreground/70 hover:border-foreground/25 hover:text-foreground")}
+                                    data-studio-segment-archive={c.archived ? "1" : "0"}>
+                                    {flagBusy === "archive" || flagBusy === "unarchive"
+                                        ? <Loader2 className="size-3.5 animate-spin" />
+                                        : c.archived ? <ArchiveRestore className="size-3.5" /> : <Archive className="size-3.5" />}
+                                </button>
+                            </Tooltip>
                             <Dropdown
                                 trigger={["click"]}
                                 disabled={!onSetSegmentVideoModels || Boolean(changingModel) || batchModelBusy}

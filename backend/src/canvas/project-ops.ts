@@ -7,6 +7,7 @@ import { entityImageField, ENTITY_IMAGE_PROJECTION_FIELDS, normalizeEntityPrimar
 import { canvasNodeDefaultSize } from "@basketikun/canvas-agent/canvas/node-sizes";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { enforceSegmentLockOnPatch, isSegmentInputLocked, protectLockedSegmentsInReplacement } from "./segment-input-lock.js";
 
 const H3_REFERENCE_EDIT_FIELDS = ["referenceBindings", "referenceOrder", "h3CharacterGroups", "storyboardShots",
     "refItems", "refs", "storyboardModeEnabled", "storyboardCompositeEnabled"] as const;
@@ -233,6 +234,8 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                             operation.metadata = { ...metadataPatch, segments: incomingSegments };
                         }
                     }
+                    // 段输入锁：metadata.segments 整段替换同样不能改写已锁定段的创作输入（显式解锁除外）。
+                    protectLockedSegmentsInReplacement(segmentsOf(node), incomingSegments);
                     metadataPatch = { ...metadataPatch, segments: incomingSegments };
                 }
                 const imageField = entityImageField(String(node.type));
@@ -295,6 +298,8 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                         const segments = segmentsOf(target);
                         let changed = false;
                         for (const segment of segments) {
+                            // 段输入锁：角色源节点同步不得改写锁定段的角色组/造型。
+                            if (isSegmentInputLocked(segment)) continue;
                             const groups = recordOf(segment.h3CharacterGroups);
                             let nextGroups: Record<string, unknown> | undefined;
                             for (const [groupId, rawGroup] of Object.entries(groups)) {
@@ -349,6 +354,10 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const segments = segmentsOf(node);
             const index = findSegmentIndex(segments, segmentId);
             if (index < 0) throw new Error(`节点 ${nodeId} 上找不到 segment ${segmentId}`);
+            // 段输入锁：锁定段的创作输入与自动脏标在合并前剥离（显式解锁 op 放行全部字段）。
+            const lockPatchDelete = Array.isArray(operation.patchDelete) ? operation.patchDelete as unknown[] : undefined;
+            enforceSegmentLockOnPatch(segments[index], patch, lockPatchDelete);
+            operation.patch = patch;
             if (Object.hasOwn(patch, "taskMode") || Object.hasOwn(patch, "mode")) {
                 const mode = canonicalH3TaskMode(Object.hasOwn(patch, "taskMode") ? patch.taskMode : patch.mode);
                 if (!["t2v", "i2v", "fl2v", "l2v", "ref2va"].includes(mode)) throw new Error(`H3 Clip 模式无效：${mode}`);
@@ -490,6 +499,9 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                     for (const segment of merged) Object.assign(segment, edits.get(String(segment.id)));
                 }
             }
+            // 段输入锁：replace_h3_segments 虽按 id 合并、省略字段继承旧值，但显式投影字段
+            // 仍会覆盖锁定段；在参考行 reconcile 之后统一用旧输入兜底，并延续锁/归档控制位。
+            protectLockedSegmentsInReplacement(previousSegments, merged);
             metadata.segments = merged;
             node.metadata = metadata;
         } else if (operation.type === "delete_h3_segment") {

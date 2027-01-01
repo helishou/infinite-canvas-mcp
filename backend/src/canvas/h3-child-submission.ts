@@ -193,8 +193,7 @@ export class H3ChildSubmission {
             const continuationSource = previous?.videoContinuation === true && previous.result
                 ? { storageKey: previous.resultStorageKey, url: previous.result,
                     taskId: String(previousChildId || selectedH3Take(previous)?.taskId || "") } : undefined;
-            const continuationIntent = segment.videoContinuation === true || continuationSource
-                ? { saveLatent: segment.videoContinuation === true, ...(continuationSource ? { source: continuationSource } : {}) } : undefined;
+            const continuationIntent = h3ContinuationIntent(segment, continuationSource);
             const request = { model: selectedVideoModel, prompt, seconds, ...(input.executionOnly ? { executionOnly: true } : {}), ...(continuationIntent ? { continuation: continuationIntent } : {}), ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
                 workflowReferenceCount: actualReferences.length, params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
             const generationSettings = this.videoDispatcher.generationSettings(request);
@@ -356,6 +355,15 @@ export function routeTailFrameInput(
         taskMode: "ref2va",
         tailImageOrdinal: routedImages.length,
     };
+}
+
+/** Incoming video continuation only. The outgoing switch on the current
+ *  segment exports latent for the next segment (latent_save) and must not
+ *  demand a predecessor video: a sourceless continuation used to fail Tela
+ *  runs with "no tail-frame or ordinary-reference fallback is allowed". */
+export function h3ContinuationIntent(segment: H3Segment, continuationSource: { storageKey?: string; url: string; taskId?: string } | undefined) {
+    return continuationSource
+        ? { saveLatent: segment.videoContinuation === true, source: continuationSource } : undefined;
 }
 
 /** Tail-frame extraction is independent of latent continuation; legacy video flags are inert. */

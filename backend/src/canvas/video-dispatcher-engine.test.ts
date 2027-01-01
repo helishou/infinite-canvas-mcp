@@ -141,10 +141,19 @@ test("Tela continuation uploads only the last 39 frames and crops the locked pre
     const sourceSha256 = stores.media.meta(source.storageKey)!.sha256;
     const trimCalls: Array<{ storageKey: string; start: number; end: number; clientTaskId: string }> = [];
     const tailBytes = Buffer.from("last 39 frames of source");
+    const croppedBytes = Buffer.from("cropped generated suffix");
+    // 与真实 VideoConcatBackend.trim 同一任务身份契约：同 ID 不同输入必须拒绝，
+    // 否则同一父任务「裁源片尾 + 裁输出前缀」两次裁切会撞 ID 并退回未裁前缀的原始输出。
     (dispatcher as unknown as { concat: { trim: (...args: unknown[]) => Promise<unknown> } }).concat.trim = async (storageKey, start, end, clientTaskId, parentTaskId) => {
         trimCalls.push({ storageKey: String(storageKey), start: Number(start), end: Number(end), clientTaskId: String(clientTaskId) });
-        const bytes = Number(start) === 0 ? Buffer.from("cropped generated suffix") : tailBytes;
-        const trimmed = stores.media.store(bytes, { mimeType: "video/mp4", category: "output", durationMs: Number(start) === 0 ? 5_000 : 39 / 24 * 1000 });
+        const existing = stores.tasks.get(String(clientTaskId));
+        if (existing && (existing.kind !== "video-trim" || existing.input.storageKey !== storageKey
+            || existing.params.start !== start || existing.params.end !== end || existing.params.parentTaskId !== parentTaskId)) {
+            throw new Error("视频裁剪任务 ID 已用于不同输入");
+        }
+        if (existing) return existing;
+        const isTail = String(storageKey) === source.storageKey;
+        const trimmed = stores.media.store(isTail ? tailBytes : croppedBytes, { mimeType: "video/mp4", category: "output", durationMs: isTail ? 39 / 24 * 1000 : 5_000 });
         const task = stores.tasks.create(String(clientTaskId), "video-trim", { storageKey }, { start, end, parentTaskId });
         stores.tasks.update(task.id, { status: "succeeded", result: { media: { storageKey: trimmed.storageKey, url: stores.media.url(trimmed), mimeType: "video/mp4", durationMs: trimmed.durationMs } } });
         return task;
@@ -170,8 +179,52 @@ test("Tela continuation uploads only the last 39 frames and crops the locked pre
         assert.equal(trimCalls[1].start, 39 / 24, "output locked prefix is removed from the formal result");
         assert.equal(trimCalls[1].end, 7);
         assert.notEqual(media.storageKey, trimCalls[1].storageKey, "the locked prefix output is retained separately from the formal result");
+        assert.notEqual(trimCalls[0].clientTaskId, trimCalls[1].clientTaskId, "source tail trim and output prefix crop must not share a trim task ID");
+        assert.deepEqual(await stores.media.read(String(media.storageKey)), croppedBytes, "formal result is the cropped output, never the raw video that still carries the locked prefix");
         assert.equal(stores.tasks.events("canvas-video-parent").some(event => event.type === "tela_video_continuation_source_tail_trim"), true);
         assert.equal(stores.tasks.events("canvas-video-parent").some(event => event.type === "tela_video_continuation_ready"), true);
+    } finally { db.close(); await fake.close(); }
+});
+
+test("Tela 入边非视频续接时，出边 saveLatent 播种不构造无源续接，按普通提交下发", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, { driver: "tela", fields: [] });
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    try {
+        // 混合边界：当前段出边开启视频续接（ComfyUI 潜变量链的首段播种 saveLatent），
+        // 但入边是尾帧参考/硬切，没有 predecessor source。旧实现把任何 continuation 都当成
+        // Tela extend，因缺源直接抛 “requires the selected predecessor MP4”，整批在制作台失败。
+        const media = await (dispatcher as unknown as { dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<Record<string, unknown>> })
+            .dispatchVideoViaEngine({ kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" }, input: {
+                model: "ch1::tela-h3", prompt: "tail-frame shot", seconds: "5", size: "1280x704", executionOnly: true,
+                continuation: { saveLatent: true },
+            } }, "canvas-video-parent");
+        assert.ok(media);
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].continuation, undefined, "无入边源时不得下发 mode:video 续接块");
+        assert.equal(stores.tasks.events("canvas-video-parent").some(event => event.type === "tela_video_continuation_source_tail_trim"), false);
+    } finally { db.close(); await fake.close(); }
+});
+
+test("Tela dispatch tolerates an outgoing latent_save export flag without a predecessor", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, { driver: "tela", fields: [] });
+    const { db, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const dispatch = (fieldValues: Record<string, unknown>) => (dispatcher as unknown as {
+            dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<Record<string, unknown>>;
+        }).dispatchVideoViaEngine({
+            kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "tela-h3" },
+            input: { model: "ch1::tela-h3", prompt: "tail-frame only", seconds: "5", size: "1280x704",
+                params: { selectedVideoModelFieldValues: { "ch1::tela-h3": fieldValues } } },
+        }, "canvas-video-parent");
+        // 本段出站「视频续写到下一段」只导出 latent (latent_save)，不是本段输入。
+        await dispatch({ latent_save: true });
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].continuation, undefined);
+        // 上一段潜变量 / 上一段视频才是 Tela 消费不了的输入，仍应在提交前报错。
+        await assert.rejects(() => dispatch({ latent_prev_task: "prev-run" }), /Tela H3 直连不支持/);
+        await assert.rejects(() => dispatch({ prev_video: "/media/prev.mp4" }), /Tela H3 直连不支持/);
     } finally { db.close(); await fake.close(); }
 });
 

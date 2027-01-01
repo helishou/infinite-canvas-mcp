@@ -1,11 +1,12 @@
 import {z} from "zod";
 import {type FolderProject,readFolderProject,folderSavedVideoModel,folderSavedVideoSize} from "./folder-project.js";
+import {folderIdSchema} from "./folder-id.js";
 import {folderClipInput,folderExecutionHash,folderTailBasisMatches,readFolderHistory} from "./folder-execution.js";
 import {resolveFolderReferences,type FolderClipReferences} from "./folder-references.js";
 import {folderSelectionVersion} from "./folder-transactions.js";
 import {folderContinuity} from "./folder-continuity.js";
 
-const id=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/).refine(s=>! /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(s));
+const id=folderIdSchema;
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
 const takeId=z.string().uuid();
 const locator=z.object({episodeId:id,clipId:id}).strict();

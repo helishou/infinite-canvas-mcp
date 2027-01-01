@@ -2,13 +2,14 @@ import { z } from "zod";
 import {resolveDirectingRules} from "./directing-rules.js";
 import { SpokenMs, dialogueRules, DialogueDense } from "./pacing.js";
 import type { FolderProject, FolderShot } from "./folder-project.js";
+import { folderIdSchema } from "./folder-id.js";
 
 /** Opt-in authored contract. Legacy Markdown, including authored timings, is
  * passed through byte-for-byte. No inference or heuristic conversion. */
 export const structuredFolderPromptMarker = "<!-- canvas:structured-prompt:v1 -->";
 const structured = z.object({
     header:z.string(),
-    shots:z.array(z.object({shotId:z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/),text:z.string().min(1)}).strict()).min(1),
+    shots:z.array(z.object({shotId:folderIdSchema,text:z.string().min(1)}).strict()).min(1),
     footer:z.string(),
     crossShotDialogue:z.array(z.object({
         utteranceId:z.string().trim().min(1),

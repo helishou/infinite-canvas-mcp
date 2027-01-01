@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import {createHash} from "node:crypto";
-import {type FolderProject,type FolderClip,folderBoundarySchema,folderShotSchema,readFolderProject,hashFolderFile} from "./folder-project.js";
+import {type FolderProject,type FolderClip,folderBoundarySchema,folderShotSchema,readFolderProject,hashFolderFile,isFolderId} from "./folder-project.js";
 import {readFolderHistory,folderClipInput} from "./folder-execution.js";
 import {parseFolderPrompt,renderFolderPromptTiming,resolveFolderSpeech} from "./folder-prompt-timing.js";
 import {canonicalProduction} from "./production-canonical.js";
@@ -9,7 +9,7 @@ import {applyFolderStructuralTransaction,type FolderStructuralTransaction,type F
 
 const sha=(value:string)=>createHash("sha256").update(value).digest("hex");
 const digest=(value:unknown)=>sha(canonicalProduction(value));
-const id=(value:unknown):value is string=>typeof value==="string"&&/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(value);
+const id=isFolderId;
 const encode=(value:unknown)=>JSON.stringify(value,null,2)+"\n";
 export type FolderSplitClipRequest={
     episodeId:string;clipId:string;afterShotId:string;

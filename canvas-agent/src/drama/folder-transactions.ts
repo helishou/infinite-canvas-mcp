@@ -3,6 +3,7 @@ import path from "node:path";
 import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
 import {folderAssetRelativePath,hashFolderFile, readFolderProject, resolveFolderPath, type FolderProject} from "./folder-project.js";
+import {folderIdPathRegExp} from "./folder-id.js";
 import {recordFolderEditSnapshot,listFolderEditSnapshots} from "./folder-edit-history.js";
 import {canonicalProduction} from "./production-canonical.js";
 
@@ -25,13 +26,16 @@ const sha = (data:string|Buffer)=>createHash("sha256").update(data).digest("hex"
 const hex=(value:unknown):value is string=>typeof value==="string"&&/^[a-f0-9]{64}$/.test(value);
 const safePart=(part:string)=>!!part&&part!=="."&&part!==".."&&!/[<>:"/\\|?*\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part);
 const safeRelative=(value:unknown):value is string=>typeof value==="string"&&value.split("/").every(safePart);
+const assetSourcePath=folderIdPathRegExp("assets/(characters|scenes|props)/{id}/asset\\.json");
+const episodeSourcePath=folderIdPathRegExp("episodes/{id}/(episode\\.json|script\\.md|selections\\.json|(scenes/{id}\\.json)|(prompts/{id}\\.md))");
+const newPromptPath=folderIdPathRegExp("episodes/{id}/prompts/{id}\\.md");
 
 // Only the source text consumed by the current folder format is editable here.
 // In particular, neither media nor a historical receipt can be replaced via a plan.
 export const isEditableFolderSource=(relative:string)=>relative==="project.json"||
     (relative.startsWith("story/")&&relative.toLowerCase().endsWith(".md")&&safeRelative(relative))||
-    /^assets\/(characters|scenes|props)\/[A-Za-z0-9][A-Za-z0-9_-]*\/asset\.json$/.test(relative)||
-    /^episodes\/[A-Za-z0-9][A-Za-z0-9_-]*\/(episode\.json|script\.md|selections\.json|(scenes\/[A-Za-z0-9][A-Za-z0-9_-]*\.json)|(prompts\/[A-Za-z0-9][A-Za-z0-9_-]*\.md))$/.test(relative);
+    assetSourcePath.test(relative)||
+    episodeSourcePath.test(relative);
 
 export class FolderEditConflict extends Error {
     constructor(public readonly paths:string[]) {
@@ -452,7 +456,7 @@ export type FolderStructuralTransaction={
 function structuralDestination(root:string,file:string,created:boolean){
     if(!safeRelative(file)||!isEditableFolderSource(file))throw Error("Invalid structural authoring path");
     if(!created)return resolveFolderPath(root,file);
-    if(!/^episodes\/[A-Za-z0-9][A-Za-z0-9_-]*\/prompts\/[A-Za-z0-9][A-Za-z0-9_-]*\.md$/.test(file))throw Error("Structural creation permits only new prompts");
+    if(!newPromptPath.test(file))throw Error("Structural creation permits only new prompts");
     let dir=path.resolve(root);
     for(const part of ["",...file.split("/").slice(0,-1)]){
         if(part)dir=path.join(dir,part);

@@ -998,15 +998,25 @@ export class CanvasVideoDispatcher {
                     sourceVideo = await this.dataUrl({ storageKey: source.storageKey, url: source.url });
                 }
             }
-            if (tela && !sourceVideo) throw new Error("Tela video continuation requires the selected predecessor MP4; no tail-frame or ordinary-reference fallback is allowed");
-            const latentMode = !tela && !sourceVideo && Boolean(sourceId) && continuation.saveLatent;
-            engineContinuation = { ...(tela ? { mode: "video" as const } : latentMode ? { mode: "latent" as const } : {}), save_latent: tela ? false : continuation.saveLatent,
-                ...(sourceVideo ? { source_video: sourceVideo } : {}), ...(sourceId ? { source_task_id: sourceId } : {}),
-                ...(tela && telaContinuationSourceSha256 ? { source_sha256: telaContinuationSourceSha256, source_frames: 39 } : {}) };
+            // saveLatent-only（无 source）是 ComfyUI 潜变量链的“首段播种”语义：当前段出边
+            // 开启视频续接时，即使入边不是视频续接（例如入边是尾帧参考/硬切），本段仍要存潜变量
+            // 供下一段使用。Tela 不使用潜变量，也没有可 extend 的源视频；此时若构造 mode:"video"
+            // 的续接请求只会在网关侧因缺源失败。按普通 ref2va 提交即可，尾帧锚点已作为图片参考传入。
+            if (tela && !sourceVideo && !continuation.source) {
+                engineContinuation = undefined;
+            } else {
+                if (tela && !sourceVideo) throw new Error("Tela video continuation requires the selected predecessor MP4; no tail-frame or ordinary-reference fallback is allowed");
+                const latentMode = !tela && !sourceVideo && Boolean(sourceId) && continuation.saveLatent;
+                engineContinuation = { ...(tela ? { mode: "video" as const } : latentMode ? { mode: "latent" as const } : {}), save_latent: tela ? false : continuation.saveLatent,
+                    ...(sourceVideo ? { source_video: sourceVideo } : {}), ...(sourceId ? { source_task_id: sourceId } : {}),
+                    ...(tela && telaContinuationSourceSha256 ? { source_sha256: telaContinuationSourceSha256, source_frames: 39 } : {}) };
+            }
             // Never send relative canvas media URLs or canvas-local task IDs as generic workflow fields.
             for (const key of ["resume_prev", "prev_video", "latent_save", "latent_prev_task", "start_segment", "end_segment"]) delete values[key];
         }
-        if (tela && (values.latent_save === true || values.latent_prev_task || values.prev_video)) {
+        // latent_save 只给下一段导出潜变量，不是本段输入；只有上一段潜变量
+        // (latent_prev_task) 或上一段视频 (prev_video) 才是 Tela 消费不了的输入。
+        if (tela && (values.latent_prev_task || values.prev_video)) {
             throw new Error("Tela H3 直连不支持 ComfyUI 潜变量或上一段视频续写，请改用参考图或首帧接续");
         }
         const dynamicFirst = dynamic ? plan.input.references?.find(ref => ref.usage === "first_frame") : undefined;
@@ -1171,10 +1181,13 @@ export class CanvasVideoDispatcher {
         return trimmed;
     }
 
-    /** 归档视频按区间裁切并落回归档：等裁切任务结束，返回带可核验 SHA-256 的归档件。 */
+    /** 归档视频按区间裁切并落回归档：等裁切任务结束，返回带可核验 SHA-256 的归档件。
+     *  同一父任务会裁两次不同输入（提交前裁源片尾 39 帧、收片后裁输出锁定前缀），
+     *  任务 ID 必须随裁切输入派生：同输入重试仍复用原回执，不同输入不能撞 ID。 */
     private async trimArchivedRange(taskId: string, storageKey: string, start: number, end: number,
         event: string, payload: Record<string, unknown>, failureLabel: string) {
-        const trimTaskId = `tela-continuation-trim-${taskId}`;
+        const trimTaskId = `tela-continuation-trim-${taskId}-${crypto.createHash("sha1")
+            .update(`${event}|${storageKey}|${start.toFixed(3)}|${end.toFixed(3)}`).digest("hex").slice(0, 12)}`;
         this.stores.tasks.addEvent(taskId, event, { ...payload, trimTaskId });
         const task = await this.concat.trim(storageKey, start, end, trimTaskId, taskId);
         const deadline = Date.now() + 30 * 60_000;

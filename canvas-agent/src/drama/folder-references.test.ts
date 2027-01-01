@@ -190,3 +190,22 @@ test("explicit v2 Picture order keeps a mixed prop/character sequence without fr
     save({...first,pictureOrder:[{...order[0],shotIds:[shots[1].id]},...order.slice(1)]});assert.throws(()=>readFolderProject(root),/outside its Clip/);
     save(first);put("project.json",{formatVersion:1,id:"demo",title:"剧",episodes:["episode-stable"]});assert.throws(()=>readFolderProject(root),/requires formatVersion 2/);
 });
+
+test("two archived looks of one asset in the same shots need a lookId-qualified Picture order slot",t=>{
+    const {root,base,put,shots,clips}=fixture(t);
+    put("project.json",{formatVersion:2,id:"demo",title:"剧",episodes:["episode-stable"]});
+    // The authored order puts the prop before two identity Pictures of one character.
+    shots[0].characters=[{assetId:"muli",lookId:"morning",presentation:"visible"},{assetId:"muli",lookId:"night",presentation:"visible"}];
+    const slot=(lookId?:string)=>({assetId:"muli",purpose:"identity",shotIds:[shots[0].id],...(lookId?{lookId}:{})});
+    const save=(pictureOrder:any)=>put(base+"/scenes/scene1.json",{id:"scene1",shots,clips:[{...clips[0],pictureOrder},...clips.slice(1)]});
+    const head=[{assetId:"bedroom",purpose:"environment",shotIds:[shots[0].id]},{assetId:"scroll",purpose:"prop",shotIds:[shots[0].id]}];
+    // Without lookId the selector cannot tell the two identity Pictures apart.
+    save([...head,slot(),slot()]);assert.throws(()=>readFolderProject(root),/Duplicate Picture order selector/);
+    save([...head,slot("morning"),slot("night")]);
+    const refs=resolveFolderReferences(readFolderProject(root))[0];
+    assert.deepEqual(refs.references.map(r=>[r.picture,r.assetId,r.purpose,r.lookId]),[[1,"bedroom","environment","default"],[2,"scroll","prop","default"],[3,"muli","identity","morning"],[4,"muli","identity","night"]]);
+    assert.equal(refs.issues.length,0);
+    // A lookId that names no live Picture of that slot is an explicit conflict, never a guess.
+    save([...head,slot("morning"),slot("special")]);
+    assert.match(resolveFolderReferences(readFolderProject(root))[0].issues.map(i=>i.code).join(","),/PICTURE_ORDER_CONFLICT/);
+});

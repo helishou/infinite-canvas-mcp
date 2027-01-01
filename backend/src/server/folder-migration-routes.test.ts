@@ -13,7 +13,7 @@ import {EpisodeProductionService} from "../drama/production.js";
 import {directorHash,withoutDirectorProjection} from "../drama/director.js";
 import {emptyEpisodeProduction,dramaProductionPlanSchema} from "@basketikun/canvas-agent/drama/production-contract";
 import {readFolderProject,hashFolderFile} from "@basketikun/canvas-agent/drama/folder-project";
-import {readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
+import {readFolderHistory,folderClipInput} from "@basketikun/canvas-agent/drama/folder-execution";
 import {resolveFolderReferences,previewFolderLook} from "@basketikun/canvas-agent/drama/folder-references";
 import {applyFolderEditPlan} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {randomBytes} from "node:crypto";
@@ -174,4 +174,111 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     assert.equal((await call("verify",{directory:destination})).status,400);
     fs.writeFileSync(files["image:hero"].path,"tampered img");
     const blocked=await call("preview",sourceRequest);assert.equal(blocked.status,200);assert.ok(blocked.data.blocking.length>0);
+});
+
+
+test("migration models legacy reference shapes from the compiled Pictures: unmapped binding ids, clothing, duplicate identities, animal Subjects, Subject-less Pictures, recurring scenes and live continuation become exact folder Pictures with warnings, while stale historical receipts never block and a changed current Picture still does",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-migration-legacy-")),db=new BackendDatabase(path.join(tmp,"db.sqlite")),now="2026-01-01T00:00:00.000Z";
+    t.after(()=>{db.close();fs.rmSync(tmp,{recursive:true,force:true});});
+    db.upsertCanvasFolder({id:"legacy",name:"Legacy",isDrama:true,createdAt:now});
+    const files:Record<string,string>={};
+    for(const [key,name] of [["image:room","room"],["image:hero-turn","hero-turn"],["image:hero-outfit","hero-outfit"],["image:maid-a","maid-a"],["image:maid-b","maid-b"],["image:pig","pig"],["image:blocking","blocking"],["image:story","story"],["image:keyframe","keyframe"]] as const){
+        const filePath=path.join(tmp,name+".png");fs.writeFileSync(filePath,Buffer.from("bytes of "+name));
+        const sha256=createHash("sha256").update("bytes of "+name).digest("hex");
+        db.upsertMediaFile({storageKey:key,filePath,mimeType:"image/png",bytes:Buffer.byteLength("bytes of "+name),width:64,height:64,durationMs:null,createdAt:now,sha256});files[key]=sha256;
+    }
+    const binding=(id:string,provides:string[])=>({id,assetId:"asset-"+id,sourceNode:{projectId:"canvas",nodeId:id},selection:{mode:"node_selection"},provides,defaultFor:provides,applicableState:{}});
+    const hero={id:"hero",kind:"character",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"character",id:"hero"},pictureBindings:[binding("pb-hero-id",["identity"]),binding("pb-hero-outfit",["clothing"])]};
+    const room={id:"room",kind:"scene",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"scene",id:"room"},pictureBindings:[binding("pb-room",["environment"])]};
+    const maid={id:"maid",kind:"character",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"character",id:"maid"},pictureBindings:[binding("pb-maid-a",["identity"]),binding("pb-maid-b",["identity"])]};
+    const pig={id:"pig",kind:"animal",entityRef:{ownerKind:"canvas",ownerId:"shared",kind:"asset",id:"pig"},pictureBindings:[binding("pb-pig",["identity","prop"])]};
+    const usage=(subjectId:string,presentation:string,pictureBindingIds:string[],referencePurpose:string[])=>({subjectId,presentation,pictureBindingIds,referencePurpose,continuityFactIds:[],stateRequirements:[]});
+    const shot=(id:string,scene:string,subject_usages:unknown[])=>({id,source_scene_id:scene,scene_id:scene,timeline_id:"main",story_order:0,duration_frames:48,visual:"Legacy.",camera:{framing:"MS"},subject_usages,keyframes:[],utterance_refs:[]});
+    const source:any={version:2,prompt_assembly:{version:2},fps_num:24,fps_den:1,background_music_enabled:false,ledger:{contract_version:2,facts:[],timelines:[{id:"main",start_frame:0}],initial:[],events:[],requirements:[],coverage:[]},
+        script_scenes:[{id:"S1",scene_id:"S1",scene_name:"Yard",text:"Yard"},{id:"S2",scene_id:"S2",scene_name:"Hall",text:"Hall"}],asset_plan:[],character_registry:[{id:"hero",name:"Hero"},{id:"maid",name:"Maid"}],scene_registry:[{id:"room",name:"Room"}],subject_registry:[hero,room,maid,pig],
+        shots:[shot("a","S1",[usage("hero","visible",["pb-hero-id","pb-hero-outfit"],["identity","clothing"])]),shot("b","S1",[usage("maid","visible",["pb-maid-a","pb-maid-b"],["identity"])]),shot("c","S2",[usage("room","state_context",[],["environment"])]),shot("d","S1",[usage("pig","visible",["pb-pig"],["prop"])]),shot("e","S1",[usage("hero","visible",["pb-hero-id"],["identity"])])],
+        segments:[{id:"c1",timeline_id:"main",shot_ids:["a"],mode:"Ref2VA"},{id:"c2",timeline_id:"main",shot_ids:["c"],mode:"Ref2VA"},{id:"c3",timeline_id:"main",shot_ids:["b"],mode:"Ref2VA"},{id:"c4",timeline_id:"main",shot_ids:["d","e"],mode:"Ref2VA"}],utterances:[]};
+    const draft=emptyEpisodeProduction();draft.director={schemaVersion:1,engine:{commit:"a".repeat(40),patchVersion:"test",runtimeId:"test",version:"test"},source,sourceHash:directorHash(source),artifacts:[],modules:{},unresolved:[],executionAuthorized:false,boundaries:[],assets:{},shotInputs:{}} as any;
+    const pic=(r:Record<string,unknown>)=>({assetId:"asset-"+String(r.id),usage:"reference",mediaType:"image",enabled:true,label:String(r.label??""),tags:[],mediaBinding:"fixed_archive",...r});
+    // Exact legacy shapes observed in production: a turnaround without binding id or
+    // purpose, a clothing picture, two identities for one Subject, an animal typed
+    // as prop, Subject-less blocking/storyboard/keyframe Pictures, and a visible
+    // Subject whose shared picture is gone (no reference at all).
+    const segments=[
+        {id:"p1",duration:2,prompt:"<Picture 1> <Picture 2> <Picture 3>",referenceBindings:[pic({id:"t",subjectId:"hero",role:"character_turnaround",storageKey:"image:hero-turn",label:"hero · hero"}),pic({id:"o",subjectId:"hero",role:"character_identity",pictureBindingId:"pb-hero-outfit",picturePurpose:["clothing"],storageKey:"image:hero-outfit"}),pic({id:"k",role:"blocking",storageKey:"image:blocking",label:"站位参考（按用户确认图）"})]},
+        {id:"p2",duration:2,tailFrameContinuation:true,prompt:"<Picture 1>",referenceBindings:[pic({id:"r",subjectId:"room",role:"scene",picturePurpose:["environment"],storageKey:"image:room"})]},
+        {id:"p3",duration:2,prompt:"<Picture 1> <Picture 2>",referenceBindings:[pic({id:"ma",subjectId:"maid",role:"character_identity",pictureBindingId:"pb-maid-a",picturePurpose:["identity"],storageKey:"image:maid-a"}),pic({id:"mb",subjectId:"maid",role:"character_identity",pictureBindingId:"pb-maid-b",picturePurpose:["identity"],storageKey:"image:maid-b"})]},
+        {id:"p4",duration:4,prompt:"<Picture 1> <Picture 2> <Picture 3> <Picture 4>",referenceBindings:[pic({id:"pg",subjectId:"pig",role:"prop",pictureBindingId:"pb-pig",picturePurpose:["prop"],storageKey:"image:pig"}),pic({id:"s",role:"storyboard",storageKey:"image:story"}),pic({id:"f",role:"keyframe",usage:"first_frame",storageKey:"image:keyframe",label:"KB10 定稿起幅关键帧"})]}
+    ].map((segment,i)=>({...segment,taskMode:"ref2va",productionClipProjection:{targetId:"c"+(i+1)}}));
+    db.createCanvasProject({id:"canvas",title:"Legacy",nodes:[{id:"h3",type:"minimax-h3:video",metadata:{productionOwnerKind:"episode",productionOwnerId:"ep",segments}}],connections:[]});
+    db.upsertDramaEpisode({id:"ep",dramaId:"legacy",episodeNumber:3,title:"Episode",synopsis:"",sourceText:"原文",canvasId:"canvas",createdAt:now,updatedAt:now});
+    db.db.prepare("INSERT INTO episode_productions(episode_id,revision,draft_json,published_version,updated_at) VALUES(?,?,?,?,?)").run("ep",4,JSON.stringify(withoutDirectorProjection(draft)),0,now);
+    // Historical receipts: one stale digest for a Picture that still exists, one archive that is gone.
+    const log=(id:string,references:unknown[])=>db.db.prepare("INSERT INTO generation_logs(id,project_id,node_id,segment_id,status,platform,references_json,outputs_json,started_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(id,"canvas","h3","p1","failed","test",JSON.stringify(references),"[]",now,now,now);
+    log("log-stale",[{storageKey:"image:hero-turn",sha256:"0".repeat(64),mediaType:"image"}]);log("log-gone",[{storageKey:"image:gone",sha256:"1".repeat(64),mediaType:"image"}]);
+    const migration=new FolderMigrationService(db,new EpisodeProductionService(db,undefined,tmp));
+    const preview=migration.preview("legacy",["ep"]),messages=preview.warnings.map(w=>w.message).join("\n");
+    assert.deepEqual(preview.blocking,[],JSON.stringify(preview.warnings));
+    assert.match(messages,/character_turnaround→character_identity/);
+    assert.match(messages,/Picture 3 without a Subject is represented as a folder prop asset: 站位参考（按用户确认图）/);
+    assert.match(messages,/Picture 1 without a Subject is represented as a folder prop asset: asset-s/);
+    assert.match(messages,/usage first_frame is represented as an ordinary reference picture/);
+    assert.match(messages,/Visible Subject hero has no reference picture in the original; no folder entry was created/);
+    assert.match(messages,/copied as separate scene run S1-r2/);
+    assert.match(messages,/promoted onto the adjacent edge: tailFrame/);
+    // The authored Prompt names a Picture the original could not compile either (shot e has no hero picture).
+    assert.match(messages,/Authored prompt refers to absent Picture\(s\) 4: the original compiles the same Picture set/);
+    assert.match(messages,/Historical archive log-stale: digest differs from the current archived bytes/);
+    assert.match(messages,/Historical archive log-gone: missing, unsupported or changed archived media/);
+    assert.ok(!messages.includes("State-context Subject room"),"a scene environment keeps its original meaning");
+    const destination=path.join(tmp,"legacy-copy");
+    const copied=migration.copy("legacy",["ep"],preview.planHash,destination);
+    assert.equal(copied.sourceUnchanged,true);
+    const folder=readFolderProject(destination),ep=folder.episodes.ep,resolved=resolveFolderReferences(folder);
+    assert.deepEqual(ep.scenes,["S1","S2","S1-r2"]);
+    assert.ok(ep.sceneRecords["S1-r2"].legacySceneId==="S1"&&ep.sceneRecords["S1"].legacySceneId==="S1");
+    assert.deepEqual(ep.boundaries,[{from:"c2",to:"c3",tailFrame:true,motionContext:false,videoContinuation:false,reason:"Live physical Clip continuation flag migrated onto the formal adjacent edge"}]);
+    // The exact compiled Picture bytes in the exact compiled order, per Clip (the
+    // original compiler submits storyboard Pictures first, so c4 is story, pig, keyframe).
+    const order=Object.fromEntries(resolved.map(r=>[r.clipId,r.references.map(p=>p.sha256)]));
+    assert.deepEqual(order,{c1:[files["image:hero-turn"],files["image:hero-outfit"],files["image:blocking"]],c2:[files["image:room"]],c3:[files["image:maid-a"],files["image:maid-b"]],c4:[files["image:story"],files["image:pig"],files["image:keyframe"]]});
+    assert.ok(resolved.every(r=>!r.issues.length),JSON.stringify(resolved.flatMap(r=>r.issues)));
+    assert.deepEqual(resolved.find(r=>r.clipId==="c4")!.references.map(p=>p.shotIds),[["d"],["d"],["d"]]);
+    assert.deepEqual(resolved.find(r=>r.clipId==="c3")!.references.map(p=>[p.kind,p.purpose,p.role]),[["character","identity","character_identity"],["character","identity","character_identity"]]);
+    const c1Refs=resolved.find(r=>r.clipId==="c1")!.references;
+    assert.deepEqual(c1Refs.map(p=>p.kind),["character","character","prop"]);
+    assert.notEqual(c1Refs[0].lookId,c1Refs[1].lookId);
+    assert.deepEqual(c1Refs.map(p=>[p.purpose,p.role]),[["identity","character_identity"],["identity","character_identity"],["prop","prop"]]);
+    const maidAsset=Object.values(folder.assets).find(a=>a.legacySubjectId==="maid")!,pigAsset=Object.values(folder.assets).find(a=>a.legacySubjectId==="pig")!;
+    assert.equal(maidAsset.kind,"character");assert.equal(Object.keys(maidAsset.looks).length,2);assert.equal(pigAsset.kind,"prop");
+    assert.equal(Object.values(folder.assets).filter(a=>a.legacySubjectId==="picture:"+files["image:blocking"]).length,1);
+    // Every resolved Picture byte is an exact copy of the archived media.
+    for(const r of resolved)for(const p of r.references)assert.equal(hashFolderFile(destination,p.file),p.sha256);
+    assert.equal(migration.verify(destination).folderMatches,true);
+    // The folder opens and compiles with the normal resolver; only the Clip whose
+    // Prompt already named an absent Picture in the original is flagged by the folder too.
+    for(const clip of resolved)if(clip.clipId!=="c4")folderClipInput(folder,"ep",clip.clipId);
+    assert.throws(()=>folderClipInput(folder,"ep","c4"),/absent Picture 4/);
+    // Independent problem classes in different places — a running pipeline (drama), a
+    // changed current Picture (c1) and a changed selected take (c3) — are all reported
+    // by one preview, each with its own context and a stable class; the historical
+    // warnings above never block, and the Clips they belong to are still validated.
+    fs.writeFileSync(path.join(tmp,"hero-turn.png"),"tampered");
+    const takePath=path.join(tmp,"take.mp4");fs.writeFileSync(takePath,"take bytes");
+    db.upsertMediaFile({storageKey:"video:take",filePath:takePath,mimeType:"video/mp4",bytes:10,width:64,height:64,durationMs:2000,createdAt:now,sha256:createHash("sha256").update("take bytes").digest("hex")});
+    db.db.prepare("INSERT INTO clip_video_versions(episode_id,version,clip_id,segment_id,title,storage_key,source,kind,sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run("ep",1,"c3","p3","Take","video:take","take","video",createHash("sha256").update("take bytes").digest("hex"),now,now);
+    fs.writeFileSync(takePath,"tampered take");
+    db.db.prepare("INSERT INTO drama_pipelines(drama_id,status,review_mode,media_mode,pause_reason,revision,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)").run("legacy","running","auto","auto",null,0,now,now);
+    const blocked=migration.preview("legacy",["ep"]);
+    // The same changed take is reported by the episode-wide version scan and by its Clip.
+    assert.deepEqual(blocked.blockingSummary,{PIPELINE_RUNNING:1,REFERENCE_PICTURE_UNAVAILABLE:1,MEDIA_MISSING_OR_CHANGED:2},JSON.stringify(blocked.blocking));
+    assert.ok(blocked.blocking.every(i=>i.code&&i.code!=="OTHER"),JSON.stringify(blocked.blocking));
+    assert.equal(blocked.blocking.find(i=>i.code==="REFERENCE_PICTURE_UNAVAILABLE")?.clipId,"c1");
+    assert.deepEqual(blocked.blocking.filter(i=>i.code==="MEDIA_MISSING_OR_CHANGED").map(i=>[i.clipId??null,i.message]),[[null,"Archived version c3/1: missing, unsupported or changed archived media"],["c3","Historical video: missing, unsupported or changed archived media"]]);
+    assert.ok(blocked.blocking.every(i=>!/Historical archive|Historical reference|Historical output/.test(i.message)),JSON.stringify(blocked.blocking));
+    // Earlier blockers do not skip the final validation of the other Clips: c4's absent
+    // Picture is only found there, so it still appears while c1, c3 and the drama are blocked.
+    assert.ok(blocked.warnings.some(w=>w.clipId==="c4"&&/Authored prompt refers to absent Picture\(s\) 4/.test(w.message)),JSON.stringify(blocked.warnings.filter(w=>w.clipId==="c4")));
+    assert.throws(()=>migration.copy("legacy",["ep"],blocked.planHash,path.join(tmp,"blocked-copy")),/Migration blocked: PIPELINE_RUNNING: /);
+    assert.equal(fs.existsSync(path.join(tmp,"blocked-copy")),false);
 });

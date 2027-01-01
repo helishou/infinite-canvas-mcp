@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { canonicalProduction } from "./production-canonical.js";
-import { readFolderProject, type FolderProject, type FolderScene } from "./folder-project.js";
+import { readFolderProject, isFolderId, type FolderProject, type FolderScene } from "./folder-project.js";
 import { compileFolderPrompt, resolveFolderReferences } from "./folder-references.js";
 import { buildFolderEditPlan, type FolderEditPlan } from "./folder-transactions.js";
 
@@ -14,7 +14,6 @@ export type FolderChangeSpec = {version:1;operations:FolderOperation[]};
 
 const own=<T>(values:Readonly<Record<string,T>>|undefined,key:string):T|undefined=>
     values&&Object.hasOwn(values,key)?values[key]:undefined;
-const identifier=/^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 function parseSpec(raw:unknown):FolderChangeSpec {
     if(!raw||typeof raw!=="object"||Array.isArray(raw))throw new Error("Expected a version 1 edit plan");
@@ -23,25 +22,25 @@ function parseSpec(raw:unknown):FolderChangeSpec {
     const operations=spec.operations.map((op:any)=>{
         if(!op||typeof op!=="object")throw new Error("Invalid edit operation");
         if(op.type==="set_character_default_look"){
-            if(!identifier.test(op.characterId)||!identifier.test(op.lookId))throw new Error("Invalid character default look operation");
+            if(!isFolderId(op.characterId)||!isFolderId(op.lookId))throw new Error("Invalid character default look operation");
             return {type:op.type,characterId:op.characterId,lookId:op.lookId};
         }
         if(op.type==="set_episode_character_look"){
-            if(!identifier.test(op.episodeId)||!identifier.test(op.characterId)||!identifier.test(op.lookId))throw new Error("Invalid episode character look operation");
+            if(!isFolderId(op.episodeId)||!isFolderId(op.characterId)||!isFolderId(op.lookId))throw new Error("Invalid episode character look operation");
             return {type:op.type,episodeId:op.episodeId,characterId:op.characterId,lookId:op.lookId};
         }
         if(op.type==="set_scene_environment"){
-            if(!identifier.test(op.sceneId)||!identifier.test(op.assetId)||op.lookId!==undefined&&!identifier.test(op.lookId)||
-                op.episodeId!==undefined&&!identifier.test(op.episodeId)||
-                op.sceneIds!==undefined&&(!Array.isArray(op.sceneIds)||op.sceneIds.some((id:unknown)=>typeof id!=="string"||!identifier.test(id)))||
-                op.targetIds!==undefined&&(!Array.isArray(op.targetIds)||op.targetIds.some((id:unknown)=>typeof id!=="string"||!identifier.test(id))))
+            if(!isFolderId(op.sceneId)||!isFolderId(op.assetId)||op.lookId!==undefined&&!isFolderId(op.lookId)||
+                op.episodeId!==undefined&&!isFolderId(op.episodeId)||
+                op.sceneIds!==undefined&&(!Array.isArray(op.sceneIds)||op.sceneIds.some((id:unknown)=>typeof id!=="string"||!isFolderId(id)))||
+                op.targetIds!==undefined&&(!Array.isArray(op.targetIds)||op.targetIds.some((id:unknown)=>typeof id!=="string"||!isFolderId(id))))
                 throw new Error("Invalid scene environment operation");
             return {type:op.type,sceneId:op.sceneId,assetId:op.assetId,...(op.lookId===undefined?{}:{lookId:op.lookId}),
                 ...(op.episodeId===undefined?{}:{episodeId:op.episodeId}),...(op.sceneIds===undefined?{}:{sceneIds:op.sceneIds}),
                 ...(op.targetIds===undefined?{}:{targetIds:op.targetIds})};
         }
         if(op.type==="set_clip_prompt"){
-            if(!identifier.test(op.episodeId)||!identifier.test(op.clipId)||typeof op.prompt!=="string"||!op.prompt.trim())
+            if(!isFolderId(op.episodeId)||!isFolderId(op.clipId)||typeof op.prompt!=="string"||!op.prompt.trim())
                 throw new Error("Invalid clip prompt operation");
             return {type:op.type,episodeId:op.episodeId,clipId:op.clipId,prompt:op.prompt};
         }

@@ -3,11 +3,11 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {directingRulesSchema} from "./directing-rules.js";
+import {folderIdSchema,folderIdPathRegExp,folderPortablePart as portablePart} from "./folder-id.js";
+export {folderIdPattern,isFolderId,folderIdSchema,folderIdPathRegExp} from "./folder-id.js";
 
-const reserved = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-const portablePart = (part: string) => !!part && part !== "." && part !== ".." &&
-    !/[<>:"/\\|?*\u0000-\u001f]/.test(part) && !/[. ]$/.test(part) && !reserved.test(part);
-const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/).refine(portablePart, "Unsafe identifier");
+const identifier = folderIdSchema;
+const virtualPromptPath = folderIdPathRegExp("episodes\\/{id}\\/prompts\\/{id}\\.md");
 const relativeFile = z.string().refine(value => value.split("/").every(portablePart), "Expected a portable relative path");
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const title = z.string().min(1);
@@ -30,8 +30,10 @@ export const folderShotSchema = z.object({
 // A logical slot orders resolved references without freezing an inherited look.
 // The asset, purpose and contributing stable shots must identify exactly one
 // live Picture. Version 2 prevents older readers silently ignoring the order.
-const pictureOrderSlot=z.object({assetId:identifier,purpose:z.enum(["identity","body","environment","prop"]),shotIds:z.array(identifier).min(1)}).strict();
-export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoSize:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
+// `lookId` is only needed when one asset contributes several Pictures with the
+// same purpose to the same shots (two archived looks of one character).
+const pictureOrderSlot=z.object({assetId:identifier,purpose:z.enum(["identity","body","environment","prop"]),shotIds:z.array(identifier).min(1),lookId:identifier.optional()}).strict();
+export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
 export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();
@@ -171,7 +173,7 @@ export function readFolderProject(root:string,options?:FolderReadOptions):Folder
         const overridden=overrides.delete(relative);
         let file:string;
         if(overridden&&options?.allowMissingPromptOverrides?.includes(relative)){
-            if(!/^episodes\/[A-Za-z0-9][A-Za-z0-9_-]*\/prompts\/[A-Za-z0-9][A-Za-z0-9_-]*\.md$/.test(relative)||!relativeFile.safeParse(relative).success)fail("UNSAFE_PATH",relative,"Only explicitly named new prompt files may be virtual");
+            if(!virtualPromptPath.test(relative)||!relativeFile.safeParse(relative).success)fail("UNSAFE_PATH",relative,"Only explicitly named new prompt files may be virtual");
             const parent=resolveEntry(root,relative.slice(0,relative.lastIndexOf("/")),true);
             file=path.join(parent,relative.slice(relative.lastIndexOf("/")+1));
             const stat=fs.lstatSync(file,{throwIfNoEntry:false});
@@ -240,6 +242,14 @@ export function readFolderProject(root:string,options?:FolderReadOptions):Folder
             assets[asset.id]=asset;
         }
     }
+    // One asset per name and kind: the same character, scene or prop is one asset
+    // with several looks, never same-name siblings that only differ by a suffix.
+    const named=map<string>();
+    for(const asset of Object.values(assets)){
+        const file="assets/"+kinds[asset.kind]+"/"+asset.id,key=asset.kind+"/"+asset.name.normalize("NFKC").trim().replace(/\s+/g," ").toLowerCase(),first=own(named,key);
+        if(first)fail("DUPLICATE_NAME",file,"Two "+asset.kind+" assets share the name "+asset.name+": "+first+" and "+file+"; keep one asset and give the other pictures to it as looks");
+        named[key]=file;
+    }
     const verifyAsset=(id:string,file:string,kind?:FolderAsset["kind"],lookId?:string)=>{
         const asset=own(assets,id);
         if(!asset)fail("MISSING_ASSET",file,"Unknown asset: "+id);
@@ -279,7 +289,8 @@ export function readFolderProject(root:string,options?:FolderReadOptions):Folder
                     for(const slot of clip.pictureOrder){
                         verifyAsset(slot.assetId,file);unique(slot.shotIds,file);
                         if(slot.shotIds.some(id=>!clip.shotIds.includes(id)))fail("PICTURE_ORDER_SCOPE",file,"Picture order refers to a shot outside its Clip");
-                        const selector=JSON.stringify([slot.assetId,slot.purpose,[...slot.shotIds].sort()]);
+                        // Several archived looks of one asset may fill the same purpose in the same shots.
+                        const selector=JSON.stringify([slot.assetId,slot.purpose,[...slot.shotIds].sort(),slot.lookId??null]);
                         if(selectors.has(selector))fail("PICTURE_ORDER_DUPLICATE",file,"Duplicate Picture order selector");
                         selectors.add(selector);
                     }

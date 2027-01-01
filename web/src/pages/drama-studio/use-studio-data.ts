@@ -211,6 +211,12 @@ export type StudioClipMedia = {
     videoDurationSec?: number;
     status: string;
     inputOutdated: boolean;
+    /** 段级输入锁：锁定后后台同步/批量投影不得改写本段创作输入或自动标脏。 */
+    inputLocked?: boolean;
+    inputLockedAt?: string;
+    /** 段归档：归档段从主列表隐藏，可在「已归档」视图恢复；不影响画布与成片。 */
+    archived?: boolean;
+    archivedAt?: string;
     /** 产生当前视频的 generation_log id（画布段 results[].generationLogId），用于回查产物时间。 */
     generationLogId?: string;
     provenance?: SelectedClipProvenanceSummary;
@@ -795,6 +801,10 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             ...(matchingEvidence ? { serverTaskId: state?.videoTaskId, serverParentId: state?.videoParentTaskId,
                 serverStatus: state?.videoStatus, serverWaitReason: state?.waitReason } : {}),
             inputOutdated: Boolean(s.inputOutdated),
+            inputLocked: s.inputLocked === true,
+            inputLockedAt: typeof s.inputLockedAt === "string" ? s.inputLockedAt : undefined,
+            archived: s.archived === true,
+            archivedAt: typeof s.archivedAt === "string" ? s.archivedAt : undefined,
             generationLogId: String(r.generationLogId || s.generationLogId || "") || undefined,
             ...takeSelectionEvidence(chosen),
             errorDetails: effectiveError || undefined,

@@ -1,15 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import {createHash,randomUUID} from "node:crypto";
-import {type FolderProject,folderProjectSchema,folderEpisodeSchema,folderSceneSchema,folderAssetSchema,resolveFolderPath,hashFolderFile} from "./folder-project.js";
+import {type FolderProject,folderProjectSchema,folderEpisodeSchema,folderSceneSchema,folderAssetSchema,resolveFolderPath,hashFolderFile,isFolderId,folderIdPattern} from "./folder-project.js";
 import {withFolderLock,pendingFolderJournals} from "./folder-transactions.js";
 import {canonicalProduction} from "./production-canonical.js";
 
 const sha=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
 const hex=(value:unknown):value is string=>typeof value==="string"&&/^[a-f0-9]{64}$/.test(value);
-const stableId=(value:unknown):value is string=>typeof value==="string"&&/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(value);
+const stableId=isFolderId;
 const safePart=(part:string)=>!!part&&part!=="."&&part!==".."&&!/[<>:"/\\|?*\u0000-\u001f]/.test(part)&&!/[. ]$/.test(part)&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part);
-const sourcePath=(file:string)=>file.split("/").every(safePart)&&(file==="project.json"||(/^story\//.test(file)&&file.toLowerCase().endsWith(".md"))||/^assets\/(characters|scenes|props)\/[A-Za-z0-9][A-Za-z0-9_-]*\/asset\.json$/.test(file)||/^episodes\/[A-Za-z0-9][A-Za-z0-9_-]*\/(episode\.json|script\.md|selections\.json|scenes\/[A-Za-z0-9][A-Za-z0-9_-]*\.json|prompts\/[A-Za-z0-9][A-Za-z0-9_-]*\.md)$/.test(file));
+const assetSourcePath=new RegExp("^assets/(characters|scenes|props)/"+folderIdPattern+"/asset\\.json$","u");
+const episodeSourcePath=new RegExp("^episodes/"+folderIdPattern+"/(episode\\.json|script\\.md|selections\\.json|scenes/"+folderIdPattern+"\\.json|prompts/"+folderIdPattern+"\\.md)$","u");
+const sourcePath=(file:string)=>file.split("/").every(safePart)&&(file==="project.json"||(/^story\//.test(file)&&file.toLowerCase().endsWith(".md"))||assetSourcePath.test(file)||episodeSourcePath.test(file));
 function checkedDir(root:string,parts:string[],create=false):string {
     let current=path.resolve(root);
     for(const part of ["",...parts]){
