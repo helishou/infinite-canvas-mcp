@@ -267,3 +267,22 @@ test("interruption after pointer swap exposes no receipt until exact journal rec
     assert.deepEqual(readFolderAssetImageReceipt(root,request.operationId),receipt);
     assert.equal(readFolderProject(root).inputHashes[receipt.file],request.sha256);
 });
+
+test("asset slots isolate body, scene and prop adoption even for identical original bytes",t=>{
+    const {root,write,request,asset}=imageFixture(t);
+    write(assetFile,json({...asset,looks:{...asset.looks,a:{portrait:"a.png",fullbody:"a.png"}}}));
+    const body=adoptFolderAssetImage(root,{...request,slot:"fullbody"});
+    const look=readFolderProject(root).assets.hero.looks.a;
+    assert.equal(look.portrait,"a.png");
+    assert.equal(look.fullbody,path.basename(body.file));
+    assert.throws(()=>adoptFolderAssetImage(root,{...request,slot:"portrait"}),FolderEditConflict);
+    for(const kind of ["scene","prop"]){
+        const dir="assets/"+kind+"s/"+kind;
+        write(dir+"/asset.json",json({kind,id:kind,name:kind,defaultLook:"a",looks:{a:{main:"base.png"}}}));
+        write(dir+"/base.png","fixture-a");
+        const change={...request,assetId:kind,operationId:kind,expectedFile:dir+"/base.png"};
+        assert.throws(()=>adoptFolderAssetImage(root,{...change,slot:"portrait"}));
+        const result=adoptFolderAssetImage(root,change);
+        assert.equal(readFolderProject(root).assets[kind].looks.a.main,path.basename(result.file));
+    }
+});

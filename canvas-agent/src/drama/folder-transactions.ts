@@ -590,14 +590,24 @@ export function applyFolderStructuralTransaction(root:string,transaction:FolderS
     });
 }
 
+export type FolderAssetImageSlot = "portrait"|"main"|"fullbody";
+export function folderImageSlot(asset:FolderProject["assets"][string],lookId:string,slot?:FolderAssetImageSlot){
+    if(!Object.hasOwn(asset.looks,lookId))throw Error("Unknown asset look");
+    const look=asset.looks[lookId];
+    const field=slot??(asset.kind!=="character"?"main":look.portrait!=null?"portrait":look.main!=null?"main":"fullbody");
+    if((field!=="main"&&asset.kind!=="character")||!["portrait","main","fullbody"].includes(field)||!look[field])
+        throw Error("Invalid asset image slot");
+    return field;
+}
 export type FolderAssetImageInput = {
+    slot?:FolderAssetImageSlot;
     projectId:string; assetId:string; lookId:string; expectedSha256:string;
     expectedFile?:string; restoreFile?:string; operationId:string; workspaceId:string;
     nodeId:string; bytes:Buffer; sha256:string; extension:string;
 };
 export type FolderAssetImageReceipt = Pick<FolderAssetImageInput,
     "operationId"|"projectId"|"workspaceId"|"nodeId"|"assetId"|"lookId"|"sha256"> & {
-    requestHash:string; file:string; previousFile:string; previousSha256:string; planId:string;
+    slot?:FolderAssetImageSlot; requestHash:string; file:string; previousFile:string; previousSha256:string; planId:string;
 };
 type AssetImageRecord = {
     version:1; committed:boolean; before:string; receipt:FolderAssetImageReceipt;
@@ -649,8 +659,8 @@ export function adoptFolderAssetImage(root:string,input:FolderAssetImageInput):F
     const extension=input.extension.replace(/^\./,"").toLowerCase();
     if(![operationId,projectId,workspaceId,nodeId,assetId,lookId].every(id=>typeof id==="string"&&id.trim())||
         !hex(expectedSha256)||!hex(sha256)||!Buffer.isBuffer(input.bytes)||!input.bytes.length||sha(input.bytes)!==sha256||
-        !/^(png|jpe?g|webp|avif|gif)$/.test(extension))throw Error("Invalid character image request");
-    const identity={operationId,projectId,workspaceId,nodeId,assetId,lookId,sha256};
+        !/^(png|jpe?g|webp|avif|gif)$/.test(extension))throw Error("Invalid asset image request");
+    const identity={operationId,projectId,workspaceId,nodeId,assetId,lookId,sha256,...(input.slot?{slot:input.slot}:{})};
     const requestHash=sha(JSON.stringify({...identity,expectedSha256,expectedFile,restoreFile,extension}));
     return withFolderLock(root,requestHash,()=>{
         const saved=assetImageRecord(root,operationId);
@@ -659,14 +669,14 @@ export function adoptFolderAssetImage(root:string,input:FolderAssetImageInput):F
         if(saved?.committed&&!recovering)return saved.receipt;
         const current=readFolderProject(root,{ordinaryRecoveryId:recovering?.planId,includeSourceFiles:true});
         const asset=current.assets[assetId];
-        if(current.project.id!==projectId||asset?.kind!=="character"||!Object.hasOwn(asset.looks,lookId))
+        if(current.project.id!==projectId||!asset||!Object.hasOwn(asset.looks,lookId))
             throw new FolderEditConflict([projectId,assetId,lookId]);
         const base=folderAssetRelativePath(asset)+"/",source=base+"asset.json";
         const look=asset.looks[lookId];
-        const field=look.portrait!=null?"portrait":look.main!=null?"main":"fullbody";
+        const field=folderImageSlot(asset,lookId,input.slot);
         if(!look[field])throw new FolderEditConflict([source]);
         const file=restoreFile??base+"refined-"+sha256+"."+extension;
-        if(!safeRelative(file)||!file.startsWith(base)||file===source)throw Error("Invalid character image path");
+        if(!safeRelative(file)||!file.startsWith(base)||file===source)throw Error("Invalid asset image path");
         const previousFile=recovering?saved!.receipt.previousFile:base+look[field];
         const liveFile=base+look[field];
         const switched=recovering&&liveFile===file&&current.inputHashes[file]===sha256;
