@@ -39,6 +39,7 @@ import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { compileReferenceSubmission, inferReferenceRole, inferReferenceMediaType, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import { segmentVideoPreflight, type PromptInput, type PromptInputs } from "../drama/pipeline/prompt-input.js";
 import { withProjectRead } from "../stores/canvas-project-storage.js";
+import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { reviewSegmentFingerprint, sampleReviewFingerprint } from "../drama/pipeline/episode-readiness.js";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { verifyScheduledVideoReuse } from "../drama/pipeline/workflow-reuse.js";
@@ -501,7 +502,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
         },
         reusableScheduledVideos: (projectId, candidates, params) => verifyScheduledVideoReuse(createStores(db), projectId, candidates, params),
         readPromptInputs(episodeId, includeHistoricalTarget, executionOnly) {
-            return withProjectRead(db.db, () => {
+            const compute = (allowReconcile: boolean) => withProjectRead(db.db, () => {
                 const info = service.episodeInfo(episodeId);
                 const director = service.getForRead(episodeId).draft.director;
                 const source = director?.source;
@@ -522,8 +523,46 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                         } catch { /* unverifiable input cannot be admitted */ }
                     }
                 }
-                return result;
+                // 执行读取＝作者选择执行。手写正文（promptCustom）的两类过期都在此收敛：
+                // 状态行因输入变更落 stale（有正文无归属任务）、或 promptSourceHash 与
+                // 当前源稿漂移。提交即确认：状态行补记授权终态、哈希一次回章，
+                // 由调用方在只读快照外原子写入，不再要求作者逐段点"确认并保存"。
+                // 编译正文不在此列（应重新编译而非补确认）。
+                const stamps: Array<{ type: "update_h3_segment"; nodeId: string; segmentId: string; patch: { promptSourceHash: string } }> = [];
+                const confirmState: string[] = [];
+                if (executionOnly && allowReconcile && project && director?.sourceHash) {
+                    for (const [segmentId, input] of result) {
+                        if (input.promptStatus !== "stale" || input.activeWriter || !input.nodeId || !input.clipId) continue;
+                        const node = (project.nodes as any[]).find(node=>node.id===input.nodeId);
+                        const clip = node?.metadata?.segments?.find((segment:any)=>segment.id===input.clipId);
+                        if (clip?.promptCustom !== true || typeof clip?.prompt !== "string" || !clip.prompt.trim()) continue;
+                        if (clip.promptSourceHash !== director.sourceHash) {
+                            stamps.push({ type: "update_h3_segment", nodeId: input.nodeId, segmentId: input.clipId, patch: { promptSourceHash: director.sourceHash } });
+                        }
+                        confirmState.push(segmentId);
+                    }
+                }
+                return { result, stamps, confirmState, projectId: project?.id };
             });
+            const first = compute(true);
+            if (first.confirmState.length) {
+                db.db.exec("BEGIN IMMEDIATE");
+                try {
+                    for (const segmentId of first.confirmState) completeAuthorizedPromptWrite(db.db, episodeId, segmentId);
+                    db.db.exec("COMMIT");
+                } catch (error) { db.db.exec("ROLLBACK"); throw error; }
+            }
+            if ((first.stamps.length || first.confirmState.length) && first.projectId) {
+                if (first.stamps.length) {
+                    db.applyCanvasProjectOperations(first.projectId, undefined, first.stamps as never, {
+                        runtimeWrite: true,
+                        operationId: `exec-prompt-confirm:${episodeId}:${first.stamps.length}`,
+                        source: { kind: "system", clientId: "execution-only-prompt-reconcile" },
+                    });
+                }
+                return compute(false).result;
+            }
+            return first.result;
         },
         readSampleFingerprint(episodeId) {
             const episode = db.getDramaEpisode(episodeId);

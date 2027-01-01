@@ -865,6 +865,43 @@ test("current H3 batch only marks pending members waiting and never revives comp
     assert.equal(view()["E01-SEG02"].execution,undefined);
 });
 
+test("execution-only 执行读取对漂移的手写正文一次回章；编译正文保持过期", async (t) => {
+    const { db } = fixture(t);
+    const draft = { ...emptyEpisodeProduction(), director: {
+        schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
+        sourceHash: "e".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
+        source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 }, shots: [],
+            segments: [{ id: "E01-SEG01", shot_ids: ["s1"], mode: "T2VA" }, { id: "E01-SEG02", shot_ids: ["s2"], mode: "T2VA" }] },
+        assets: {}, artifacts: [] } };
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,updated_at) VALUES ('ep',1,?,'2026-01-01')")
+        .run(JSON.stringify(draft));
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1", patch: { promptSourceHash: "d".repeat(64), referenceBindings: [] } },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-2", patch: { promptSourceHash: "d".repeat(64), referenceBindings: [] } },
+    ], { runtimeWrite: true });
+    // 状态行路径：输入变更把两段都落成 stale（有正文无归属任务），与哈希漂移并存。
+    for (const segmentId of ["E01-SEG01", "E01-SEG02"]) {
+        db.db.prepare("INSERT INTO episode_segment_prompt_states (episode_id,segment_id,prompt_status,prompt_error,prompt_revision,input_hash,task_id,updated_at) VALUES (?,?,'stale',NULL,1,'',NULL,'2026-01-01')")
+            .run("ep", segmentId);
+    }
+    const { service } = await serveProduction(t, db);
+    const reader = studioSegmentQueueReader(service);
+    const passive = reader.readPromptInputs("ep");
+    assert.equal(passive.get("E01-SEG01")?.promptStatus, "stale", "被动读取仍显示漂移");
+    const executed = reader.readPromptInputs("ep", undefined, true);
+    assert.equal(executed.get("E01-SEG01")?.promptStatus, "ready", "手写正文：提交即确认（状态行 ready 优先于派生 stale）");
+    assert.equal(typeof executed.get("E01-SEG01")?.executionFingerprint, "string", "回章后执行指纹可用");
+    assert.equal(executed.get("E01-SEG02")?.promptStatus, "stale", "编译正文不自动确认");
+    assert.equal(clipOf(db, "clip-1").promptSourceHash, "e".repeat(64), "回章写到当前源哈希");
+    assert.equal(clipOf(db, "clip-2").promptSourceHash, "d".repeat(64), "编译段哈希不动");
+    assert.equal(clipOf(db, "clip-1").prompt, "手写提示词", "正文一字不改");
+    const stateOf = (segmentId: string) => db.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id=?").get(segmentId)!;
+    assert.equal(stateOf("E01-SEG01").prompt_status, "ready", "状态行补记授权终态");
+    assert.equal(stateOf("E01-SEG02").prompt_status, "stale", "编译正文状态行不动");
+    const again = reader.readPromptInputs("ep", undefined, true);
+    assert.equal(again.get("E01-SEG01")?.promptStatus, "ready", "回章态稳定，不反复写");
+});
+
 test("Studio model completion with invented speech keeps old prompt and records writeback failure", t => {
     const {db} = fixture(t);
     const source = {version:2,prompt_assembly:{version:2},ledger:{contract_version:2},fps_num:24,fps_den:1,
