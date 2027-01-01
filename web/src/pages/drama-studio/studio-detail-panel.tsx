@@ -57,7 +57,7 @@ import { studioPromptDrafts } from "./studio-prompt-drafts";
 import { SegmentEditorSplit } from "./studio-segment-editor-layout";
 import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, type PreviewPlayback } from "./studio-preview-playback";
 import { StudioTakeComparison } from "./studio-take-comparison";
-import { listPlayableSegmentVersions } from "./studio-version-clip-videos";
+import { listPlayableSegmentVersions, shouldFetchSegmentVersionHistory } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
 import { matchingSubmissionPlan, reorderReferenceIds, studioClipReferences } from "./studio-clip-references";
@@ -3004,9 +3004,10 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
     const canCompareTake = Boolean(previewedTake && currentTake && previewedTake.id !== currentTake.id);
     const comparingTake = canCompareTake && compareTake ? previewedTake : undefined;
     const versionsError = activeVersionRead?.error ?? "";
-    const versionsLoading = Boolean(editingSegmentId && !activeVersionRead);
+    const shouldLoadVersions = shouldFetchSegmentVersionHistory(historyOpen, editingSegmentId, versionOwner, activeVersionRead?.owner);
+    const versionsLoading = Boolean(historyOpen && editingSegmentId && !activeVersionRead);
     useEffect(() => {
-        if (!editingSegmentId) return;
+        if (!shouldLoadVersions || !editingSegmentId) return;
         let cancelled = false;
         Promise.resolve(versionsLoaderRef.current?.(editingSegmentId) ?? [])
             .then((rows) => { if (!cancelled) setVersionRead({ owner: versionOwner, rows }); })
@@ -3014,7 +3015,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                 if (!cancelled) setVersionRead({ owner: versionOwner, rows: [], error: (error as Error)?.message || "读取生成历史失败" });
             });
         return () => { cancelled = true; };
-    }, [editingSegmentId, versionOwner]);
+    }, [editingSegmentId, shouldLoadVersions, versionOwner]);
     // Backend 提供模型解析，制作段与画布 Clip 不互猜 ID。
     const [segmentVideoModelRead, setSegmentVideoModelRead] = useState<{ episodeId: string; value: StudioClipVideoModels }>();
     const { models: segmentVideoModels, explicit: segmentModelOverrides } =
@@ -5664,9 +5665,9 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     <div className="rounded-[8px] border border-border p-2" data-studio-segment-versions aria-busy={versionsLoading}>
                                         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1">
                                             <span className="text-xs font-semibold">{currentTake ? `当前版本 ${currentTake.version ? "V" + currentTake.version : "画布留存"}` : c.videoUrl ? "当前视频 · 版本未核实" : "暂无当前视频"} · {versionsLoading ? "读取中" : `共 ${segmentVersions.length} 版`}</span>
-                                            <button type="button" aria-label="刷新版本列表" onClick={() => setVersionReload((n) => n + 1)} className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground" data-studio-versions-refresh>
+                                            {historyOpen ? <button type="button" aria-label="刷新版本列表" onClick={() => setVersionReload((n) => n + 1)} className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground" data-studio-versions-refresh>
                                                 <RefreshCw className="size-3" /> 刷新
-                                            </button>
+                                            </button> : null}
                                         </div>
                                         <div className="mb-2 flex flex-wrap gap-2">
                                             <button type="button" aria-expanded={historyOpen} data-studio-history-toggle onClick={() => { setHistoryOpen(v => !v); setPreviewVersion(null); setCompareTake(false); setPromptFocusMode(false); if (historyOpen) setEditorRatio(65); }} className="rounded-md border border-border px-2.5 py-1.5 text-xs">{t(historyOpen ? "studioLayout.immersiveEditor.returnCurrent" : "studioLayout.immersiveEditor.history")}</button>

@@ -53,6 +53,11 @@ export function listPlayableSegmentVersions<T extends { storageKey: string; url:
     return rows.filter((row) => Boolean(row.storageKey && row.url && (row.version !== null || row.canvasKept)));
 }
 
+/** Keep the current take preview independent from the potentially large history read. */
+export function shouldFetchSegmentVersionHistory(open: boolean, segmentId: string | undefined, requestedOwner: string, loadedOwner?: string) {
+    return open && Boolean(segmentId) && loadedOwner !== requestedOwner;
+}
+
 export type TakePromptEvidence = { authoredPrompt?: string; compiledPrompt?: string; providerPrompt?: string };
 
 /** Exact saved input; absence is not a match, and a storageKey is not a take ID. */
