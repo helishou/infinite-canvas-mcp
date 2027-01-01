@@ -103,7 +103,7 @@ function highlightAssetNames(text: string, names: readonly string[]): ReactNode 
 }
 
 /** H3 的默认出片模型（新/未配置的段回落到这里），与后端 h3-runner 的同名常量一致。 */
-const DEFAULT_SEGMENT_VIDEO_MODEL = "engine-local::H3 展开流";
+const DEFAULT_SEGMENT_VIDEO_MODEL = "engine-local::H3展开流tela";
 
 /** 段视频版本列表默认展示上限（对齐影策 take-list.tsx limit=6，更早的版本用计数文案提示）。 */
 const SEGMENT_VERSION_LIMIT = 6;
@@ -2612,7 +2612,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             request: segState?.request,
         });
         // 说明：影策段卡 footer 左侧的「H3 展开流」不是入口，而是**模型显示名**（storyboard.tsx:197-200
-        // 的 .drama-sg-model 显示 segment.videoModel.label；本地默认模型名就是 engine-local::H3 展开流）。
+        // 的 .drama-sg-model 显示 segment.videoModel.label；本地默认模型名就是 engine-local::H3展开流tela）。
         // 影策没有额外的「逐镜明细」入口，本地也不做（别的入口只会和段弹窗重复）。
         const first = shotsList[0];
         const effectiveScenes = [...new Set(shotViews.map(view => view.effectiveSceneName || sceneName.get(str(view.shot.scene_id)) || "").filter(Boolean))];

@@ -126,12 +126,12 @@ export function registerComfyRoutes(
         }
     });
 
-    // H3 预设随 H3 迁移为引擎「H3 展开流」模型后不再存在。
+    // H3 预设随 H3 迁移为引擎 Tela 版「H3展开流tela」后不再存在。
     app.get(routePath("/comfy/presets"), (_req, res) => {
         res.status(410).json({
             ok: false,
             code: "COMFY_CONSOLE_MOVED",
-            error: "H3 预设已迁移为执行引擎的「H3 展开流」模型",
+            error: "H3 预设已迁移为执行引擎 Tela 版「H3展开流tela」模型",
         });
     });
 
