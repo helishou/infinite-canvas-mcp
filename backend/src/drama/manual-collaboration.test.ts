@@ -606,7 +606,13 @@ test('native production observer keeps identical Clip input reusable across new 
     edited.tailFrameContinuation = true;
     const clips = new H3ClipInputs(f.stores, { project: current, defaults: new H3ClipInputs(f.stores).defaults() });
     const next = clips.cacheState({ projectId: 'canvas' }, { nodeId: 'h3', segmentId: 'clip', segmentIndex: 0 }, {}, new Map());
-    assert.notEqual(next.matchingOutputFingerprint, activeSegment().cacheFingerprint, 'explicit true is never equivalent to off');
+    assert.equal(next.matchingOutputFingerprint, activeSegment().cacheFingerprint, 'an outgoing tail reference does not change the source video');
+    // Changing the actual incoming edge still changes the consumer's fingerprint.
+    const previous = { ...edited, id:'prior', tailFrameContinuation:true, result:'/media/prior.mp4', resultStorageKey:'prior' };
+    (current.nodes as any[]).find(node => node.id === 'h3').metadata.segments.unshift(previous);
+    const consumer = new H3ClipInputs(f.stores, {project:current,defaults:clips.defaults()})
+        .cacheState({projectId:'canvas'}, {nodeId:'h3',segmentId:'clip',segmentIndex:1}, {}, new Map());
+    assert.notEqual(consumer.matchingOutputFingerprint,activeSegment().cacheFingerprint,'incoming tail changes must not reuse the old consumer');
 });
 
 test('production preflight distinguishes partial and blocked without running write-side preparation', async t => {

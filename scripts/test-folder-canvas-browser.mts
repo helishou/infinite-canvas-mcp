@@ -164,7 +164,9 @@ try{
  await authorDialog.waitFor();assert.match(await taskText(),/"episodeId":"ep"/);assert.match(await taskText(),/不提交生成/);
  await closeTask();
  await page.locator('[data-studio-workspace="shots"]').click();
+ await page.locator("[data-studio-seg-checkbox]").first().check();
  await page.locator("[data-studio-segment-select-all]").click();
+ assert.equal(await page.locator("[data-studio-seg-checkbox]:checked").count(),2);
  await page.locator("[data-studio-segment-batch-rewrite]").click();
  await authorDialog.waitFor();assert.match(await taskText(),/"clipIds":\["c1","c2"\]/);await closeTask();
  await page.getByRole("button",{name:"项目资产",exact:true}).click();
