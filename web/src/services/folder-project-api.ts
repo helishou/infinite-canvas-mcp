@@ -7,14 +7,14 @@ export type Picture = {picture:number;assetId:string;name:string;lookId:string;p
 export type FolderSnapshot = {
     sessionId:string; directory:string; revision:string; project:{id:string;title:string;episodes:string[];directingRules?:DirectingRules;videoModel?:string};
     assets:Record<string,{id:string;name:string;kind:string;defaultLook:string;looks:Record<string,unknown>}>;
-    episodes:Record<string,{id:string;title:string;scenes:string[];script:string;sourceFormat?:"novel"|"script"|"storyboard";sourceText?:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
+    episodes:Record<string,{id:string;title:string;scenes:string[];script:string;sourceFormat?:"novel"|"script"|"storyboard";sourceText?:string;sourceChapterFiles?:Array<{file:string;no:number;title:string;sourceFormat:"novel"|"script"|"storyboard"}>;legacyEpisodeId?:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
         sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[];videoModel?:string;videoSize?:string}>}>;
         prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string;takeId?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
     continuity?:Record<string,{rows:Array<{from:string;to:string;decision:{tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean;reason:string}|null;status:string;executionBlocked:boolean;findings:Array<{code:string;message:string}>}>;orphaned:Array<{code:string;message:string}>}>;
     files:SourceFile[];media:Array<{file:string;sha256:string}>;
 };
-export type FolderDraft={file:string;baseline:string;baselineHash:string;text:string};
+export type FolderDraft={file:string;baseline:string;baselineHash:string;text:string;sourceEpisodeId?:string};
 export type FolderConflict={file:string;baseline:string;local:string;remote:string;remoteHash:string;conflicts:Array<{path:string}>};
 const base="/folder-projects";
 export type FolderCatalogEntry={directory:string;id:string;title:string;formatVersion:number;episodeCount:number};

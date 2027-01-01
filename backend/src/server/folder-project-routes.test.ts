@@ -228,3 +228,32 @@ test("folder Studio append and insert are stable, preserve originals and survive
     assert.equal((await post(route,{...inserted,episodeId:"other"})).status,409);
     assert.deepEqual((await post("/open",{directory:root})).data.project.episodes,["new","first"]);
 });
+
+test("source chapter edit checks exact episode ownership and merges no unrelated writes",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-original-edit-")),root=path.join(tmp,"show");
+    t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));initFolderProject(root,{id:"source",title:"Fixture"});
+    const put=(file:string,value:unknown)=>{const dest=path.join(root,file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,typeof value==="string"?value:JSON.stringify(value));};
+    const chapter="story/chapters/000005-a.md",other="story/chapters/000002-b.md";
+    put(chapter,"原文第五章");put(other,"另一个章节");
+    put("project.json",{formatVersion:1,id:"source",title:"Fixture",episodes:["ep","other"]});
+    for(const [id,file,no] of [["ep",chapter,5],["other",other,2]] as const){
+        put(`episodes/${id}/episode.json`,{id,title:id,scenes:[],sourceChapterFiles:[{file,no,title:id,sourceFormat:"script"}]});
+        put(`episodes/${id}/script.md`,"现有制作稿");put(`episodes/${id}/selections.json`,{});
+    }
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"});
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const base="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const post=async(route:string,value:unknown)=>{const response=await fetch(base+route+"?token=test",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(value)});return {status:response.status,data:await response.json()};};
+    const opened=await post("/open",{directory:root});assert.equal(opened.status,200);
+    const draft=opened.data.files.find((f:any)=>f.file===chapter),save="/"+opened.data.sessionId+"/save";
+    const payload={file:chapter,baseline:draft.text,baselineHash:draft.sha256,text:"修改第五章"};
+    assert.equal((await post(save,{...payload,sourceEpisodeId:"other"})).status,409);
+    const saved=await post(save,{...payload,sourceEpisodeId:"ep"});assert.equal(saved.status,200,JSON.stringify(saved.data));
+    assert.equal(fs.readFileSync(path.join(root,chapter),"utf8"),"修改第五章");
+    assert.equal(fs.readFileSync(path.join(root,other),"utf8"),"另一个章节");
+    assert.equal(fs.readFileSync(path.join(root,"episodes/ep/script.md"),"utf8"),"现有制作稿");
+    assert.equal((await post(save,{...payload,sourceEpisodeId:"ep",text:"竞争修改"})).status,409);
+    put("episodes/ep/episode.json",{id:"ep",title:"ep",scenes:[],sourceChapterFiles:[]});
+    assert.equal((await post(save,{...payload,sourceEpisodeId:"ep",text:"修改第五章"})).status,409);
+    assert.equal(fs.readFileSync(path.join(root,chapter),"utf8"),"修改第五章");
+});

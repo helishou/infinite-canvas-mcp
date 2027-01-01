@@ -135,6 +135,8 @@ try{
         assert.deepEqual(errors,[]);
         // The new episode is created through the same original Studio button;
         // its imported original is independent of the previously authored Clip.
+        await page.locator("[data-studio-editor-footer]").getByRole("button",{name:"关闭",exact:true}).click();
+        await page.locator("[data-studio-segment-editor]").waitFor({state:"hidden"});
         await page.getByRole("button",{name:"添加第 2 集",exact:true}).first().click();
         const episodeModal=page.locator("[data-studio-episode-modal]");
         await episodeModal.getByRole("textbox",{name:"集标题",exact:true}).fill("追加分集");
@@ -146,6 +148,15 @@ try{
         const created=JSON.parse(fs.readFileSync(path.join(root,"episodes",newId,"episode.json"),"utf8"));
         assert.equal(created.sourceText,"新集原文");
         assert.equal(created.sourceFormat,"script");
+        await page.locator('[data-studio-workspace="script"]').click();
+        await page.locator("[data-studio-chapter-edit-open]").click();
+        const sourceEdit=page.getByRole("dialog",{name:"按章编辑原文"});
+        await sourceEdit.getByRole("textbox",{name:"第 2 章正文"}).fill("追加后的正式原文");
+        await sourceEdit.getByRole("button",{name:"保存原文",exact:true}).click();
+        await sourceEdit.waitFor({state:"hidden"});
+        const edited=JSON.parse(fs.readFileSync(path.join(root,"episodes",newId,"episode.json"),"utf8"));
+        assert.equal(edited.sourceText,"追加后的正式原文");
+        assert.equal(fs.readFileSync(path.join(root,"episodes",newId,"script.md"),"utf8"),"");
         assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),stored);
         assert.equal((await (await fetch(api+"/fixture-count")).json()).sent,1);
         assert.deepEqual(errors,[]);
@@ -233,7 +244,7 @@ try{
     const invalidScene=structuredClone(validScene);
     delete invalidScene.shots[0].subtitleUtterances[0].end;
     put(file,invalidScene);
-    await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
+    await section.getByTestId("folder-preflight").click();
     await section.getByText(/DIRECTING_RULES_BLOCKED.*UTTERANCE_SHOT_UNRESOLVED/).waitFor();
     assert.equal(await page.getByRole("dialog",{name:"核对与生成当前段"}).count(),0);
     assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,0);
@@ -242,14 +253,14 @@ try{
     // the real-input preview; the fixture writes outside the editor event loop.
     await page.getByRole("button",{name:"刷新",exact:true}).click();
     try {
-        // All five actual guards were clear in CI; the intersection with
-        // a page-root locator failed to match inside the scoped panel.
-        // Click waits for the real button to be visible and enabled.
-        await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
+        // Use the stable control rather than the transient accessible name
+        // during Ant Design loading/alert transitions. Wait for the actual
+        // button to become actionable; never bypass a disabled guard.
+        await section.getByTestId("folder-preflight").click();
     } catch(error) {
         const guards=await section.evaluate(el=>({...el.dataset}));
         console.error("Folder preflight recovery diagnostics",JSON.stringify({guards,historyResponses,errors,
-            panel:await section.innerText(),alerts:await page.getByRole("alert").allTextContents()}));
+            panel:await section.innerText(),button:await section.getByTestId("folder-preflight").evaluate(el=>el.outerHTML),alerts:await page.getByRole("alert").allTextContents()}));
         throw error;
     }
     const modal=page.getByRole("dialog",{name:"核对与生成当前段"});await modal.waitFor();

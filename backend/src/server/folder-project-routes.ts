@@ -20,7 +20,7 @@ import {type FolderProductionOrchestrator} from "./folder-orchestrator.js";
 import {folderProductionPlanRequestSchema} from "@basketikun/canvas-agent/drama/folder-production-plan";
 import { FolderExecutionService, folderPreviewInput, folderRunInput, folderBatchPreviewInput, folderBatchRunInput, folderTargetInput, folderAttemptInput, folderAdoptInput } from "./folder-execution-service.js";
 import { readFolderHistory, preserveFolderSelection, folderClipInput, folderExecutionHash, folderTailBasisMatches } from "@basketikun/canvas-agent/drama/folder-execution";
-import { FolderMigrationService } from "../drama/folder-migration.js";
+import { FolderMigrationService, recoverMigratedEpisodeSources } from "../drama/folder-migration.js";
 import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
 import { JianyingZipWriter, writeJianyingExport } from "../drama/jianying-export.js";
 import { isLocalConnection } from "./connection-routes.js";
@@ -30,7 +30,7 @@ import { listFolderProjects } from "./folder-catalog.js";
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=z.string().min(1);
 const openInput=z.object({directory:key,title:key.optional()}).strict();
-const saveInput=z.object({file:key,baseline:z.string(),baselineHash:z.string().regex(/^[a-f0-9]{64}$/),text:z.string()}).strict();
+const saveInput=z.object({file:key,baseline:z.string(),baselineHash:z.string().regex(/^[a-f0-9]{64}$/),text:z.string(),sourceEpisodeId:folderIdSchema.optional()}).strict();
 const mime:Record<string,string>={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".mp4":"video/mp4",".webm":"video/webm",".wav":"audio/wav",".mp3":"audio/mpeg"};
 type Loaded=ReturnType<typeof readFolderProject>;
 type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{stat:string;digest:string}>;cachedSource:Map<string,FolderSourceText&{stat:string}>;cachedClipBasis:Map<string,{basis:string;inputHash?:string}>;viewedMedia:Map<string,string>;lastView?:Loaded};
@@ -104,7 +104,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         const p=readFolderProject(session.root,{includeSourceFiles:true,
             ...(fresh?{}:{mediaHash:(_root,file)=>cachedDigest(session,file),sourceText:(_root,file)=>cachedSourceText(session,file)})});
         if(p.project.id!==session.projectId)throw Error("Project identity changed; reopen explicitly");
-        if(!fresh)for(const file of session.cachedSource.keys())if(!Object.hasOwn(p.sourceFiles??{},file))session.cachedSource.delete(file);
+        if(!fresh)for(const file of session.cachedSource.keys())if(!Object.hasOwn(p.sourceFiles??{},file)&&file!=="migration.json"&&!file.startsWith(".canvas/migration/"))session.cachedSource.delete(file);
         return p;
     };
     const snapshot=(session:Session,p:Loaded)=>{
@@ -116,7 +116,9 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         for(const ep of Object.values(p.episodes))for(const selection of Object.values(ep.selections))media.add(selection.file);
         const mediaRows=[...media].filter(file=>/^(assets|media)\//.test(file)&&mime[path.extname(file).toLowerCase()]&&Object.hasOwn(p.inputHashes,file)).map(file=>({file,sha256:p.inputHashes[file]}));
         session.viewedMedia=new Map(mediaRows.map(row=>[row.file,row.sha256]));session.lastView=p;
-        return {sessionId:session.token,directory:session.root,project:p.project,assets:p.assets,episodes:p.episodes,references:refs,
+        const recovered=recoverMigratedEpisodeSources(p,file=>cachedSourceText(session,file));
+        const episodes=Object.fromEntries(Object.entries(p.episodes).map(([id,ep])=>[id,{...ep,...recovered[id]}]));
+        return {sessionId:session.token,directory:session.root,project:p.project,assets:p.assets,episodes,references:refs,
             continuity:Object.fromEntries(p.project.episodes.map(id=>[id,folderContinuity(p,id)])),
             files:Object.entries(p.sourceFiles??{}).filter(([file])=>isEditableFolderSource(file)).map(([file,text])=>({file,text,sha256:p.inputHashes[file]})),
             media:mediaRows,
@@ -226,6 +228,12 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const s=sessionOf(req),input=saveInput.parse(req.body),p=load(s,true);
             if(!isEditableFolderSource(input.file)||!Object.hasOwn(p.sourceFiles??{},input.file))
                 throw Error("File is not an editable source in this project");
+            if(input.sourceEpisodeId){
+                const ep=p.episodes[input.sourceEpisodeId];
+                if(!ep)throw new FolderEditConflict(["project.json"]);
+                const sources={...ep,...recoverMigratedEpisodeSources(p,file=>cachedSourceText(s,file))[ep.id]};
+                if(!sources.sourceChapterFiles?.some(chapter=>chapter.file===input.file))throw new FolderEditConflict([`episodes/${ep.id}/episode.json`]);
+            }
             if(hash(input.baseline)!==input.baselineHash)throw Error("Invalid edit baseline digest");
             const current=p.sourceFiles![input.file];
             const result=mergeFolderSource(input.file,input.baseline,input.text,current);

@@ -169,3 +169,16 @@ test("optional formal directing rules are preserved in old folder projects witho
     f.write(epFile,{...ep,directingRules:{segmentRange:{min:4,max:23}}});
     assert.equal(validateFolderProject(f.root).valid,false);
 });
+
+test("formal chapter associations use exact file paths instead of episode order",t=>{
+    const f=fixture(t);f.fill();
+    f.write("story/chapters/000001-unused.md","unrelated");f.write("story/chapters/000005-match.md","bound original");
+    const base=JSON.parse(fs.readFileSync(path.join(f.root,f.base,"episode.json"),"utf8"));
+    const binding={file:"story/chapters/000005-match.md",no:5,title:"Fifth",sourceFormat:"script"};
+    f.write(f.base+"/episode.json",{...base,sourceChapterFiles:[binding]});
+    assert.deepEqual(readFolderProject(f.root).episodes[f.episodeId].sourceChapterFiles,[binding]);
+    f.write(f.base+"/episode.json",{...base,sourceChapterFiles:[binding],sourceText:"conflicting"});
+    assert.equal(validateFolderProject(f.root).issues[0].code,"AMBIGUOUS_ORIGINAL");
+    f.write(f.base+"/episode.json",{...base,sourceChapterFiles:[{...binding,file:"story/chapters/000009-no.md"}]});
+    assert.equal(validateFolderProject(f.root).issues[0].code,"MISSING_CHAPTER");
+});

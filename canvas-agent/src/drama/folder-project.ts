@@ -44,6 +44,7 @@ export const folderEpisodeSchema = z.object({
     id:identifier,title,scenes:z.array(identifier),
     sourceFormat:z.enum(["novel","script","storyboard"]).optional(),
     sourceText:z.string().optional(),
+    sourceChapterFiles:z.array(z.object({file:relativeFile.refine(file=>/^story\/chapters\/[^/]+\.md$/.test(file)),no:z.number().int().positive(),title,sourceFormat:z.enum(["novel","script","storyboard"])}).strict()).optional(),
     directingRules:directingRulesSchema.optional(),
     boundaries:z.array(folderBoundarySchema).optional(),
     fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),
@@ -267,6 +268,12 @@ export function readFolderProject(root:string,options?:FolderReadOptions):Folder
         const episode=parse(manifestFile,folderEpisodeSchema);
         if(episode.id!==id)fail("IDENTITY_MISMATCH",manifestFile,"Episode directory must match its stable ID");
         unique(episode.scenes,manifestFile);
+        if(episode.sourceChapterFiles!==undefined){
+            unique(episode.sourceChapterFiles.map(ch=>ch.file),manifestFile);
+            unique(episode.sourceChapterFiles.map(ch=>String(ch.no)),manifestFile);
+            if(episode.sourceText!==undefined&&episode.sourceChapterFiles.length)fail("AMBIGUOUS_ORIGINAL",manifestFile,"Use either one original text or bound chapter files, not both");
+            for(const chapter of episode.sourceChapterFiles)if(!Object.hasOwn(inputHashes,chapter.file))fail("MISSING_CHAPTER",manifestFile,"Bound source chapter is missing: "+chapter.file);
+        }
         verifyCast(episode.defaults?.cast,manifestFile);
         const script=readText(base+"/script.md");
         const sceneRecords=map<FolderScene>(),prompts=map<string>(),shotIds:string[]=[],clipIds:string[]=[];

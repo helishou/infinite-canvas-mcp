@@ -8,12 +8,12 @@ import {once} from "node:events";
 import http from "node:http";
 import express from "express";
 import {BackendDatabase} from "../db.js";
-import {FolderMigrationService} from "../drama/folder-migration.js";
+import {FolderMigrationService,recoverMigratedEpisodeSources} from "../drama/folder-migration.js";
 import {EpisodeProductionService} from "../drama/production.js";
 import {directorHash,withoutDirectorProjection} from "../drama/director.js";
 import {emptyEpisodeProduction,dramaProductionPlanSchema} from "@basketikun/canvas-agent/drama/production-contract";
 import {readFolderProject,hashFolderFile} from "@basketikun/canvas-agent/drama/folder-project";
-import {readFolderHistory,folderClipInput} from "@basketikun/canvas-agent/drama/folder-execution";
+import {readFolderHistory,folderClipInput,folderExecutionHash} from "@basketikun/canvas-agent/drama/folder-execution";
 import {resolveFolderReferences,previewFolderLook} from "@basketikun/canvas-agent/drama/folder-references";
 import {applyFolderEditPlan} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {randomBytes} from "node:crypto";
@@ -127,7 +127,7 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const folder=readFolderProject(destination),ep=folder.episodes.ep;
     assert.deepEqual(folder.project.directingRules,{pacing:"standard",dialogueDensity:"sparse"});
     assert.deepEqual(ep.directingRules,{cameraDynamics:8});
-    assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 2> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");
+    assert.equal(ep.sourceText,"原文全文");assert.equal(ep.sourceFormat,"novel");assert.equal(ep.script,"原文全文");assert.equal(ep.legacyEpisodeNumber,6);assert.equal(ep.prompts.target,"The actor <Picture 2> enters.");assert.equal(ep.sceneRecords.scene.shots[0].legacyShotId,"shot");
     assert.deepEqual(ep.boundaries,[{from:"target",to:"target-2",tailFrame:true,motionContext:false,reason:"Original action edge"}]);
     assert.equal(ep.fps_num,24);assert.equal(ep.fps_den,1);
     assert.deepEqual(ep.sceneRecords.scene.shots[0].subtitleUtterances,[{...source.utterances[0] as object,speakerName:"Hero"}]);
@@ -211,7 +211,10 @@ test("migration models legacy reference shapes from the compiled Pictures: unmap
         {id:"p4",duration:4,prompt:"<Picture 1> <Picture 2> <Picture 3> <Picture 4>",referenceBindings:[pic({id:"pg",subjectId:"pig",role:"prop",pictureBindingId:"pb-pig",picturePurpose:["prop"],storageKey:"image:pig"}),pic({id:"s",role:"storyboard",storageKey:"image:story"}),pic({id:"f",role:"keyframe",usage:"first_frame",storageKey:"image:keyframe",label:"KB10 定稿起幅关键帧"})]}
     ].map((segment,i)=>({...segment,taskMode:"ref2va",productionClipProjection:{targetId:"c"+(i+1)}}));
     db.createCanvasProject({id:"canvas",title:"Legacy",nodes:[{id:"h3",type:"minimax-h3:video",metadata:{productionOwnerKind:"episode",productionOwnerId:"ep",segments}}],connections:[]});
-    db.upsertDramaEpisode({id:"ep",dramaId:"legacy",episodeNumber:3,title:"Episode",synopsis:"",sourceText:"原文",canvasId:"canvas",createdAt:now,updatedAt:now});
+    // Episode 3 is bound to chapter 8, not the third or first imported file.
+    for(const [id,no,body] of [["unused",1,"别集原文"],["chapter-eight",8,"本集原文"]] as const)
+        db.db.prepare("INSERT INTO source_chapters(id,drama_id,chapter_index,title,body,body_hash,chars,source_format,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)").run(id,"legacy",no,`第 ${no} 章`,body,createHash("sha256").update(body).digest("hex"),body.length,"script",now,now);
+    db.upsertDramaEpisode({id:"ep",dramaId:"legacy",episodeNumber:3,title:"Episode",synopsis:"",sourceText:"原文",chapterIds:["chapter-eight"],canvasId:"canvas",createdAt:now,updatedAt:now});
     db.db.prepare("INSERT INTO episode_productions(episode_id,revision,draft_json,published_version,updated_at) VALUES(?,?,?,?,?)").run("ep",4,JSON.stringify(withoutDirectorProjection(draft)),0,now);
     // Historical receipts: one stale digest for a Picture that still exists, one archive that is gone.
     const log=(id:string,references:unknown[])=>db.db.prepare("INSERT INTO generation_logs(id,project_id,node_id,segment_id,status,platform,references_json,outputs_json,started_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)").run(id,"canvas","h3","p1","failed","test",JSON.stringify(references),"[]",now,now,now);
@@ -235,6 +238,9 @@ test("migration models legacy reference shapes from the compiled Pictures: unmap
     const copied=migration.copy("legacy",["ep"],preview.planHash,destination);
     assert.equal(copied.sourceUnchanged,true);
     const folder=readFolderProject(destination),ep=folder.episodes.ep,resolved=resolveFolderReferences(folder);
+    assert.deepEqual(ep.sourceChapterFiles,[{file:"story/chapters/000008-chapter-eight.md",no:8,title:"第 8 章",sourceFormat:"script"}]);
+    assert.equal(ep.sourceText,undefined);
+    assert.equal(fs.readFileSync(path.join(destination,ep.sourceChapterFiles![0].file),"utf8"),"本集原文");
     assert.deepEqual(ep.scenes,["S1","S2","S1-r2"]);
     assert.ok(ep.sceneRecords["S1-r2"].legacySceneId==="S1"&&ep.sceneRecords["S1"].legacySceneId==="S1");
     assert.deepEqual(ep.boundaries,[{from:"c2",to:"c3",tailFrame:true,motionContext:false,videoContinuation:false,reason:"Live physical Clip continuation flag migrated onto the formal adjacent edge"}]);
@@ -281,4 +287,25 @@ test("migration models legacy reference shapes from the compiled Pictures: unmap
     assert.ok(blocked.warnings.some(w=>w.clipId==="c4"&&/Authored prompt refers to absent Picture\(s\) 4/.test(w.message)),JSON.stringify(blocked.warnings.filter(w=>w.clipId==="c4")));
     assert.throws(()=>migration.copy("legacy",["ep"],blocked.planHash,path.join(tmp,"blocked-copy")),/Migration blocked: PIPELINE_RUNNING: /);
     assert.equal(fs.existsSync(path.join(tmp,"blocked-copy")),false);
+});
+
+test("older migration recovers only receipt-proven chapter ownership and leaves live source and history untouched",t=>{
+    const root=fs.mkdtempSync(path.join(os.tmpdir(),"folder-source-proof-"));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+    const project:any={project:{legacyDramaId:"show",legacyMigration:true},episodes:{a:{id:"a",legacyEpisodeId:"ep-a"},b:{id:"b",legacyEpisodeId:"ep-b"},c:{id:"c",legacyEpisodeId:"ep-c",sourceText:"edited"}},inputHashes:{"story/chapters/000008-eight.md":"current-edited", "story/chapters/000002-two.md":"current"}};
+    const archive=new Map<string,{text:string;sha256:string}>();
+    const put=(file:string,value:unknown)=>{const text=JSON.stringify(value),row={text,sha256:createHash("sha256").update(text).digest("hex")};archive.set(file,row);return row.sha256;};
+    const chapters=".canvas/migration/chapters.json",a=".canvas/migration/a/episode.json",b=".canvas/migration/b/episode.json";
+    const files={
+        [chapters]:put(chapters,[{id:"two",chapterIndex:2,dramaId:"show",title:"Second",sourceFormat:"novel",body:"old 2"},{id:"eight",chapterIndex:8,dramaId:"show",title:"Eighth",sourceFormat:"script",body:"old 8"}]),
+        [a]:put(a,{id:"ep-a",dramaId:"show",chapterIds:["eight"]}),[b]:put(b,{id:"ep-b",dramaId:"show",chapterIds:[],sourceText:"独立原文",sourceFormat:"storyboard"}),
+    };
+    const manifest={formatVersion:1,mode:"independent-copy",dramaId:"show",episodeIds:["ep-a","ep-b","ep-c"],files};put("migration.json",{...manifest,receiptHash:folderExecutionHash(manifest)});
+    const read=(file:string)=>{const row=archive.get(file);if(!row)throw Error("missing");return row;};
+    const recovered=recoverMigratedEpisodeSources(project,read);
+    assert.deepEqual(recovered.a,{sourceChapterFiles:[{file:"story/chapters/000008-eight.md",no:8,title:"Eighth",sourceFormat:"script"}]});
+    assert.deepEqual(recovered.b,{sourceText:"独立原文",sourceFormat:"storyboard"});assert.equal(recovered.c,undefined);
+    put(a,{id:"ep-a",dramaId:"show",chapterIds:["two"]});
+    assert.equal(recoverMigratedEpisodeSources(project,read).a,undefined);
+    assert.deepEqual(recoverMigratedEpisodeSources(project,read).b,recovered.b);
+    put("migration.json",{...manifest,receiptHash:"tampered"});assert.equal(Object.keys(recoverMigratedEpisodeSources(project,read)).length,0);
 });

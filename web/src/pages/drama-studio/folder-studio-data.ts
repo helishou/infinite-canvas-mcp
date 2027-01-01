@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake,createFolderEpisode } from "@/services/folder-project-api";
+import { BackendApiError } from "@/services/backend-api";
 import type { StudioSegmentVersion, EpisodeSourcePayload } from "./use-studio-data";
 import type { StudioProjectProvider } from "./studio-project-source";
 import { folderStudioAssets, folderStudioClipMedia, folderStudioEpisodes, folderStudioProduction } from "./folder-studio-adapter";
@@ -59,7 +60,15 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         // A lost response may already have published the new episode; retain
         // the exact original ID and manifest basis for an unchanged retry.
         if(pendingCreate.current?.key!==key)pendingCreate.current={key,request:{episodeId:crypto.randomUUID(),expectedManifestHash:manifest.sha256,...details}};
-        const next=await createFolderEpisode(snapshot.sessionId,pendingCreate.current.request);
+        let next:Awaited<ReturnType<typeof createFolderEpisode>>;
+        try{next=await createFolderEpisode(snapshot.sessionId,pendingCreate.current.request);}
+        catch(error){
+            // A confirmed manifest conflict proves this new identity was not
+            // published. Re-read and permit an explicitly retried request;
+            // unknown responses must keep the original replay identity.
+            if(error instanceof BackendApiError&&error.status===409&&error.details.code==="FOLDER_EDIT_CONFLICT"&&Array.isArray(error.details.paths)&&error.details.paths.length===1&&error.details.paths[0]==="project.json"){pendingCreate.current=null;await folder.refresh();}
+            throw error;
+        }
         folder.acceptSnapshot(next);
         pendingCreate.current=null;
         return {id:next.receipt.episodeId,episodeNumber:next.receipt.episodeNumber};

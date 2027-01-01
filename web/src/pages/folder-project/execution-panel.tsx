@@ -55,7 +55,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
         </div>
         <p className="text-xs text-muted-foreground">{label("executionHint")}</p>
         {hasDraft&&<p className="text-xs text-orange-500">{label("saveBeforeRun")}</p>}
-        <Button disabled={!enabled||!history||!!blocked||hasDraft||busy} loading={busy} onClick={preflight}>{label("preflight")}</Button>
+        <Button data-testid="folder-preflight" disabled={!enabled||!history||!!blocked||hasDraft||busy} loading={busy} onClick={preflight}>{label("preflight")}</Button>
         <h4 className="mt-3 font-medium">{label("attempts")}</h4>
         {history?.attempts.length?history.attempts.map(a=>{
             const captured=history.takes.some(t=>t.attemptId===a.id);

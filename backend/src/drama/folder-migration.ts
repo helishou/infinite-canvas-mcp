@@ -23,6 +23,35 @@ const rows=(v:unknown):Row[]=>Array.isArray(v)?v:[];
 const digest=(v:string|Buffer)=>createHash("sha256").update(v).digest("hex");
 const json=(v:unknown)=>JSON.stringify(v,null,2)+"\n";
 const stable=(id:string)=>/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(id)&&!/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(id)?id:"id-"+digest(id).slice(0,32);
+const chapterFile=(chapter:{chapterIndex:number;id:string})=>"story/chapters/"+String(chapter.chapterIndex).padStart(6,"0")+"-"+stable(chapter.id)+".md";
+const sourceFormat=(format:string):"novel"|"script"|"storyboard"=>format==="script"||format==="storyboard"?format:"novel";
+
+/** Read the frozen migration archive only to recover original episode-to-chapter
+ * ownership missing from older manifests. The live Markdown body is still the
+ * authoritative editable source. No positional matching and no database access. */
+export function recoverMigratedEpisodeSources(p:FolderProject,read:(file:string)=>{text:string;sha256:string}){
+    const recovered:Record<string,{sourceText?:string;sourceFormat?:"novel"|"script"|"storyboard";sourceChapterFiles?:NonNullable<FolderProject["episodes"][string]["sourceChapterFiles"]>}>=Object.create(null);
+    const missing=Object.values(p.episodes).filter(ep=>ep.legacyEpisodeId&&ep.sourceText===undefined&&ep.sourceChapterFiles===undefined);
+    if(!missing.length||!p.project.legacyMigration)return recovered;
+    try{
+        const manifest=JSON.parse(read(projectFile).text),{receiptHash,...receipt}=manifest;
+        if(manifest.formatVersion!==1||manifest.mode!=="independent-copy"||manifest.dramaId!==p.project.legacyDramaId||receiptHash!==folderExecutionHash(receipt)||!Array.isArray(manifest.episodeIds)||!manifest.files)return recovered;
+        const archive=(file:string)=>{const row=read(file);if(row.sha256!==manifest.files[file])throw Error("Migration archive changed");return JSON.parse(row.text);};
+        const chapters=archive(".canvas/migration/chapters.json");
+        if(!Array.isArray(chapters))return recovered;
+        for(const ep of missing){
+            try{
+                const original=archive(".canvas/migration/"+ep.id+"/episode.json");
+                if(original.id!==ep.legacyEpisodeId||original.dramaId!==manifest.dramaId||!manifest.episodeIds.includes(original.id)||!Array.isArray(original.chapterIds))continue;
+                if(!original.chapterIds.length){if(typeof original.sourceText==="string")recovered[ep.id]={sourceText:original.sourceText,sourceFormat:sourceFormat(original.sourceFormat)};continue;}
+                const ids=new Set(original.chapterIds),bound=chapters.filter(ch=>ch.dramaId===manifest.dramaId&&ids.has(ch.id)).sort((a,b)=>a.chapterIndex-b.chapterIndex);
+                if(bound.length!==ids.size||new Set(bound.map(ch=>ch.id)).size!==ids.size||bound.some(ch=>!Number.isInteger(ch.chapterIndex)||ch.chapterIndex<=0||!Object.hasOwn(p.inputHashes,chapterFile(ch))))continue;
+                recovered[ep.id]={sourceChapterFiles:bound.map(ch=>({file:chapterFile(ch),no:ch.chapterIndex,title:ch.title||`第 ${ch.chapterIndex} 章`,sourceFormat:sourceFormat(ch.sourceFormat)}))};
+            }catch{/* An unrelated episode or damaged archival receipt is never guessed. */}
+        }
+    }catch{/* No verified legacy source association is available. */}
+    return recovered;
+}
 const normalizeName=(name:string)=>name.normalize("NFKC").trim().replace(/\s+/g," ").toLowerCase();
 const reservedName=/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
 const fitId=(text:string,max:number)=>{const chars=Array.from(text.normalize("NFC"));if(chars.length>max)chars.length=max;return chars.join("").normalize("NFC").replace(/-+$/,"");};
@@ -227,7 +256,7 @@ export class FolderMigrationService {
             const chapters=this.db.listSourceChapters(dramaId);
             put("story/outline.md",drama.outline??"");put("story/description.md",drama.description??"");
             put(".canvas/migration/drama.json",drama);put(".canvas/migration/chapters.json",chapters);
-            for(const chapter of chapters)put("story/chapters/"+String(chapter.chapterIndex).padStart(6,"0")+"-"+stable(chapter.id)+".md",chapter.body);
+            for(const chapter of chapters)put(chapterFile(chapter),chapter.body);
             for(const ep of episodes){
                 const episodeId=stable(ep.id),base="episodes/"+episodeId;
                 projectEpisodes.push(episodeId);
@@ -476,7 +505,10 @@ export class FolderMigrationService {
                 }
                 if(boundaries.some(b=>b.tailFrame||b.motionContext||b.videoContinuation))warnings.push({episodeId,message:"Continuation decisions preserved; folder execution cannot yet consume their dependent targets"});
                 for(const [sceneId,scene] of sceneMap)put(base+"/scenes/"+sceneId+".json",scene);
-                put(base+"/episode.json",{id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),...(record.draft.settings?.directingRules?{directingRules:record.draft.settings.directingRules}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,...(record.draft.director?{boundaries:boundaries.map(b=>({...b,from:stable(b.from),to:stable(b.to)}))}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
+                const boundChapters=chapters.filter(chapter=>ep.chapterIds.includes(chapter.id));
+                if(boundChapters.length!==new Set(ep.chapterIds).size)warnings.push({episodeId,message:"Some original chapter identities could not be resolved; no positional chapter was substituted"});
+                const originals=ep.chapterIds.length?{sourceChapterFiles:boundChapters.length===new Set(ep.chapterIds).size?boundChapters.map(chapter=>({file:chapterFile(chapter),no:chapter.chapterIndex,title:chapter.title||`第 ${chapter.chapterIndex} 章`,sourceFormat:sourceFormat(chapter.sourceFormat)})):[]}:{sourceText:ep.sourceText,sourceFormat:sourceFormat(ep.sourceFormat)};
+                put(base+"/episode.json",{...originals,id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),...(record.draft.settings?.directingRules?{directingRules:record.draft.settings.directingRules}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,...(record.draft.director?{boundaries:boundaries.map(b=>({...b,from:stable(b.from),to:stable(b.to)}))}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
                 put(base+"/script.md",snap.originalText);
                 put(base+"/selections.json",selections);
             }

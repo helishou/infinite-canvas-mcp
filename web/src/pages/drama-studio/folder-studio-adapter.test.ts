@@ -118,3 +118,14 @@ test("inserting a new file episode with explicit original text does not borrow o
     assert.equal(rows[1].id,"ep1");
     assert.equal(rows[1].no,2);
 });
+
+test("explicit chapter ownership survives reordered episodes and refuses unknown migrated sources",()=>{
+    const next=structuredClone(snapshot),ep=next.episodes.ep1;
+    const chapter={file:"story/chapters/000008-ch8.md",text:"第八章编辑后的原文",sha256:"e".repeat(64)};
+    next.files.push(chapter);ep.sourceChapterFiles=[{file:chapter.file,no:8,title:"第八章",sourceFormat:"script"}];
+    next.episodes.ep2.legacyEpisodeId="old-2";next.project.episodes.reverse();
+    const rows=folderStudioEpisodes(next);
+    assert.deepEqual(rows[0].sourceChapters,[]);
+    assert.deepEqual(rows[1].sourceChapters,[{id:chapter.file,no:8,title:"第八章",body:chapter.text,sourceFormat:"script"}]);
+    assert.equal(rows[1].sourceFormat,"script");
+});

@@ -1,6 +1,7 @@
 import { useWorkbenchCanvas } from "@/lib/canvas/canvas-host";
 import { FolderClipRefinement } from "./folder-clip-refinement";
-import { folderModels } from "@/services/folder-project-api";
+import { folderModels, type SourceFile } from "@/services/folder-project-api";
+import { CHAPTER_SOURCE_CHARS, EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { FolderBatchExecutionPanel } from "../folder-project/batch-execution-panel";
 import {parseFolderPrompt} from "@basketikun/canvas-agent/drama/folder-prompt-timing";
 import {ClipSpeechEditor} from "./clip-speech-editor";
@@ -1613,7 +1614,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
     const [savingShot, setSavingShot] = useState(false);
     // 原文真值只在 source_chapters.body：按章编辑改它，改编链直接读。剧目级全文仅导入留档，不参与制作。
     // 按章编辑弹窗（对齐影策 SourceEditModal）：每章一行 body/title/sourceFormat，PATCH 带 revision 乐观锁。
-    type EditableChapter = { id: string; no: number; title: string; body: string; sourceFormat: string; revision: number; dirty: boolean };
+    type EditableChapter = { id: string; no: number; title: string; body: string; sourceFormat: string; revision: number; dirty: boolean; folderFile?:SourceFile; folderOwn?:boolean };
     const [chapterEditOpen, setChapterEditOpen] = useState(false);
     const [chapterRows, setChapterRows] = useState<EditableChapter[]>([]);
     const [chapterLoading, setChapterLoading] = useState(false);
@@ -1726,7 +1727,19 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
 
     /** 按章编辑：列本集覆盖章节，真值来自 GET /drama/episodes/:id/chapters（非剧目全文派生）。 */
     const openChapterEdit = async () => {
-        if (studioSource.kind === "folder") { message.info("文件工程请直接编辑本集 script.md 正式文件"); return; }
+        if (studioSource.kind === "folder") {
+            const folder=studioSource.folder.snapshot,current=folder?.episodes[ep.id];
+            if(!folder||!current)return;
+            const own=current.sourceText!==undefined;
+            const manifest=folder.files.find(row=>row.file===`episodes/${ep.id}/episode.json`);
+            const rows:EditableChapter[]=own&&manifest?[{id:`episode:${ep.id}`,no:ep.no,title:current.title,body:current.sourceText!,sourceFormat:current.sourceFormat??"novel",revision:0,dirty:false,folderFile:manifest,folderOwn:true}]:
+                (current.sourceChapterFiles??[]).flatMap(binding=>{const file=folder.files.find(row=>row.file===binding.file);return file?[{id:binding.file,no:binding.no,title:binding.title,body:file.text,sourceFormat:binding.sourceFormat,revision:0,dirty:false,folderFile:file}]:[];});
+            // A fresh hand-authored episode with no legacy provenance can own
+            // its own original. Never attach unproven positional chapters.
+            if(!rows.length&&manifest&&!current.legacyEpisodeId&&current.sourceChapterFiles===undefined&&!ep.sourceChapters?.length)rows.push({id:`episode:${ep.id}`,no:ep.no,title:current.title,body:"",sourceFormat:"novel",revision:0,dirty:false,folderFile:manifest,folderOwn:true});
+            if(!rows.length){message.warning("本集原文归属尚未核实，请在工程中明确绑定章节，避免编辑另一集原文");return;}
+            setChapterRows(rows);setRescriptAfterSave(false);setChapterEditTip("文件工程原文保存不会改写分镜、提示词或选片。已绑定章节可编辑正文；章节标题/素材类型保留原登记信息。");setChapterEditOpen(true);return;
+        }
         if (!ep?.id) { message.warning("请先选中本集中的一集"); return; }
         setChapterLoading(true);
         try {
@@ -1773,6 +1786,19 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
         });
         setChapterSavingId(row.id);
         try {
+            if(studioSource.kind==="folder"){
+                const folderFile=row.folderFile;
+                if(!folderFile)throw Error("未核实原文文件归属");
+                const max=row.folderOwn?EPISODE_SOURCE_CHARS:CHAPTER_SOURCE_CHARS;
+                if(sourceCharCount(row.body)>max)throw Error(`原文超出 ${max} 字，请拆分后再保存`);
+                const cleanTitle=row.title.trim();if(row.folderOwn&&(!cleanTitle||cleanTitle.length>60))throw Error("集标题不能为空且不超过60字");
+                const text=row.folderOwn?JSON.stringify({...JSON.parse(folderFile.text),sourceText:row.body,sourceFormat:row.sourceFormat,title:cleanTitle},null,2)+"\n":row.body;
+                const next=await studioSource.folder.saveFile({file:folderFile.file,baseline:folderFile.text,baselineHash:folderFile.sha256,text,...(!row.folderOwn?{sourceEpisodeId:ep.id}:{})});
+                const saved=next.files.find(entry=>entry.file===folderFile.file);
+                if(!saved)throw Error("保存回执缺少正式原文文件");
+                setChapterRows(rows=>rows.map(r=>r.id===row.id?{...r,folderFile:saved,dirty:false}:r));
+                return true;
+            }
             let res: Awaited<ReturnType<typeof patchChapter>>;
             try {
                 res = await patchChapter(row.id, buildPatch(row.revision));
@@ -1813,7 +1839,9 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
             setChapterEditOpen(false);
             setChapterEditVersion((v) => v + 1); // 触发原文对照重读，与改编链同一份真值
             onChanged?.();
-            if (dirty.length && rescriptAfterSave && !scriptReview) {
+            if (studioSource.kind === "folder") {
+                message.success(dirty.length ? "原文已保存，现有制作稿与视频保持不变" : "原文未变化");
+            } else if (dirty.length && rescriptAfterSave && !scriptReview) {
                 message.success("原文已保存，正在按新原文重新改编");
                 onRescript();
             } else {
@@ -2140,13 +2168,15 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                                 <span className="shrink-0 font-semibold">第 {row.no} 章</span>
                                 <Input
                                     value={row.title}
+                                    disabled={studioSource.kind==="folder"&&!row.folderOwn}
                                     onChange={(e) => setChapterRows((rows) => rows.map((r) => r.id === row.id ? { ...r, title: e.target.value, dirty: true } : r))}
-                                    maxLength={200}
+                                    maxLength={row.folderOwn?60:200}
                                     aria-label={`第 ${row.no} 章标题`}
                                     className="h-6 max-w-[240px] flex-1 text-[11px]"
                                 />
                                 <select
                                     value={row.sourceFormat}
+                                    disabled={studioSource.kind==="folder"&&!row.folderOwn}
                                     onChange={(e) => setChapterRows((rows) => rows.map((r) => r.id === row.id ? { ...r, sourceFormat: e.target.value, dirty: true } : r))}
                                     aria-label={`第 ${row.no} 章素材类型`}
                                     className="h-6 rounded border border-border bg-background px-1 text-[11px] text-foreground"
@@ -2203,12 +2233,12 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                 </div>
                 <input ref={chapterFileInputRef} type="file" accept=".txt,.md,.markdown,.csv,.tsv,text/plain,text/markdown" className="hidden" data-studio-chapter-file
                     onChange={(e) => { const file = e.target.files?.[0]; const rowId = chapterImportTarget.current; e.target.value = ""; if (file && rowId) void importChapterFile(file, rowId); }} />
-                <div className="mt-3 flex items-center gap-2 border-t border-border pt-2">
+                {studioSource.kind!=="folder"&&<div className="mt-3 flex items-center gap-2 border-t border-border pt-2">
                     <Checkbox checked={rescriptAfterSave && !scriptReview} disabled={Boolean(scriptReview)} onChange={(e) => setRescriptAfterSave(e.target.checked)} data-studio-chapter-rescript>
                         保存后重新改编本集
                     </Checkbox>
                     <span className="text-[10px] text-muted-foreground">勾选才按新正文重新改编</span>
-                </div>
+                </div>}
             </Modal>
         </div>
         </>

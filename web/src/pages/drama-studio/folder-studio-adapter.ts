@@ -22,15 +22,17 @@ export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] 
         const shots = orderedScenes(ep).flatMap(scene => scene.shots);
         const selections = Object.keys(ep.selections);
         const promptCount = Object.values(ep.prompts).filter(text => String(text || "").trim()).length;
-        // Newly imported episodes carry their own original text and cannot
-        // shift the previous positional chapter mapping of legacy episodes.
-        const chapter = ep.sourceText===undefined ? chapters[legacyChapterIndex++] : undefined;
+        // A recorded episode binding wins over any positional heuristic.
+        // Migrated episodes with no binding proof must not borrow another
+        // episode’s original; old non-migrated layouts retain their behavior.
+        const chapter = ep.sourceText===undefined&&ep.sourceChapterFiles===undefined&&!ep.legacyEpisodeId ? chapters[legacyChapterIndex++] : undefined;
+        const bound=ep.sourceChapterFiles?.flatMap(binding=>{const row=chapters.find(ch=>ch.file===binding.file);return row?[{no:binding.no,id:binding.file,title:binding.title,body:row.text,sourceFormat:binding.sourceFormat}]:[];});
         rows.push({
             id, no: index + 1, title: ep.title || `第 ${index + 1} 集`,
             synopsis: String(ep.script || "").slice(0, 160),
             fullPlot: ep.script || "",
-            ...(ep.sourceText!==undefined?{sourceText:ep.sourceText,sourceFormat:ep.sourceFormat}:{}),
-            sourceChapters: ep.sourceText!==undefined ? (ep.sourceText?[{no:1,id:`episode:${id}`,title:ep.title,body:ep.sourceText,sourceFormat:ep.sourceFormat??"novel"}]:[]) : chapter ? [{ no: 1, id: chapter.file, title: `第 ${index + 1} 段`, body: chapter.text, sourceFormat: "novel" }] : [],
+            ...(ep.sourceText!==undefined?{sourceText:ep.sourceText,sourceFormat:ep.sourceFormat}:bound?.length?{sourceFormat:bound[0].sourceFormat}:{}),
+            sourceChapters: bound??(ep.sourceText!==undefined ? (ep.sourceText?[{no:1,id:`episode:${id}`,title:ep.title,body:ep.sourceText,sourceFormat:ep.sourceFormat??"novel"}]:[]) : chapter ? [{ no: 1, id: chapter.file, title: `第 ${index + 1} 段`, body: chapter.text, sourceFormat: "novel" }] : []),
             canvasId: null,
             status: selections.length === clips.length && clips.length > 0 ? "已完成" : "待生成",
             progress: clips.length > 0 ? Math.min(4, Math.round((selections.length / clips.length) * 4)) : 0,
