@@ -59,13 +59,14 @@ test("Studio readiness checks exact selected model and reference slots once, nev
     assert.equal(report.items[1].engineCheck.status, "incompatible", JSON.stringify(report));
     assert.ok(report.items[1].issues.some((v: string) => /图片槽.*需要 1/.test(v)));
     assert.equal(calls.length, 2);
-    for (const code of [404, 401, 503]) {
+    for (const [code, status] of [[404, "error"], [401, "error"], [503, "warning"]] as Array<[number, "error" | "warning"]>) {
         response = code;
         const denied = await read();
-        assert.ok(denied.items.every((v: any) => v.status === "error" && v.engineCheck.status === (code === 404 ? "missing" : "unverified")));
+        assert.ok(denied.items.every((v: any) => v.status === status && v.engineCheck.status === (code === 404 ? "missing" : "unverified")));
         assert.ok(!JSON.stringify(denied).includes("synthetic-secret"));
         assert.ok(!JSON.stringify(denied).includes(origin));
-        assert.equal(denied.planHash, undefined);
+        // 带警告的通过体检仍发执行指纹；失败的不发。
+        assert.equal(denied.planHash !== undefined, status === "warning");
     }
     assert.equal(calls.length, 8);
     response = 200;

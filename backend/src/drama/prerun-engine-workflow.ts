@@ -79,8 +79,12 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
             if (executionOnly && error instanceof EngineRequestError && error.code?.toLowerCase().startsWith("execution_only")) { probe.status = "incompatible"; probe.blockerCode = error.code.toUpperCase(); fail("执行模式无法证明此工作流不调用文字模型，请选择固定且可直接执行的工作流"); }
             else if (status === 404) { probe.status = "missing"; fail("目标执行引擎找不到所选模型或其工作流（HTTP 404）"); }
             else if (status === 401 || status === 403) fail(`目标执行引擎拒绝读取模型工作流（HTTP ${status}），请检查渠道权限`);
-            else {
-                if (!status || status === 429 || status >= 500) probe.retryable = true;
+            else if (!status || status === 408 || status === 429 || status >= 500) {
+                // 引擎暂不可达／过载／休眠：提交队列本来就会重试等待，体检只留可重试提示，
+                // 不把整集拦在"请检查引擎连接"上；其余状态码是引擎的明确答复，仍算失败。
+                probe.retryable = true;
+                warn(`未能核验目标执行引擎的模型工作流${status ? `（HTTP ${status}）` : ""}；引擎暂不可达，提交排队时会重试`);
+            } else {
                 fail(`未能核验目标执行引擎的模型工作流${status ? `（HTTP ${status}）` : ""}，请检查引擎连接`);
             }
             return;

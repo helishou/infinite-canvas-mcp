@@ -547,7 +547,9 @@ test("offline and on-demand gateway: single 900p and batch 1080p persist intent 
     assert.deepEqual(clip("bound").results, [{ storageKey: "previous" }]);
     const target = { nodeId: "h3", segmentId: "physical-bound" };
     const blocked = await collectVideoPrerunReport(service, "ep", { targets: [target], execution: { forceRegenerate: true } });
-    assert.equal(blocked.items[0].status, "error");
+    assert.equal(blocked.items[0].status, "warning", "引擎暂不可达是可重试提示，不是拦截");
+    assert.equal(blocked.failed, 0);
+    assert.equal(blocked.items[0].engineCheck?.retryable, true);
     assert.match(blocked.items[0].issues!.join(" "), /未能核验目标执行引擎/);
     assert.equal(blocked.items[0].videoGeometry?.requested.width, null);
     const batch = await save({ targetIds: ["bound", "second"], tier: "1080p" });

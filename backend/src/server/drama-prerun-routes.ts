@@ -356,7 +356,12 @@ export async function assertScheduledVideoPrerun(
     // Receipt or review state may change while the descriptor GET is in flight.
     if (key && ports.hasReceipt(key)) return;
     ports.verify();
-    if (report.ok) {
+    const failures = report.items.filter(item => item.status === "error");
+    // 引擎暂不可达只留可重试提示（warning）：体检放行，但调度准入不吞掉它，
+    // 仍按依赖不可用退避重试，避免把"查不到描述符"误当成"输入已核验"。
+    const transient = report.items.some(item => item.engineCheck?.retryable === true)
+        && failures.every(item => item.engineCheck?.retryable === true);
+    if (report.ok && !transient) {
         // The review hash covers editorial content, not every model field or
         // engine/channel configuration. Recheck the exact preview fingerprint
         // immediately before local admission; no extra provider GET or model call.
@@ -368,10 +373,10 @@ export async function assertScheduledVideoPrerun(
             }
         };
     }
-    const failures = report.items.filter(item => item.status === "error");
-    const transient = failures.every(item => item.engineCheck?.retryable === true);
     const prefix = transient ? "SEGMENT_VIDEO_PREFLIGHT_UNAVAILABLE" : "SEGMENT_VIDEO_PREFLIGHT_REJECTED";
-    const details = failures.map(item => `第 ${item.index + 1} 段（${item.segmentId}）：${item.issues?.join("；") || "输入无法核验"}`).join("；");
+    const details = report.items
+        .filter(item => item.status === "error" || item.engineCheck?.retryable === true)
+        .map(item => `第 ${item.index + 1} 段（${item.segmentId}）：${item.issues?.join("；") || "输入无法核验"}`).join("；");
     // No canvas/engine task was created. Retire the unsubmitted command so a
     // later legitimate repair can form a fresh immutable intent.
     throw new RejectedVideoSubmission(`${prefix}: ${details}`);
