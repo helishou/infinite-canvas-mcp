@@ -12,6 +12,7 @@ import { readEpisodeCheckout } from "./episode-checkout.js";
 import { readClipVideoVersions, listTakes } from "./clip-video-versions.js";
 import { selectedVideoArchiveDigest } from "../canvas/archived-media-digest.js";
 import { withProjectRead } from "../stores/canvas-project-storage.js";
+import { listStudioClipVideoModels } from "./studio-clip-video-models.js";
 import { PipelineStore } from "./pipeline-store.js";
 
 type Row=Record<string,any>;
@@ -115,6 +116,7 @@ export class FolderMigrationService {
                 const episodeId=stable(ep.id),base="episodes/"+episodeId;
                 projectEpisodes.push(episodeId);
                 const snap=readEpisodeCheckout(this.production,ep.id),record=this.production.getForRead(ep.id);
+                const modelAssignments=record.draft.director?listStudioClipVideoModels(this.production,ep.id).models:{};
                 if(snap.owner.kind!=="episode"||snap.owner.id!==ep.id||snap.dramaId!==dramaId)throw Error("Migration checkout owner mismatch");
                 put(".canvas/migration/"+episodeId+"/checkout.json",snap);
                 put(".canvas/migration/"+episodeId+"/episode.json",ep);
@@ -257,7 +259,7 @@ export class FolderMigrationService {
                         }
                         folderShots.push(entry);
                     }
-                    scene.shots.push(...folderShots);scene.clips.push({id:clipId,shotIds:folderShots.map(s=>s.id),legacyTargetId:clip.targetId,legacyPhysicalClipId:clip.segmentId,legacyNodeId:clip.nodeId});
+                    scene.shots.push(...folderShots);scene.clips.push({id:clipId,shotIds:folderShots.map(s=>s.id),...(modelAssignments[clip.targetId]?{videoModel:modelAssignments[clip.targetId]}:{}),legacyTargetId:clip.targetId,legacyPhysicalClipId:clip.segmentId,legacyNodeId:clip.nodeId});
                     sceneMap.set(sceneId,scene);
                     put(base+"/prompts/"+clipId+".md",clip.prompt);
                     const logs:Row[]=[];

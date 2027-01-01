@@ -1,5 +1,5 @@
 import {z} from "zod";
-import {type FolderProject,readFolderProject} from "./folder-project.js";
+import {type FolderProject,readFolderProject,folderSavedVideoModel} from "./folder-project.js";
 import {folderClipInput,folderExecutionHash,folderTailBasisMatches,readFolderHistory} from "./folder-execution.js";
 import {resolveFolderReferences,type FolderClipReferences} from "./folder-references.js";
 import {folderSelectionVersion} from "./folder-transactions.js";
@@ -14,7 +14,7 @@ const size=z.string().regex(/^[1-9]\d*x[1-9]\d*$/);
 export const folderProductionPlanRequestSchema=z.object({
     targets:z.array(locator).min(1).max(10000).optional(),
     episodeIds:z.array(id).min(1).max(1000).optional(),
-    model,size:size.optional(),skipCurrentSelected:z.boolean().optional()
+    model:model.optional(),defaultModel:model.optional(),size:size.optional(),skipCurrentSelected:z.boolean().optional()
 }).strict().refine(r=>!!r.targets!==!!r.episodeIds,"Provide explicit targets or stable episode IDs, not both");
 export type FolderProductionPlanRequest=z.infer<typeof folderProductionPlanRequestSchema>;
 const plannedPredecessor=locator.extend({mode:z.literal("planned"),creativeInputHash:sha}).strict();
@@ -22,10 +22,10 @@ const selectedPredecessor=locator.extend({mode:z.literal("selected"),creativeInp
 const predecessor=z.discriminatedUnion("mode",[plannedPredecessor,selectedPredecessor]);
 const selectedEvidence=z.object({takeId,sha256:sha,inputHash:sha}).strict();
 const targetSchema=locator.extend({
-    model,size:size.optional(),creativeInputHash:sha,selectionVersion:sha,disposition:z.enum(["generate","skip","blocked"]),reason:z.string().optional(),
+    model,useSavedModel:z.literal(true).optional(),size:size.optional(),creativeInputHash:sha,selectionVersion:sha,disposition:z.enum(["generate","skip","blocked"]),reason:z.string().optional(),
     predecessor:predecessor.optional(),selectedEvidence:selectedEvidence.optional()
 }).strict();
-const frozenRequest=z.object({targets:z.array(locator).min(1).max(10000),model,size:size.optional(),skipCurrentSelected:z.boolean()}).strict();
+const frozenRequest=z.object({targets:z.array(locator).min(1).max(10000),model:model.optional(),defaultModel:model.optional(),size:size.optional(),skipCurrentSelected:z.boolean()}).strict();
 export const folderProductionPlanSchema=z.object({
     version:z.literal(1),kind:z.literal("folder-production-plan"),id:sha,projectId:id,
     request:frozenRequest,targets:z.array(targetSchema).min(1).max(10000),mediaSubmitted:z.literal(false)
@@ -83,6 +83,9 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
     const continuity=new Map([...new Set(ordered.map(t=>t.episodeId))].map(episodeId=>[episodeId,folderContinuity(project,episodeId)]));
     const byKey=new Map<string,FolderProductionTarget>(),targets:FolderProductionTarget[]=[];
     for(const locator of ordered){
+        const effectiveModel=request.model??folderSavedVideoModel(project,locator.episodeId,locator.clipId)??request.defaultModel;
+        if(!effectiveModel)throw Error("No saved video model or default: "+key(locator));
+        const modelChoice={model:effectiveModel,...(!request.model?{useSavedModel:true as const}:{})};
         const ep=project.episodes[locator.episodeId],report=continuity.get(locator.episodeId)!;
         const incoming=report.rows.find(r=>r.to===locator.clipId);
         const rawIncoming=(ep.boundaries??[]).filter(b=>b.to===locator.clipId);
@@ -109,8 +112,8 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
             }
         }
         const available=request.skipCurrentSelected&&dependency?.mode!=="planned"?evidenceFor(locator):undefined;
-        const skip=available&&available.model===request.model&&available.size===request.size;
-        const row:FolderProductionTarget={...locator,model:request.model,...(request.size?{size:request.size}:{}),creativeInputHash:targetCreative,selectionVersion,
+        const skip=available&&available.model===effectiveModel&&available.size===request.size;
+        const row:FolderProductionTarget={...locator,...modelChoice,...(request.size?{size:request.size}:{}),creativeInputHash:targetCreative,selectionVersion,
             disposition:skip?"skip":"generate",...(dependency?{predecessor:dependency}:{}),
             ...(skip&&available?{selectedEvidence:{takeId:available.takeId,sha256:available.sha256,inputHash:available.inputHash}}:{})};
         targets.push(row);byKey.set(key(locator),row);
@@ -119,13 +122,13 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
             // A blocked target is durable scope, not a runnable plan. Hash
             // the explicit formal source/selection as a diagnostic basis if
             // the actual compiler input cannot be resolved.
-            const row:FolderProductionTarget={...locator,model:request.model,...(request.size?{size:request.size}:{}),
+            const row:FolderProductionTarget={...locator,...modelChoice,...(request.size?{size:request.size}:{}),
                 creativeInputHash:targetCreative??folderExecutionHash(["unavailable",locator,ep.prompts[locator.clipId],rawIncoming,reason]),
                 selectionVersion,disposition:"blocked",reason};
             targets.push(row);byKey.set(key(locator),row);
         }
     }
-    const normalized={targets:ordered,model:request.model,...(request.size?{size:request.size}:{}),skipCurrentSelected:request.skipCurrentSelected===true};
+    const normalized={targets:ordered,...(request.model?{model:request.model}:{defaultModel:request.defaultModel}),...(request.size?{size:request.size}:{}),skipCurrentSelected:request.skipCurrentSelected===true};
     const data={version:1 as const,kind:"folder-production-plan" as const,projectId:project.project.id,request:normalized,targets,mediaSubmitted:false as const};
     return {...data,id:folderExecutionHash(data)};
 }
@@ -138,7 +141,7 @@ export function verifyFolderProductionPlan(input:unknown):FolderProductionPlan{
     const seen=new Map<string,FolderProductionTarget>();
     if(plan.request.targets.length!==plan.targets.length)throw Error("Production target scope mismatch");
     for(const [index,target] of plan.targets.entries()){
-        if(key(plan.request.targets[index])!==key(target)||seen.has(key(target))||target.model!==plan.request.model||target.size!==plan.request.size||
+        if(key(plan.request.targets[index])!==key(target)||seen.has(key(target))||(plan.request.model?target.model!==plan.request.model||!!target.useSavedModel:!target.useSavedModel)||target.size!==plan.request.size||
             (target.disposition==="skip")!==!!target.selectedEvidence||target.disposition==="skip"&&!plan.request.skipCurrentSelected||
             (target.disposition==="blocked")!==!!target.reason||target.disposition==="blocked"&&!!target.predecessor)
             throw Error("Production target scope/disposition mismatch");

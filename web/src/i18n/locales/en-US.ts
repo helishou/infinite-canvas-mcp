@@ -526,6 +526,7 @@ export default {
         selectionDetails: "See takes below for provenance and input freshness",
         explicitExecution: "File authoring · explicit generation",
         execution: "Execution & takes",
+        savedExecutionModel: "Use saved clip models (optional override)",
         executionModel: "Choose fixed video model",
         executionSize: "Size (optional)",
         "selectIfUnchanged": "Automatically adopt only if the current input and selection are unchanged",

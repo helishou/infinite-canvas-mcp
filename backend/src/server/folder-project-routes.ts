@@ -7,7 +7,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Express, Request, Response } from "express";
 import { z } from "zod";
-import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
+import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
 import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot } from "@basketikun/canvas-agent/drama/folder-transactions";
@@ -328,6 +328,50 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         app.get(base+"/:sessionId/models",(req,res)=>{
             try{sessionOf(req);res.json({ok:true,models:execution.models()});}catch(error){handle(res,error);}
         });
+        const episodeModels=(p:Loaded,episodeId:string)=>{
+            const ep=p.episodes[episodeId];
+            if(!ep)throw Error("Unknown folder episode");
+            const clips=ep.scenes.flatMap(id=>ep.sceneRecords[id].clips);
+            return {models:Object.fromEntries(clips.map(c=>[c.id,execution.savedModel(p,episodeId,c.id)])),
+                explicit:Object.fromEntries(clips.flatMap(c=>c.videoModel?[[c.id,c.videoModel]]:[]))};
+        };
+        app.get(base+"/:sessionId/segment-video-models",(req,res)=>{
+            try{res.json({ok:true,...episodeModels(load(sessionOf(req)),key.parse(req.query.episodeId))});}catch(error){handle(res,error);}
+        });
+        app.post(base+"/:sessionId/segment-video-models",(req,res)=>{
+            try{
+                const input=z.object({episodeId:key,segmentIds:z.array(key).min(1).max(1000),
+                    model:z.string().trim().min(1).max(1024).nullable(),expected:z.record(key,z.string().nullable())}).strict().parse(req.body);
+                const s=sessionOf(req),p=load(s,true),ep=p.episodes[input.episodeId];
+                if(!ep)throw Error("Unknown folder episode");
+                if(input.model&&!execution.models().some(m=>m.id===input.model))throw Error("请选择已配置的固定视频工作流");
+                const ids=new Set(input.segmentIds),applied:Array<{segmentId:string;binding:"canvas"}>=[],changes=[];
+                const failures:Array<{segmentId:string;reason:string}>=[];
+                const current=episodeModels(p,input.episodeId).explicit;
+                for(const id of ids){
+                    if(!Object.hasOwn(input.expected,id))throw Error("Missing model edit basis: "+id);
+                    if((current[id]??null)!==input.expected[id]&&(current[id]??null)!==input.model)throw new FolderEditConflict(["Clip model: "+id]);
+                }
+                for(const sceneId of ep.scenes){
+                    const scene=ep.sceneRecords[sceneId];
+                    let changed=false;
+                    const clips=scene.clips.map(c=>{
+                        if(!ids.delete(c.id))return c;
+                        applied.push({segmentId:c.id,binding:"canvas"});
+                        if((c.videoModel??null)===input.model)return c;
+                        changed=true;
+                        const next={...c};
+                        if(input.model===null)delete next.videoModel;else next.videoModel=input.model;
+                        return next;
+                    });
+                    if(changed)changes.push({path:"episodes/"+input.episodeId+"/scenes/"+sceneId+".json",after:JSON.stringify({...scene,clips},null,2)+"\n"});
+                }
+                for(const segmentId of ids)failures.push({segmentId,reason:"该段不在当前分集"});
+                if(changes.length)applyFolderEditPlan(s.root,buildFolderEditPlan(p.inputHashes,changes,{readPaths:["episodes/"+input.episodeId+"/episode.json"]}));
+                const next=load(s);
+                res.json({ok:true,...snapshot(s,next),applied,failures,mediaSubmitted:false});
+            }catch(error){handle(res,error);}
+        });
         app.get(base+"/:sessionId/history",(req,res)=>{
             try{const target=folderTargetInput.parse({episodeId:req.query.episodeId,clipId:req.query.clipId});res.json({ok:true,...execution.history(load(sessionOf(req)),target.episodeId,target.clipId)});}catch(error){handle(res,error);}
         });
@@ -392,7 +436,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     }
                     const current=compiled.inputHash;
                     if(!current){outdated[clipId]=true;continue;}
-                    const stale=attempt?current!==folderExecutionHash(attempt.input.clip)||!folderTailBasisMatches(p,attempt.input,resolved)
+                    const stale=attempt?current!==folderExecutionHash(attempt.input.clip)||(attempt.useSavedModel||folderSavedVideoModel(p,episodeId,clipId)!==undefined)&&execution.savedModel(p,episodeId,clipId)!==attempt.input.model||!folderTailBasisMatches(p,attempt.input,resolved)
                         :take.legacy?.inputOutdated===true?true
                         :take.legacy?.folderBasis?current!==take.legacy.folderBasis
                         :take.legacy?.inputOutdated??false;

@@ -263,3 +263,7 @@ canvas storyboard context DIR --episode EP --clips CLIP1,CLIP2
 canvas storyboard audit DIR --episode EP
 ```
 The audit separates formal Shot timing, Clip duration, estimated dialogue timing, and exact structured-prompt identity. Legacy free text remains unverifiable, never automatically rewritten. Only deterministic target errors block file execution; advisory rhythm deviations remain visible in reviewed unattended plans. Existing file structure preview/apply operations remain the path for deliberate editing. Actual media cut detection and ASR are distinct future verification work.
+
+### Saved video models
+
+The common Studio's single-Clip and batch video-model selectors save the explicit override in the corresponding scene JSON Clip using the ordinary recoverable folder edit transaction. Clearing the override follows episode defaults, project default, then the Backend's H3 default. Setting a model never submits media or changes selected videos. New migrations preserve known effective model assignments from the ordinary Studio. An empty model field in the execution review uses each Clip's saved effective model, including mixed batches and episode plans; choosing a model in that review is an explicit temporary override. Reviewed saved-model requests conflict if the effective model changes before admission; completed attempts still replay their original receipt.

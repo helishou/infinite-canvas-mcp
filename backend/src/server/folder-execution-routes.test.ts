@@ -32,14 +32,14 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     let nextModelInfo:(()=>void)|undefined;
     let nativeTela=false,outputVideo=MP4,modelCounts=[0,1];
     const engine=express();engine.use(express.json({limit:"2mb"}));
-    engine.get("/v1/models/:name",(_req,res)=>{const hook=nextModelInfo;nextModelInfo=undefined;hook?.();return res.json({id:"fixed",capability:"video",...(nativeTela?{driver:"tela"}:{}),workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:modelCounts,field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}});});
+    engine.get("/v1/models/:name",(_req,res)=>{const hook=nextModelInfo;nextModelInfo=undefined;hook?.();return res.json({id:_req.params.name,capability:"video",...(nativeTela?{driver:"tela"}:{}),workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:modelCounts,field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}});});
     engine.post("/v1/videos/pinned",(req,res)=>{requests.push(req.body);if(loseResponse){res.status(503).json({error:"simulated lost acknowledgment"});return;}res.status(202).json({id:"upstream-"+requests.length,workflow_revision:workflowRevision});});
     engine.get("/v1/videos/:id",(req,res)=>{res.json({id:req.params.id,status:hold?"running":"succeeded",progress:hold?0.5:1,media:hold?[]:[{url:engineUrl+"/media/output.mp4",mime_type:"video/mp4",filename:"output.mp4"}]});});
     engine.get("/media/output.mp4",(_req,res)=>res.type("video/mp4").send(outputVideo));
     const engineServer=engine.listen(0,"127.0.0.1");await once(engineServer,"listening");const engineUrl="http://127.0.0.1:"+(engineServer.address() as any).port;
     let db=new BackendDatabase(path.join(tmp,"runtime.sqlite")),stores=createStores(db);
     const model="fixture::fixed";
-    stores.settings.set("ai.config",{channels:[{id:"fixture",kind:"api",apiFormat:"openai",baseUrl:engineUrl,models:[{name:"fixed",capability:"video"}]}]});
+    stores.settings.set("ai.config",{videoModel:model,channels:[{id:"fixture",kind:"api",apiFormat:"openai",baseUrl:engineUrl,models:[{name:"fixed",capability:"video"},{name:"alternate",capability:"video"}]}]});
     let failBeforeAdmission=false;
     let captureWorker:InstanceType<typeof FolderExecutionService>;
     let stopCaptureWorker:(()=>void)|undefined;
@@ -62,8 +62,29 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const plan=()=>action("preview",{...target,model,size:"864x480"});
     await setup();
     assert.equal((await action("models")).data.models[0].id,model);
+    const saveModels=(segmentIds:string[],model:string|null,expected:Record<string,string|null>)=>action("segment-video-models",{episodeId:"ep",segmentIds,model,expected});
+    const modelsBefore=await action("segment-video-models?episodeId=ep");
+    assert.equal(modelsBefore.data.models.c,model);
+    assert.deepEqual(modelsBefore.data.explicit,{});
+    const alternate="fixture::alternate";
+    assert.equal((await saveModels(["c","other"],alternate,{c:null,other:null})).status,200);
+    assert.equal((await saveModels(["c"],model,{c:null})).status,409);
+    assert.equal((await saveModels(["c"],model,{c:alternate})).status,200);
+    const mixed=await action("batch-preview",{episodeId:"ep",clipIds:["c","other"]});
+    assert.equal(mixed.status,200,JSON.stringify(mixed.data));
+    assert.deepEqual(mixed.data.plan.requests.map((row:any)=>[row.model,row.useSavedModel]),[[model,true],[alternate,true]]);
+    const reopened=await call("/open",{directory:root});
+    assert.equal(reopened.data.episodes.ep.sceneRecords.sc.clips[1].videoModel,alternate);
+    assert.equal((await saveModels(["other"],null,{other:alternate})).status,200);
+    assert.equal((await action("segment-video-models?episodeId=ep")).data.models.other,model);
+    const inherited=await action("preview",{...target,size:"864x480"});
+    assert.equal(inherited.data.input.model,model);
+    assert.equal((await saveModels(["c"],alternate,{c:model})).status,200);
+    assert.equal((await action("run",{...target,model,useSavedModel:true,size:"864x480",attemptId:randomUUID(),expectedHash:inherited.data.inputHash})).status,409);
+    assert.equal((await saveModels(["c"],model,{c:alternate})).status,200);
+    assert.equal(requests.length,0);
     const p=await plan();assert.equal(p.status,200,JSON.stringify(p.data));assert.equal(p.data.input.clip.compiledPrompt,"<Picture 1> walks.");assert.equal(requests.length,0);
-    const initial={...target,model,size:"864x480",attemptId:randomUUID(),expectedHash:p.data.inputHash};
+    const initial={...target,model,useSavedModel:true,size:"864x480",attemptId:randomUUID(),expectedHash:p.data.inputHash};
     put(prompt,"{{character:hero.identity}} waits.");
     assert.equal((await action("run",initial)).status,409);assert.equal(requests.length,0);
     put(prompt,"{{character:hero.identity}} walks.");workflowRevision="v1:"+"b".repeat(64);assert.equal((await action("run",initial)).status,409);workflowRevision=revision;
@@ -74,7 +95,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal((await action("capture",{...target,attemptId:initial.attemptId})).status,400);
     hold=false;
     for(let i=0;i<200&&stores.tasks.get(taskId)?.status!=="succeeded";i++){if(stores.tasks.get(taskId)?.status==="failed")throw Error(stores.tasks.get(taskId)?.error||"failed");await new Promise(r=>setTimeout(r,30));}
-    assert.equal(stores.tasks.get(taskId)?.status,"succeeded",JSON.stringify(stores.tasks.get(taskId)));assert.equal(requests.length,1);assert.equal(requests[0].prompt,"<Picture 1> walks.");
+    assert.equal(stores.tasks.get(taskId)?.status,"succeeded",JSON.stringify(stores.tasks.get(taskId)));assert.equal(requests.length,1);assert.equal(requests[0].prompt,"<Picture 1> walks.");assert.equal(requests[0].model,"fixed");
     assert.equal(requests[0].expected_workflow_revision,revision);assert.equal(requests[0].executionOnly??requests[0].execution_only,true);
     assert.ok(JSON.stringify(requests[0]).includes(PNG.toString("base64")));
     assert.equal(stores.projects.list().length,0);
@@ -82,7 +103,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal(readFolderHistory(readFolderProject(root),"ep","c").takes.length,1);
     // Persist across backend process/store recreation, not just the in-memory session.
     await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
-    const afterRestart=await action("run",initial);assert.equal(afterRestart.status,201,JSON.stringify(afterRestart.data));assert.equal(afterRestart.data.attempt.taskId,taskId);assert.equal(requests.length,1);
+    const afterRestart=await action("run",initial);assert.equal(afterRestart.status,201,JSON.stringify(afterRestart.data));assert.equal((await action("segment-video-models?episodeId=ep")).data.explicit.c,model);assert.equal(afterRestart.data.attempt.taskId,taskId);assert.equal(requests.length,1);
     put(prompt,"{{character:hero.identity}} changed after the task.");
     const capture=await action("capture",{...target,attemptId:initial.attemptId});assert.equal(capture.status,200,JSON.stringify(capture.data));const take=capture.data.take;
     assert.deepEqual(fs.readFileSync(path.join(root,take.file)),MP4);
@@ -114,7 +135,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const {execFile}=await import("node:child_process"),{promisify}=await import("node:util");
     const cli=async(args:string[])=>JSON.parse((await promisify(execFile)(process.execPath,[path.resolve(import.meta.dirname,"../../../canvas-agent/dist/canvas-cli.js"),...args],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:url.replace(/\/folder-projects$/,""),INFINITE_CANVAS_BACKEND_TOKEN:"test"}})).stdout);
     const cliHistory=await cli(["folder","history",root,"--episode","ep","--clip","c"]);assert.equal(cliHistory.attempts[0].taskId,taskId);
-    const cliReplay=await cli(["folder","run",root,"--episode","ep","--clip","c","--model",model,"--size","864x480","--attempt-id",initial.attemptId,"--basis",initial.expectedHash,"--execution-only"]);assert.equal(cliReplay.attempt.taskId,taskId);assert.equal(requests.length,1);
+    const cliReplay=await cli(["folder","run",root,"--episode","ep","--clip","c","--model",model,"--size","864x480","--attempt-id",initial.attemptId,"--basis",initial.expectedHash,"--execution-only","--use-saved-model"]);assert.equal(cliReplay.attempt.taskId,taskId);assert.equal(requests.length,1);
 
     assert.throws(()=>dispatcher.retry(stores.tasks.get(taskId)!),/original folder/);
     // A copied folder with the same episode and clip IDs cannot claim the original task.
@@ -192,12 +213,13 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
         put(base+"/prompts/"+id+".md",id==="invalid"?"<Picture 8>":id);
     }
     put(sceneFile,scene);
-    const batchRequest={episodeId:"ep",clipIds:["batchA","batchB","invalid"],model,size:"864x480"};
+    assert.equal((await saveModels(["batchA"],alternate,{batchA:null})).status,200);
+    const batchRequest={episodeId:"ep",clipIds:["batchA","batchB","invalid"],size:"864x480"};
     assert.equal((await action("batch-preview",{...batchRequest,clipIds:["batchA","batchA"]})).status,400);
     const batch=await action("batch-preview",batchRequest);
     assert.equal(batch.status,200,JSON.stringify(batch.data));
     assert.equal(batch.data.mediaSubmitted,false);
-    assert.deepEqual(batch.data.plan.requests.map((r:any)=>r.clipId),["batchA","batchB"]);
+    assert.deepEqual(batch.data.plan.requests.map((r:any)=>[r.clipId,r.model,r.useSavedModel]),[["batchA",alternate,true],["batchB",model,true]]);
     assert.match(batch.data.rows[2].error,/absent Picture/);
     assert.equal(requests.length,4);
     const planFile=path.join(tmp,"reviewed-batch.json");fs.writeFileSync(planFile,JSON.stringify(batch.data));
@@ -213,7 +235,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     for(let i=0;i<200&&stores.tasks.get(sibling)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
     assert.equal(stores.tasks.get(sibling)?.status,"succeeded");
     assert.equal(requests.length,5);
-    assert.equal(requests[4].prompt,"batchB");
+    assert.equal(requests[4].prompt,"batchB");assert.equal(requests[4].model,"fixed");
     assert.deepEqual(readFolderHistory(readFolderProject(root),"ep","untouched").attempts,[]);
     await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
     const repeat=await action("batch-run",batch.data.plan);
@@ -222,7 +244,7 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const restored=await action("batch-run",batch.data.plan);
     assert.equal(restored.status,201,JSON.stringify(restored.data));const restoredId=restored.data.rows[0].result.attempt.taskId;
     for(let i=0;i<200&&stores.tasks.get(restoredId)?.status!=="succeeded";i++)await new Promise(r=>setTimeout(r,30));
-    assert.equal(stores.tasks.get(restoredId)?.status,"succeeded");assert.equal(requests.length,6);
+    assert.equal(stores.tasks.get(restoredId)?.status,"succeeded");assert.equal(requests.length,6);assert.equal(requests[5].model,"alternate");
     assert.equal(readFolderProject(root).episodes.ep.selections.c.takeId,old.id);
     assert.equal((await action("batch-run",batch.data.plan)).data.rows[0].result.attempt.taskId,restoredId);
     assert.equal(requests.length,6);

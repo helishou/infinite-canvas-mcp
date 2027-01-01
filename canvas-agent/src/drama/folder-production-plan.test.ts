@@ -88,3 +88,23 @@ test("unsupported motion and dependent blocked chain do not stop independent tar
     assert.throws(()=>previewFolderProductionPlan(f.root,{targets:[{episodeId:"e",clipId:"c0"},{episodeId:"e",clipId:"c0"}],model:"model"}),/duplicate/);
     assert.throws(()=>previewFolderProductionPlan(f.root,{targets:[{episodeId:"e",clipId:"unknown"}],model:"model"}),/Unknown/);
 });
+
+test("saved clip models resolve per target, inherit episode and project, freeze and detect changes",t=>{
+    const f=fixture(t,["e"],3);
+    const scene="episodes/e/scenes/sc.json",ep="episodes/e/episode.json";
+    const doc=JSON.parse(f.read(scene));
+    doc.clips[0].videoModel="clip";
+    f.write(scene,json(doc));
+    f.write(ep,json({...JSON.parse(f.read(ep)),defaults:{videoModel:"episode"}}));
+    f.write("project.json",json({...JSON.parse(f.read("project.json")),videoModel:"project"}));
+    const req={episodeIds:["e"],defaultModel:"global"};
+    const plan=previewFolderProductionPlan(f.root,req);
+    assert.deepEqual(plan.targets.map(r=>[r.model,r.useSavedModel]),[["clip",true],["episode",true],["episode",true]]);
+    verifyFolderProductionPlanCurrent(readFolderProject(f.root),plan);
+    f.write(ep,json({...JSON.parse(f.read(ep)),defaults:{}}));
+    assert.throws(()=>verifyFolderProductionPlanCurrent(readFolderProject(f.root),plan),/basis changed/);
+    assert.deepEqual(previewFolderProductionPlan(f.root,req).targets.map(r=>r.model),["clip","project","project"]);
+    const override=previewFolderProductionPlan(f.root,{...req,model:"request"});
+    assert.deepEqual(override.targets.map(r=>r.model),["request","request","request"]);
+    assert.equal(override.targets.some(r=>r.useSavedModel),false);
+});

@@ -20,7 +20,7 @@ type RowState="pending"|"waiting-tailframe"|"submitting"|"running"|"capturing"|"
 type RunState="running"|"paused"|"cancelled"|"finished";
 type StoredRun=NonNullable<ReturnType<Stores["tasks"]["folderProductionRun"]>>;
 type StoredTarget=StoredRun["targets"][number];
-export type FolderProductionExecutor=Pick<FolderExecutionService,"scope"|"previewFrozen"|"preview"|"run"|"history"|"settleCaptureIntents"|"reclaim"|"verifySelectedForProduction">;
+export type FolderProductionExecutor=Pick<FolderExecutionService,"scope"|"previewFrozen"|"preview"|"run"|"history"|"settleCaptureIntents"|"reclaim"|"verifySelectedForProduction">&Partial<Pick<FolderExecutionService,"defaultModel">>;
 const terminal=new Set(["completed","skipped","blocked","failed","cancelled"]);
 const errorText=(error:unknown)=>error instanceof Error?error.message:String(error);
 const locator=(t:{episodeId:string;clipId:string})=>t.episodeId+"/"+t.clipId;
@@ -30,7 +30,7 @@ const attemptOf=(planId:string,target:{episodeId:string;clipId:string})=>{
     return h.slice(0,8)+"-"+h.slice(8,12)+"-5"+h.slice(13,16)+"-8"+h.slice(17,20)+"-"+h.slice(20,32);
 };
 const taskOf=(scope:string,attemptId:string)=>"folder-video-"+folderExecutionHash([scope,attemptId]);
-const choice=(t:{episodeId:string;clipId:string;model:string;size?:string})=>({episodeId:t.episodeId,clipId:t.clipId,model:t.model,...(t.size?{size:t.size}:{})});
+const choice=(t:{episodeId:string;clipId:string;model:string;useSavedModel?:true;size?:string})=>({episodeId:t.episodeId,clipId:t.clipId,model:t.model,...(t.useSavedModel?{useSavedModel:true as const}:{}),...(t.size?{size:t.size}:{})});
 function verify(raw:unknown){
     const reviewed=folderProductionStartInput.parse(raw),{planId,...body}=reviewed;
     verifyFolderProductionPlan(body.plan);
@@ -63,7 +63,7 @@ export class FolderProductionOrchestrator {
     async preview(project:FolderProject,request:FolderProductionPlanRequest){
         const p=readFolderProject(project.root);
         if(p.project.id!==project.project.id)throw Error("Project identity changed");
-        const plan=buildFolderProductionPlan(p,request);
+        const plan=buildFolderProductionPlan(p,request.model?request:{...request,defaultModel:this.execution.defaultModel?.()??request.defaultModel});
         const pins:ReviewedFolderProductionPlan["pins"]=[];
         for(const target of plan.targets){
             if(target.disposition==="blocked"){pins.push(null);continue;}

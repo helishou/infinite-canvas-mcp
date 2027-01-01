@@ -17,7 +17,7 @@ const lookSchema = z.object({
     portrait:relativeFile.optional(),fullbody:relativeFile.optional(),main:relativeFile.optional(),
     description:z.string().optional(),
 }).passthrough();
-export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier),directingRules:directingRulesSchema.optional()}).passthrough();
+export const folderProjectSchema = z.object({formatVersion:z.union([z.literal(1),z.literal(2)]),id:identifier,title,episodes:z.array(identifier),videoModel:z.string().trim().min(1).optional(),directingRules:directingRulesSchema.optional()}).passthrough();
 export const folderAssetSchema = z.object({
     id:identifier,name:title,kind:z.enum(["character","scene","prop"]),defaultLook:identifier,
     looks:z.record(identifier,lookSchema),
@@ -31,7 +31,7 @@ export const folderShotSchema = z.object({
 // The asset, purpose and contributing stable shots must identify exactly one
 // live Picture. Version 2 prevents older readers silently ignoring the order.
 const pictureOrderSlot=z.object({assetId:identifier,purpose:z.enum(["identity","body","environment","prop"]),shotIds:z.array(identifier).min(1)}).strict();
-export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
+export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
 export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();
@@ -43,7 +43,7 @@ export const folderEpisodeSchema = z.object({
     directingRules:directingRulesSchema.optional(),
     boundaries:z.array(folderBoundarySchema).optional(),
     fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),
-    defaults:z.object({cast:castSchema.optional()}).passthrough().optional(),
+    defaults:z.object({cast:castSchema.optional(),videoModel:z.string().trim().min(1).optional()}).passthrough().optional(),
 }).passthrough();
 export const folderSelectionsSchema = z.record(identifier,z.object({file:relativeFile,sha256:digest.optional(),takeId:z.string().uuid().optional()}).passthrough());
 export type FolderProjectManifest = z.infer<typeof folderProjectSchema>;
@@ -67,6 +67,13 @@ export type FolderProject = {
     /** Exact decoded authoring sources, captured together with their input hashes. */
     sourceFiles?:Record<string,string>;
 };
+/** The portable authoring source owns overrides; a request may explicitly override them. */
+export function folderSavedVideoModel(project:FolderProject,episodeId:string,clipId:string):string|undefined {
+    const ep=project.episodes[episodeId];
+    const clip=ep&&ep.scenes.flatMap(id=>ep.sceneRecords[id].clips).find(row=>row.id===clipId);
+    if(!clip)throw Error("Unknown folder Clip: "+episodeId+"/"+clipId);
+    return clip.videoModel??ep.defaults?.videoModel??project.project.videoModel;
+}
 export type FolderIssue = {code:string;path:string;message:string};
 export class FolderValidationError extends Error {
     constructor(public readonly issues:FolderIssue[]) {

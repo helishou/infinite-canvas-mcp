@@ -7,12 +7,13 @@ import { z } from "zod";
 import type { Stores } from "../stores/types.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import type { RuntimeTask } from "../db.js";
+import {h3Defaults,H3_DEFAULT_SELECTED_VIDEO_MODEL} from "../canvas/h3-run-input.js";
 import { CanvasEngineClient } from "../canvas/engine-client.js";
 import { resolveVideoEngineTarget, normalizeWorkflowEngineUrl } from "../canvas/workflow-revision-pin.js";
 import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScript } from "../canvas/model-workflow.js";
 import { checkVideoPromptLength, videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../canvas/video-submission-recovery.js";
-import { readFolderProject, resolveFolderPath, hashFolderFile, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
+import { readFolderProject, resolveFolderPath, hashFolderFile, folderSavedVideoModel, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake, type FolderExecutionInput } from "@basketikun/canvas-agent/drama/folder-execution";
 import {extractLastVideoFrame,inspectTailFrame} from "../engine-contract/tail-frame.js";
 import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
@@ -20,12 +21,12 @@ import { selectFolderVideo, folderSelectionVersion, folderSelectionCommitted, wi
 
 const identity=z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
-const choice=z.object({episodeId:identity,clipId:identity,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional()}).strict();
-export const folderPreviewInput=choice;
+const choice=z.object({episodeId:identity,clipId:identity,model:z.string().min(1),useSavedModel:z.literal(true).optional(),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional()}).strict();
+export const folderPreviewInput=choice.extend({model:choice.shape.model.optional()});
 const autoSelection=z.object({selectionVersion:sha}).strict();
 export const folderRunInput=choice.extend({attemptId:z.string().uuid(),expectedHash:sha,selectIfUnchanged:autoSelection.optional()}).strict();
 // A batch is a set of individually reviewed, immutable execution requests.
-const batchChoice=z.object({episodeId:identity,clipIds:z.array(identity).min(1).max(64),model:choice.shape.model,size:choice.shape.size,selectIfUnchanged:z.literal(true).optional()}).strict().refine(v=>new Set(v.clipIds).size===v.clipIds.length,"Duplicate Clip in batch");
+const batchChoice=z.object({episodeId:identity,clipIds:z.array(identity).min(1).max(64),model:choice.shape.model.optional(),size:choice.shape.size,selectIfUnchanged:z.literal(true).optional()}).strict().refine(v=>new Set(v.clipIds).size===v.clipIds.length,"Duplicate Clip in batch");
 export const folderBatchPreviewInput=batchChoice;
 const batchBody=z.object({version:z.literal(1),projectId:identity,scope:sha,requests:z.array(folderRunInput).min(1).max(64)}).strict();
 export const folderBatchRunInput=batchBody.extend({planId:sha}).strict().superRefine((v,ctx)=>{
@@ -65,6 +66,20 @@ export class FolderExecutionService {
     models(){
         const config=this.stores.settings.get("ai.config");
         return configuredModelCatalog(config,{capability:"video"}).filter(m=>resolveVideoEngineTarget(config,m.id)&&!resolveModelScript(config,m.id));
+    }
+    defaultModel(){
+        const defaults=h3Defaults(this.stores.settings);
+        return typeof defaults.selectedVideoModel==="string"&&defaults.selectedVideoModelEnabled!==false
+            ? defaults.selectedVideoModel : H3_DEFAULT_SELECTED_VIDEO_MODEL;
+    }
+    savedModel(project:FolderProject,episodeId:string,clipId:string){
+        return folderSavedVideoModel(project,episodeId,clipId)??this.defaultModel();
+    }
+    private resolveChoice(project:FolderProject,request:z.infer<typeof folderPreviewInput>):z.infer<typeof choice>{
+        if(request.model&&!request.useSavedModel)return {...request,model:request.model};
+        const model=this.savedModel(project,request.episodeId,request.clipId);
+        if(request.model&&request.model!==model)throw new FolderEditConflict(["Saved Clip model changed"]);
+        return {...request,model,useSavedModel:true};
     }
     private target(model:string){
         const config=this.stores.settings.get("ai.config"),identity=resolveConfiguredModelIdentity(config,model);
@@ -111,8 +126,8 @@ export class FolderExecutionService {
         return {proof:{...source,artifactSha256:digest(png),captureMethod:"last-decoded-v1" as const,slot:"first_frame" as const},png};
     }
     private readonly rhythmReports=new WeakMap<FolderProject,Map<string,ReturnType<typeof auditFolderRhythm>>>();
-    async previewFrozen(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,request,false);}
-    async preview(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,request,true);}
+    async previewFrozen(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,this.resolveChoice(project,request),false);}
+    async preview(project:FolderProject,request:z.infer<typeof folderPreviewInput>){return this.previewInput(project,this.resolveChoice(project,request),true);}
     private async previewInput(project:FolderProject,request:z.infer<typeof choice>,resolveTail:boolean){
         assertFolderContinuityExecutable(project,request.episodeId,request.clipId,{allowTailFrame:true});
         // A freshly loaded project object is immutable for this preview pass;
@@ -163,8 +178,9 @@ export class FolderExecutionService {
     async previewBatch(project:FolderProject,request:z.infer<typeof folderBatchPreviewInput>){
         const p=fresh(project),rows=[],requests:z.infer<typeof folderRunInput>[]=[];
         for(const clipId of request.clipIds){
-            const target={episodeId:request.episodeId,clipId},choice={...target,model:request.model,size:request.size};
+            const target={episodeId:request.episodeId,clipId};
             try{
+                const choice=this.resolveChoice(p,{...target,model:request.model,size:request.size});
                 const history=this.history(p,target.episodeId,target.clipId);
                 if(history.attempts.some(a=>a.pending||["queued","running","awaiting_confirmation"].includes(a.status)||a.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id)))throw Error("Original Clip task still requires reconciliation");
                 const preview=await this.preview(p,choice);
@@ -240,7 +256,7 @@ export class FolderExecutionService {
                     try{const task=this.ownedTask(project,attempt);if(task){const e=this.executionEvidence(attempt,task);verified=e.engineTaskId===t.engineTaskId&&e.requestId===t.requestId&&e.media.sha256===t.sha256&&folderExecutionHash(e.actualReferences)===folderExecutionHash(t.actualReferences);}}catch{/* retain historical media */}
                 }
                 const selected=Boolean(selection&&(selection.takeId===t.id||(!selection.takeId&&project.inputHashes[selection.file]===t.sha256&&t.source==="local"))&&project.inputHashes[selection.file]===t.sha256);
-                return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip)||!this.tailBasisCurrent(project,attempt.input):t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
+                return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip)||(attempt.useSavedModel||folderSavedVideoModel(project,episodeId,clipId)!==undefined)&&this.savedModel(project,episodeId,clipId)!==attempt.input.model||!this.tailBasisCurrent(project,attempt.input):t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
             })};
     }
     async run(project:FolderProject,request:z.infer<typeof folderRunInput>,beforeAdmission?:()=>void){
@@ -251,13 +267,14 @@ export class FolderExecutionService {
         let existing=history.attempts.find(a=>a.id===request.attemptId);
         const checkExisting=()=>{
             if(!existing)return null;
-            if(existing.scope!==scope||existing.taskId!==taskId||existing.input.model!==request.model||existing.input.size!==request.size||existing.inputHash!==request.expectedHash||existing.selectIfUnchanged?.selectionVersion!==request.selectIfUnchanged?.selectionVersion)throw Error("Attempt ID already used by different inputs");
+            if(existing.scope!==scope||existing.taskId!==taskId||existing.input.model!==request.model||existing.input.size!==request.size||existing.inputHash!==request.expectedHash||request.useSavedModel!==undefined&&existing.useSavedModel!==request.useSavedModel||existing.selectIfUnchanged?.selectionVersion!==request.selectIfUnchanged?.selectionVersion)throw Error("Attempt ID already used by different inputs");
             const task=this.ownedTask(p,existing);
             if(!task&&this.admission(p,existing)?.state==="closed")throw Error("Original attempt was closed before admission; review a new attempt");
             if(!task&&this.admission(p,existing)?.state==="admitted")throw Error("Original admitted task is unavailable; reconcile its receipt");
             return task;
         };
         if(checkExisting())return {attempt:existing,...this.status(p,existing!)};
+        if(existing?.useSavedModel)request={...request,useSavedModel:true};
         if(this.stores.tasks.getTombstone(taskId))throw Error("Original task history was pruned; do not resubmit");
         const plan=await this.preview(p,request);
         if(plan.inputHash!==request.expectedHash)throw new FolderEditConflict(["Clip input or workflow"]);
@@ -287,6 +304,7 @@ export class FolderExecutionService {
             assertFolderContinuityExecutable(p,request.episodeId,request.clipId,{allowTailFrame:true});
             this.assertTailBasis(p,plan.input);
             if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);
+            if(request.useSavedModel&&this.savedModel(p,request.episodeId,request.clipId)!==request.model)throw new FolderEditConflict(["Saved Clip model changed"]);
             if(this.target(request.model).routeHash!==plan.input.routeHash)throw new FolderEditConflict(["Engine route"]);
             history=readFolderHistory(p,request.episodeId,request.clipId);
             existing=history.attempts.find(a=>a.id===request.attemptId);
@@ -298,7 +316,7 @@ export class FolderExecutionService {
             }
             if(this.stores.tasks.get(taskId))throw Error("Task identity already occupied");
             if(request.selectIfUnchanged&&folderSelectionVersion(p,request.episodeId,request.clipId)!==request.selectIfUnchanged.selectionVersion)throw new FolderEditConflict(["Clip selection changed since preview"]);
-            const attempt:FolderAttempt=existing??{version:1,kind:"attempt",id:request.attemptId,projectId:p.project.id,scope,taskId,createdAt:new Date().toISOString(),input:plan.input,inputHash:plan.inputHash,...(request.selectIfUnchanged?{selectIfUnchanged:request.selectIfUnchanged}:{})};
+            const attempt:FolderAttempt=existing??{version:1,kind:"attempt",id:request.attemptId,projectId:p.project.id,scope,taskId,createdAt:new Date().toISOString(),input:plan.input,inputHash:plan.inputHash,...(request.useSavedModel?{useSavedModel:true as const}:{}),...(request.selectIfUnchanged?{selectIfUnchanged:request.selectIfUnchanged}:{})};
             const target=this.target(request.model).target;
             // Only attempts which were reserved before writing their immutable
             // journal can later establish non-admission. A pre-upgrade journal
@@ -408,6 +426,7 @@ export class FolderExecutionService {
                         try{currentHash=folderExecutionHash(folderClipInput(cur,intent.episodeId,intent.clipId));}
                         catch{throw new FolderEditConflict(["Clip input unavailable"]);}
                         if(currentHash!==folderExecutionHash(a.input.clip))throw new FolderEditConflict(["Clip input changed"]);
+                        if(a.useSavedModel&&this.savedModel(cur,intent.episodeId,intent.clipId)!==a.input.model)throw new FolderEditConflict(["Saved Clip model changed"]);
                         if(!this.tailBasisCurrent(cur,a.input))throw new FolderEditConflict(["Predecessor selected take changed"]);
                     });
                     this.stores.tasks.settleFolderCaptureIntent(taskId,"selected");

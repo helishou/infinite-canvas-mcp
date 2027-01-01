@@ -1,3 +1,4 @@
+import { folderModels } from "@/services/folder-project-api";
 import { FolderBatchExecutionPanel } from "../folder-project/batch-execution-panel";
 import {parseFolderPrompt} from "@basketikun/canvas-agent/drama/folder-prompt-timing";
 import {ClipSpeechEditor} from "./clip-speech-editor";
@@ -2719,7 +2720,19 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
         return counts;
     }, [speechEpisode]);
     const config = useConfigStore((state) => state.config);
-    const videoModelOptions = useMemo(() => selectableModelsByCapability(config, "video"), [config]);
+    const folderModelSession = speechProject.kind === "folder" ? speechProject.folder.snapshot?.sessionId : undefined;
+    const [folderVideoModels, setFolderVideoModels] = useState<{session:string;ids:string[]}>();
+    useEffect(() => {
+        if (!folderModelSession) return;
+        let active = true;
+        void folderModels(folderModelSession).then(result => {
+            if (active) setFolderVideoModels({session:folderModelSession,ids:result.models.map(model=>model.id)});
+        }).catch(() => { if(active)setFolderVideoModels(undefined); });
+        return () => { active = false; };
+    },[folderModelSession,config]);
+    const videoModelOptions = useMemo(() => speechProject.kind === "folder"
+        ? (folderVideoModels?.session===folderModelSession?folderVideoModels?.ids:[])??[]
+        : selectableModelsByCapability(config, "video"), [config,speechProject.kind,folderVideoModels,folderModelSession]);
     const modelLabel = (value: string) => modelOptionLabel(config, value || config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL).replace(/（[^）]*）$/, "");
     // 生成控制条只读剧目级设置真值（段级模型另取 segmentVideoModels），不伪造段级参数。
     const studioGenSettings = useMemo(() => loadStudioSettings(dramaId ?? null), [dramaId]);
@@ -3070,7 +3083,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
             .catch(() => { /* Endpoint is optional for rendering; keep this episode's latest confirmed values. */ })
             .finally(() => { if (!cancelled) setModelsLoading(false); });
         return () => { cancelled = true; };
-    }, [ep.id, production?.revision, modelReload]);
+    }, [ep.id, production?.revision, speechProject.folder.snapshot?.revision, modelReload]);
     // Show the selected model’s declared submission limit without restricting draft persistence.
     const editingSegModel = editingCard ? (segmentVideoModels[editingCard.id] || config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL)
         : (config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL);
@@ -4301,7 +4314,6 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                         <>
                             {/* 影策 .drama-board-toolbar.is-selecting：选中后工具条整体换成批量动作，不再另放底浮条。 */}
                             <span className="text-xs font-medium" data-studio-segment-batch-bar>已选 {selected.size} 段</span>
-                            {speechProject.kind !== "folder" && <>
                             <Dropdown
                                 trigger={["click"]}
                                 disabled={!onSetSegmentVideoModels || batchModelBusy || Boolean(changingModel) || batchGenerating}
@@ -4316,6 +4328,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     <Sparkles className="size-3 shrink-0" /><span className="truncate">{batchVideoModel ? modelLabel(batchVideoModel) : "视频模型：各段已选"}</span>
                                 </button>
                             </Dropdown>
+                            {speechProject.kind !== "folder" && <>
                             <Tooltip title="提交时保存到所选段的分辨率设置，并按模型要求对齐出片尺寸">
                                 <Dropdown
                                     trigger={["click"]}

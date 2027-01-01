@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { folderInputOutdated } from "@/services/folder-project-api";
+import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels } from "@/services/folder-project-api";
 import type { StudioProjectProvider } from "./studio-project-source";
 import { folderStudioAssets, folderStudioClipMedia, folderStudioEpisodes, folderStudioProduction } from "./folder-studio-adapter";
 
@@ -10,6 +10,7 @@ export type FolderStudioContextValue = {
     loading: boolean;
     error: string;
     refresh: () => Promise<void>;
+    acceptSnapshot: (snapshot: import("@/services/folder-project-api").FolderSnapshot) => void;
     saveFile: (draft: import("@/services/folder-project-api").FolderDraft) => Promise<import("@/services/folder-project-api").FolderSnapshot>;
     mediaUrl: (file: string) => string | undefined;
     sourceFile: (file: string) => string | undefined;
@@ -74,7 +75,19 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         renameEpisode: unsupported("重命名分集"),
         listSegmentVideoVersions: unsupported("列出历史版本"),
         setSegmentCurrentVideo: unsupported("切换选片"),
-        listSegmentVideoModels: unsupported("列出生成模型"),
-        setSegmentVideoModels: unsupported("保存生成模型"),
+        listSegmentVideoModels: async (ep:string) => {
+            if(!snapshot)throw new Error("文件工程尚未打开");
+            return folderSegmentModels(snapshot.sessionId,ep);
+        },
+        setSegmentVideoModels: async (ep:string,segmentIds:string[],model:string|null) => {
+            if(!snapshot)throw new Error("文件工程尚未打开");
+            const episode=snapshot.episodes[ep];
+            if(!episode)throw new Error("分集不存在");
+            const clips=episode.scenes.flatMap(id=>episode.sceneRecords[id].clips);
+            const expected=Object.fromEntries(segmentIds.map(id=>[id,clips.find(c=>c.id===id)?.videoModel??null]));
+            const saved=await saveFolderSegmentModels(snapshot.sessionId,{episodeId:ep,segmentIds,model,expected});
+            folder.acceptSnapshot(saved);
+            return {applied:saved.applied,failures:saved.failures};
+        },
     };
 }

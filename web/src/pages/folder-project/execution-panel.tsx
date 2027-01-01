@@ -32,8 +32,9 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
         finally{taskBusy.current=false;if(stillHere())setBusy(false);}
     };
     const preflight=()=>act(async()=>{
-        const request={...target,model,...(size.trim()?{size:size.trim()}:{})};
-        const plan=await previewFolderRun(snapshot.sessionId,request);
+        const input={...target,...(model?{model}:{useSavedModel:true as const}),...(size.trim()?{size:size.trim()}:{})};
+        const plan=await previewFolderRun(snapshot.sessionId,input);
+        const request={...input,model:plan.input.model};
         if(stillHere()){setAutoSelect(false);setPreview({request,plan,attemptId:crypto.randomUUID()});}
     });
     const run=(p:NonNullable<typeof preview>)=>act(async()=>{
@@ -41,7 +42,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
         if(stillHere())setPreview(null);
     });
     const resume=(a:FolderAttempt)=>act(async()=>{
-        await submitFolderRun(snapshot.sessionId,{...target,model:a.input.model,size:a.input.size,expectedHash:a.inputHash,attemptId:a.id,...(a.selectIfUnchanged?{selectIfUnchanged:a.selectIfUnchanged}:{})});
+        await submitFolderRun(snapshot.sessionId,{...target,model:a.input.model,...(a.useSavedModel?{useSavedModel:true as const}:{}),size:a.input.size,expectedHash:a.inputHash,attemptId:a.id,...(a.selectIfUnchanged?{selectIfUnchanged:a.selectIfUnchanged}:{})});
     });
     const blocked=history?.attempts.some(a=>a.pending||["queued","running","awaiting_confirmation"].includes(a.status)||a.status==="relocated"&&!history.takes.some(t=>t.attemptId===a.id));
     const showTake=(take:FolderTake)=>{setPreviewTake(take);};
@@ -49,12 +50,12 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
         <h3 className="font-semibold">{label("execution")}</h3>
         {error&&<Alert type="warning" showIcon title={error} closable onClose={()=>setError("")}/>}
         <div className="flex flex-wrap gap-2">
-            <Select aria-label={label("executionModel")} placeholder={label("executionModel")} value={model||undefined} disabled={busy} className="min-w-36 flex-1" onChange={setModel} options={models.map(m=>({value:m.id,label:m.name}))}/>
+            <Select aria-label={label("executionModel")} placeholder={label("savedExecutionModel")} value={model||undefined} allowClear disabled={busy} className="min-w-36 flex-1" onChange={v=>setModel(v??"")} options={models.map(m=>({value:m.id,label:m.name}))}/>
             <Input aria-label={label("executionSize")} placeholder={label("executionSize")} className="!w-32" value={size} onChange={e=>setSize(e.target.value)} disabled={busy}/>
         </div>
         <p className="text-xs text-muted-foreground">{label("executionHint")}</p>
         {hasDraft&&<p className="text-xs text-orange-500">{label("saveBeforeRun")}</p>}
-        <Button disabled={!enabled||!model||!history||!!blocked||hasDraft||busy} loading={busy} onClick={preflight}>{label("preflight")}</Button>
+        <Button disabled={!enabled||!history||!!blocked||hasDraft||busy} loading={busy} onClick={preflight}>{label("preflight")}</Button>
         <h4 className="mt-3 font-medium">{label("attempts")}</h4>
         {history?.attempts.length?history.attempts.map(a=>{
             const captured=history.takes.some(t=>t.attemptId===a.id);

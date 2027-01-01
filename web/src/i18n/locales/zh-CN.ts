@@ -527,6 +527,7 @@ export default {
         selectionDetails: "历史来源与当前输入核对见下方版本记录",
         explicitExecution: "文件编辑 · 显式生成",
         execution: "执行与版本",
+        savedExecutionModel: "沿用各段已保存模型（可临时覆盖）",
         executionModel: "选择固定视频模型",
         executionSize: "尺寸（可选）",
         "selectIfUnchanged": "生成成功后，仅在当前输入和选片未变化时自动采用",

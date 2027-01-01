@@ -23,12 +23,12 @@ export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled,sele
     const start=()=>{setOpen(true);void act(async()=>{
         if(selectedOnly)setIds(clips.map(c=>c.id));
         const saved=localStorage.getItem(storageKey);
-        if(saved){const p=JSON.parse(saved) as FolderBatchPreview;if(p.plan?.projectId===snapshot.project.id&&p.plan.requests.every(r=>r.episodeId===episodeId&&(!selectedOnly||clips.some(c=>c.id===r.clipId)))){setPreview(p);setIds(p.plan.requests.map(r=>r.clipId));setModel(p.plan.requests[0].model);setSize(p.plan.requests[0].size??"");setAutoSelect(p.plan.requests.every(r=>!!r.selectIfUnchanged));}}
+        if(saved){const p=JSON.parse(saved) as FolderBatchPreview;if(p.plan?.projectId===snapshot.project.id&&p.plan.requests.every(r=>r.episodeId===episodeId&&(!selectedOnly||clips.some(c=>c.id===r.clipId)))){setPreview(p);setIds(p.plan.requests.map(r=>r.clipId));setModel(p.plan.requests.every(r=>r.useSavedModel)?"":p.plan.requests[0].model);setSize(p.plan.requests[0].size??"");setAutoSelect(p.plan.requests.every(r=>!!r.selectIfUnchanged));}}
         const {models:next}=await folderModels(snapshot.sessionId);if(stillHere())setModels(next);
     });};
     const inspect=()=>void act(async()=>{
         if(!enabled)return;
-        const plan=await previewFolderBatch(snapshot.sessionId,{episodeId,clipIds:ids,model,...(size.trim()?{size:size.trim()}:{}) ,...(autoSelect?{selectIfUnchanged:true}:{})});
+        const plan=await previewFolderBatch(snapshot.sessionId,{episodeId,clipIds:ids,...(model?{model}:{}),...(size.trim()?{size:size.trim()}:{}) ,...(autoSelect?{selectIfUnchanged:true}:{})});
         if(stillHere()){if(plan.plan)localStorage.setItem(storageKey,JSON.stringify(plan));setPreview(plan);setResult(null);}
     });
     const submit=()=>void act(async()=>{
@@ -44,13 +44,13 @@ export function FolderBatchExecutionPanel({snapshot,episodeId,clips,enabled,sele
             <Button key="close" disabled={busy} onClick={()=>setOpen(false)}>{label("batchClose")}</Button>,
             <Button key="reset" disabled={busy||!preview} onClick={reset}>{label("batchNewReview")}</Button>,
             reviewed?<Button key="submit" type="primary" loading={busy} disabled={busy||!enabled||!ready} aria-label={`${label(result?"batchResume":"batchSubmit")} (${ready})`} onClick={submit}>{label(result?"batchResume":"batchSubmit")} ({ready})</Button>
-                :<Button key="preview" type="primary" loading={busy} disabled={busy||!enabled||!model||!ids.length||ids.length>64} onClick={inspect}>{label("preflight")}</Button>
+                :<Button key="preview" type="primary" loading={busy} disabled={busy||!enabled||!ids.length||ids.length>64} onClick={inspect}>{label("preflight")}</Button>
         ]}>
             <p className="mb-2 text-sm text-muted-foreground">{label("batchHint")}</p>
             {error&&<Alert type="error" title={error}/>}
             {!reviewed&&<div className="space-y-2"><Checkbox checked={autoSelect} disabled={busy} onChange={e=>setAutoSelect(e.target.checked)}>{label("selectIfUnchanged")}</Checkbox>
                 <Select mode="multiple" virtual={false} aria-label={label("batchClips")} className="w-full" placeholder={label("batchClips")} disabled={busy||selectedOnly} value={ids} onChange={setIds} options={clips.map(c=>({value:c.id,label:c.title}))}/>
-                <div className="flex gap-2"><Select virtual={false} aria-label={label("executionModel")} className="flex-1" placeholder={label("executionModel")} value={model||undefined} disabled={busy} onChange={setModel} options={models.map(m=>({value:m.id,label:m.name}))}/>
+                <div className="flex gap-2"><Select virtual={false} aria-label={label("executionModel")} className="flex-1" placeholder={label("savedExecutionModel")} value={model||undefined} allowClear disabled={busy} onChange={v=>setModel(v??"")} options={models.map(m=>({value:m.id,label:m.name}))}/>
                 <Input aria-label={label("executionSize")} className="!w-32" placeholder={label("executionSize")} value={size} disabled={busy} onChange={e=>setSize(e.target.value)}/></div>
             </div>}
             {preview&&<div className="mt-3 space-y-2 max-h-[55vh] overflow-auto">
