@@ -81,6 +81,7 @@ export type CanvasVideoGenerationInput = {
     workflowReferenceCount?: number;
     /** Optional backend-owned plan pin; never substitute a newly discovered revision. */
     workflowRevisionPin?: WorkflowRevisionPin;
+    canvasBatch?: import("./engine-batch-journal.js").EngineBatchBinding;
     continuation?: { saveLatent: boolean; source?: { storageKey?: string; url: string; taskId?: string } };
     size?: string;
     seconds?: string;
@@ -952,6 +953,7 @@ export class CanvasVideoDispatcher {
         const continuation = plan.input.continuation;
         let engineContinuation: import("./engine-client.js").EngineVideoRequest["continuation"];
         let telaContinuationSourceSha256: string | undefined;
+        let latentSourceSha256: string | undefined;
         if (continuation) {
             const source = continuation.source;
             let sourceId: string | undefined;
@@ -974,8 +976,14 @@ export class CanvasVideoDispatcher {
                 }
                 // Consecutive ComfyUI submissions use latent format and do not need to upload
                 // the predecessor video; isolated submissions pass the video instead.
-                const streamMode = tela ? "video" : await engine.canvasVideoStreamMode();
-                const useLatent = !tela && streamMode === "latent" && continuation.saveLatent && Boolean(sourceId);
+                const streamMode = tela ? "video" : plan.input.canvasBatch ? "latent" : await engine.canvasVideoStreamMode();
+                const sha=String(sourceMeta?.sha256||"").toLowerCase();
+                // Independently verify the gateway source was actually exported;
+                // no timer-based guess and no dependence on whether THIS clip exports.
+                const useLatent = !tela && streamMode === "latent" && Boolean(sourceId)
+                    && /^[a-f0-9]{64}$/.test(sha)
+                    && (await engine.exactContinuationEvidence(sourceId!))?.saved===true;
+                if(useLatent)latentSourceSha256=sha;
                 if (tela) {
                     // Tela 的 extend=<video>:39:tail 取源视频最后 39 帧 AV 锚点并锁到新输出第 0 帧；
                     // 整段 base64 会撞 Tela 的 16 MiB JSON 上限，所以只裁最后 39 帧上传。
@@ -1006,10 +1014,11 @@ export class CanvasVideoDispatcher {
                 engineContinuation = undefined;
             } else {
                 if (tela && !sourceVideo) throw new Error("Tela video continuation requires the selected predecessor MP4; no tail-frame or ordinary-reference fallback is allowed");
-                const latentMode = !tela && !sourceVideo && Boolean(sourceId) && continuation.saveLatent;
-                engineContinuation = { ...(tela ? { mode: "video" as const } : latentMode ? { mode: "latent" as const } : {}), save_latent: tela ? false : continuation.saveLatent,
+                const latentMode = !tela && !sourceVideo && Boolean(sourceId) && Boolean(latentSourceSha256);
+                engineContinuation = { ...(tela || sourceVideo ? { mode: "video" as const } : { mode: "latent" as const }), save_latent: tela ? false : continuation.saveLatent,
                     ...(sourceVideo ? { source_video: sourceVideo } : {}), ...(sourceId ? { source_task_id: sourceId } : {}),
-                    ...(tela && telaContinuationSourceSha256 ? { source_sha256: telaContinuationSourceSha256, source_frames: 39 } : {}) };
+                    ...(tela && telaContinuationSourceSha256 ? { source_sha256: telaContinuationSourceSha256, source_frames: 39 } : {}),
+                    ...(latentMode?{source_sha256:latentSourceSha256}: {}) };
             }
             // Never send relative canvas media URLs or canvas-local task IDs as generic workflow fields.
             for (const key of ["resume_prev", "prev_video", "latent_save", "latent_prev_task", "start_segment", "end_segment"]) delete values[key];
@@ -1068,6 +1077,7 @@ export class CanvasVideoDispatcher {
             try {
                 created = await engine.createVideo({
                     model: workflowName, requestId,
+                    ...(plan.input.canvasBatch ? {canvasBatch:plan.input.canvasBatch}:{}),
                     ...(plan.input.executionOnly ? { executionOnly: true } : {}),
                     ...(expected ? { expectedWorkflowRevision: expected } : {}),
                     prompt: plan.input.prompt,

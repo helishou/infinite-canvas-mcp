@@ -104,6 +104,7 @@ export type EngineVideoRequest = {
     expectedWorkflowRevision?: string;
     continuation?: { mode?: "video" | "latent" | "auto"; save_latent: boolean; source_task_id?: string; source_video?: string; source_sha256?: string; source_frames?: number };
     requestId?: string;
+    canvasBatch?: {id:string;key:string};
     prompt?: string;
     fields: Record<string, unknown>;
     images?: string[];
@@ -206,6 +207,19 @@ export class CanvasEngineClient {
         }
     }
 
+    async registerCanvasBatch(manifest:{id:string;segments:{key:string;label:string;model:string;dependsOn?:string}[]}):Promise<boolean>{
+        await this.request("/api/canvas-video-batches",{method:"POST",headers:{"x-comfyui2api-local-engine":"1"},body:JSON.stringify(manifest)});return true;
+    }
+    async reportCanvasBatch(id:string,report:{key:string;state:string;error?:string}):Promise<boolean>{
+        await this.request(`/api/canvas-video-batches/${encodeURIComponent(id)}/report`,{method:"POST",headers:{"x-comfyui2api-local-engine":"1"},body:JSON.stringify(report)});return true;
+    }
+
+    async exactContinuationEvidence(taskId:string):Promise<{saved?:boolean;loaded?:boolean;mechanism?:string}|null>{
+        try {
+            const row=await this.request<{taskId?:string;status?:string;continuation?:{saved?:boolean;loaded?:boolean;mechanism?:string}}>("/api/runs/"+encodeURIComponent("task:"+taskId),{cache:"no-store",redirect:"error",signal:AbortSignal.timeout(3000)});
+            return row.taskId===taskId&&row.status==="succeeded"?row.continuation??null:null;
+        } catch{return null;}
+    }
     /** Read-only consecutive-submission format hint: consecutive streams use latent, isolated ones use video.
      *  Best-effort; the gateway remains authoritative via mode:"auto" on the continuation request. */
     async canvasVideoStreamMode(): Promise<"latent" | "video"> {
@@ -303,7 +317,8 @@ export class CanvasEngineClient {
         // A separate path fails closed on old engines. Never retry a rejected pin as an ordinary POST.
         const body = await this.request<{ id?: string; workflow_revision?: string; execution_route?: Record<string, unknown> }>(request.continuation ? (expected ? "/v1/videos/pinned-continuation" : "/v1/videos/continuation") : expected ? "/v1/videos/pinned" : "/v1/videos", {
             method: "POST", redirect: "error",
-            ...(request.requestId ? { headers: { "x-canvas-video-request-id": request.requestId } } : {}),
+            ...(request.requestId ? { headers: { "x-canvas-video-request-id": request.requestId,
+                ...(request.canvasBatch ? {"x-canvas-batch-id":request.canvasBatch.id,"x-canvas-batch-segment":request.canvasBatch.key,"x-comfyui2api-local-engine":"1"} : {}) } } : {}),
             body: JSON.stringify({
                 model: request.model,
                 ...(request.executionOnly === true ? { executionOnly: true } : {}),

@@ -28,6 +28,7 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
             };
             const authorized = String(req.headers.authorization ?? "") === "Bearer t0ken";
             if (url.pathname === "/v1/canvas-video-stream") return json(200, { continuationMode: streamMode ?? "video" });
+            if(decodeURIComponent(url.pathname)==="/api/runs/task:engine-old")return json(200,{taskId:"engine-old",status:"succeeded",continuation:{saved:streamMode==="latent"||dimensions.exported===true}});
             if (url.pathname.startsWith("/v1/models/")) {
                 return json(200, {
                     id: "custom/pipe.json", title: "视频管线", run_target: "local",
@@ -884,7 +885,7 @@ test("gateway continuation sends the selected archive bytes and matching engine 
                 params:{resume_prev:true,prev_video:"/media/wrong",latent_prev_task:"canvas-old"}},
         },"canvas-video-parent");
         await dispatch(archive.storageKey);
-        assert.deepEqual(seen.at(-1)?.continuation,{save_latent:true,source_task_id:"engine-old",source_video:"data:video/mp4;base64,"+MP4.toString("base64")},"isolated submission uses auto format and passes the video");
+        assert.deepEqual(seen.at(-1)?.continuation,{mode:"video",save_latent:true,source_task_id:"engine-old",source_video:"data:video/mp4;base64,"+MP4.toString("base64")},"isolated submission uses auto format and passes the video");
         assert.equal((seen.at(-1)?.fields as Record<string,unknown>).latent_prev_task,undefined);
         const alternate=stores.media.store(Buffer.concat([MP4,Buffer.from("changed")]),{mimeType:"video/mp4",category:"output",name:"alt.mp4"});
         await dispatch(alternate.storageKey);
@@ -905,7 +906,7 @@ test("consecutive canvas submission auto-selects latent format without uploading
             kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model:"custom/pipe.json"},
             input:{model:"custom/pipe.json",prompt:"next",continuation:{saveLatent:true,source:{storageKey:archive.storageKey,url:"/media/incorrect",taskId:"canvas-old"}}},
         },"canvas-video-parent");
-        assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:true,source_task_id:"engine-old"},
+        assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:true,source_task_id:"engine-old",source_sha256:archive.sha256},
             "consecutive submission selects latent and skips source_video upload");
     } finally {db.close();await fake.close();}
 });
@@ -1003,4 +1004,20 @@ test("formal duration over 15 seconds is rejected before a task or engine reques
         }
         assert.equal(seen.length,0);
     } finally {db.close();await fake.close();}
+});
+
+test("explicit batch can consume the verified predecessor latent on its last segment even after quiet window", async () => {
+    const seen:Array<Record<string,unknown>>=[];
+    const fake=await startFakeEngine(seen,{exported:true},undefined,undefined,"video");
+    const {db,stores,dispatcher}=makeDispatcher(fake.url);
+    try {
+        const archive=stores.media.store(MP4,{mimeType:"video/mp4",category:"output",name:"prev.mp4"});
+        const model="custom/pipe.json";
+        stores.tasks.create("canvas-old","canvas-video",{model},{});
+        stores.tasks.update("canvas-old",{status:"succeeded",result:{media:[{storageKey:archive.storageKey}]}});
+        stores.tasks.addEvent("canvas-old","engine_submitted",{engineTaskId:"engine-old",baseUrl:fake.url,model});
+        await (dispatcher as any).dispatchVideoViaEngine({kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model},
+            input:{model,prompt:"last",canvasBatch:{id:"batch",key:"last"},continuation:{saveLatent:false,source:{storageKey:archive.storageKey,url:stores.media.url(archive),taskId:"canvas-old"}}}},"canvas-video-parent");
+        assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:false,source_task_id:"engine-old",source_sha256:archive.sha256});
+    }finally{db.close();await fake.close();}
 });

@@ -112,6 +112,7 @@ export class H3ChildSubmission {
     async start(
         parent: RuntimeTask, plan: H3Plan, override: Record<string, unknown>, childId: string,
         completedByKey: Map<string, Record<string, unknown>>, clip: ReturnType<H3ClipInputs["read"]>,
+        canvasBatch?: import("./engine-batch-journal.js").EngineBatchBinding,
     ) {
         const media = new H3ChildMedia(this.stores);
         try {
@@ -207,6 +208,7 @@ export class H3ChildSubmission {
             this.events.publish({ type: "generation-log.created", entityId: log.id, payload: log });
             const started = this.videoDispatcher.start({
                 ...request,
+                ...(canvasBatch?{canvasBatch}:{}),
                 ...videoModelReferences(actualReferences),
                 runTarget,
                 params: {
@@ -363,7 +365,8 @@ export function routeTailFrameInput(
  *  runs with "no tail-frame or ordinary-reference fallback is allowed". */
 export function h3ContinuationIntent(segment: H3Segment, continuationSource: { storageKey?: string; url: string; taskId?: string } | undefined) {
     return continuationSource
-        ? { saveLatent: segment.videoContinuation === true, source: continuationSource } : undefined;
+        ? { saveLatent: segment.videoContinuation === true, source: continuationSource }
+        : segment.videoContinuation === true ? {saveLatent:true} : undefined;
 }
 
 /** Tail-frame extraction is independent of latent continuation; legacy video flags are inert. */

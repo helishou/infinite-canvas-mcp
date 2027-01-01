@@ -6,6 +6,7 @@ import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, VIDEO_RECEIPT_ARCHIVED_PHASE, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowPinFor, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
+import { registerEngineBatch,reportEngineBatch,batchSegmentKey } from "./engine-batch-journal.js";
 import { acquireLocalBatchHolds } from "./engine-batch-hold.js";
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
@@ -808,6 +809,13 @@ export class CanvasH3Runner {
         if (this.executing.has(initial.id)) return;
         this.executing.add(initial.id);
         let releaseBatchHolds: (() => Promise<void>) | undefined;
+        let batchBindings:Awaited<ReturnType<typeof registerEngineBatch>>=new Map();
+        let journalPlans:H3Plan[]=[];
+        const journalReported=new Set<string>();
+        const report=async(plan:H3Plan,state:Parameters<typeof reportEngineBatch>[2],error?:string)=>{
+            await reportEngineBatch(batchBindings,plan,state,error);
+            if(state!=="awaiting_confirmation"&&state!=="reconciling")journalReported.add(batchSegmentKey(plan.nodeId,plan.segmentId));
+        };
         try {
             const input = normalizeInput(initial.input as H3RunInput);
             let task = this.stores.tasks.get(initial.id)!;
@@ -815,6 +823,8 @@ export class CanvasH3Runner {
             if (task.result?.stopAfterCurrent === true) { await this.cancel(task.id); return; }
             if (task.status === "queued") task = this.update(task.id, { status: "running" });
             const plans = this.planner.plansForTask(task);
+            journalPlans=plans;
+            try{batchBindings=await registerEngineBatch(this.stores,this.planner,task,input,plans);}catch{/* 日志不改变生成权限 */}
             // skipCompleted 全部完成时计划为空：这是成功空跑，交给下方终态收口
             // （task.completed + finishParentNode success），不生成任何 Clip。
             // 非 skipCompleted 的空计划仍是契约错误，保持原报错。
@@ -872,6 +882,7 @@ export class CanvasH3Runner {
                     const segment = this.segmentFor(input.projectId, plan);
                     const fingerprint = String(completed.fingerprint || segment.cacheFingerprint || "");
                     if (fingerprint) effectiveFingerprints.set(key, fingerprint);
+                    await report(plan,specificationMismatches.has(key)?"failed":parentEvents.some(e=>e.type==="clip_reused"&&e.payload.nodeId===plan.nodeId&&e.payload.segmentId===plan.segmentId)?"reused":"written_back",specificationMismatches.has(key)?String(completed.error||"成片规格不符"):undefined);
                     continue;
                 }
                 // Never let one failed source abort an unrelated later Clip, or
@@ -887,6 +898,7 @@ export class CanvasH3Runner {
                         const message = `接续链阻塞于 Clip「${source.segmentId}」：${source.message}`;
                         clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
                         failedSources.set(JSON.stringify([plan.nodeId, plan.segmentId]), source);
+                        await report(plan,"blocked",message);
                         continue;
                     }
                 }
@@ -905,6 +917,7 @@ export class CanvasH3Runner {
                     if (!task) throw new Error("H3 保留一采决议冲突");
                     completedByKey.set(key, { output, fingerprint: keptFingerprint, childTaskId: pending.firstPassChildTaskId });
                     this.publish(task, "task.updated");
+                    await report(plan,"written_back");
                     continue;
                 }
                 const override = secondPass ? inFlight!.postpassParams : withPlannedSeed(input, plan, this.planner.clips.continuationOverride(input, plan, input.params || {}));
@@ -919,6 +932,7 @@ export class CanvasH3Runner {
                     task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: reusedFingerprint } })!;
                     if (!task) throw new Error("H3 缓存复用冲突");
                     completedByKey.set(key, { output, fingerprint: reusedFingerprint });
+                    await report(plan,"reused");
                     continue;
                 }
                 if (!secondPass && h3ConfirmationKind(cache.segment, cache.params) && !confirmation.prepared) {
@@ -942,7 +956,7 @@ export class CanvasH3Runner {
                         status: "loading", parentTaskId: task.id, runtimeTaskId: task.id,
                         progress: 0, errorDetails: "", recoverableVideoTaskId: "",
                     });
-                    child = await this.children.start(task, plan, override, childId, completedByKey, frozenClip);
+                    child = await this.children.start(task, plan, override, childId, completedByKey, frozenClip,batchBindings.get(batchSegmentKey(plan.nodeId,plan.segmentId))?.binding);
                 } else if (["queued", "running"].includes(child.status)) {
                     const decision = submissionDecision(child, this.stores.tasks.events(child.id));
                     if (child.kind === "canvas-video" && this.videoDispatcher && (decision === "reconcile" || decision === "observe")) this.videoDispatcher.resume(child);
@@ -968,11 +982,16 @@ export class CanvasH3Runner {
                 task = this.stores.tasks.get(task.id)!;
                 this.currentChildren.delete(task.id);
                 if (archivedVideoReceipt(child)) {
-                    await this.adoptReconciledVideo(task, child);
+                    try { await this.adoptReconciledVideo(task, child); }
+                    finally {
+                        const settled=this.stores.tasks.events(task.id).some(e=>e.type==="clip_completed"&&e.payload.nodeId===plan.nodeId&&e.payload.segmentId===plan.segmentId&&e.payload.childTaskId===child.id);
+                        if(settled)await report(plan,"written_back");
+                    }
                     return;
                 }
                 if (this.isHeldVideoChild(child)) {
                     this.parkForVideoReconciliation(task, child);
+                    await report(plan,"reconciling",child.error||undefined);
                     return;
                 }
                 if (secondPass && child.status !== "succeeded") {
@@ -980,6 +999,7 @@ export class CanvasH3Runner {
                     if (!restored) throw new Error("H3 二采失败状态冲突");
                     this.projectAwaiting(restored);
                     this.publish(restored, "task.updated");
+                    await report(plan,"awaiting_confirmation",child.error||undefined);
                     return;
                 }
                 const output = resultVideo(child);
@@ -1003,6 +1023,7 @@ export class CanvasH3Runner {
                         progress: Math.min(0.99, (planIndex + 1) / plans.length),
                         result: { ...recordOf(task.result), phase: 'remaining', specificationMismatches: [...specificationMismatches.values()], media: completedOutput() },
                     });
+                    await report(plan,"failed",String(mismatch.error||"成片规格不符"));
                     continue;
                 }
                 if (child.status !== "succeeded" || !output) {
@@ -1016,6 +1037,7 @@ export class CanvasH3Runner {
                         this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { ...(keepSelection ? { status: "success", progress: 1, errorDetails: "", failureLayer: "" }
                             : { status: "error", errorDetails: message, failureLayer: correction ? "validation" : classifyH3Failure(message) }), runtimeTaskId: "", parentTaskId: "" });
                     }
+                    await report(plan,"failed",message);
                     continue;
                 }
                 const settled = await this.settleSuccessfulClip(task, plan, planIndex, plans.length, child, output, cache, completedOutput(), confirmation, secondPass);
@@ -1023,12 +1045,14 @@ export class CanvasH3Runner {
                     const message = "终态回写失败";
                     failedSources.set(JSON.stringify([plan.nodeId, plan.segmentId]), { segmentId: plan.segmentId, message });
                     clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
+                    await report(plan,"failed",message);
                     continue;
                 }
                 task = settled;
-                if (task.status === "awaiting_confirmation") return;
+                if (task.status === "awaiting_confirmation") {await report(plan,"awaiting_confirmation");return;}
                 if (task.result?.phase === "second_pass") { planIndex--; continue; }
                 completedByKey.set(key, { output, fingerprint: cache.outputFingerprint, childTaskId: child.id });
+                await report(plan,"written_back");
             }
             const finished = this.stores.tasks.get(initial.id)!;
             if (finished.status !== "running") return;
@@ -1072,6 +1096,14 @@ export class CanvasH3Runner {
                 return;
             }
             this.finishSuccessfulRun(finished);
+        } catch(error) {
+            const active=this.stores.tasks.get(initial.id);
+            if(active?.status!=="cancelled"){
+                const message=describeFailure(error);
+                for(const plan of journalPlans)if(!journalReported.has(batchSegmentKey(plan.nodeId,plan.segmentId)))
+                    await report(plan,"blocked",message);
+            }
+            throw error;
         } finally {
             this.currentChildren.delete(initial.id);
             this.executing.delete(initial.id);
@@ -1079,6 +1111,10 @@ export class CanvasH3Runner {
             if (latest?.status === "running" && ["second_pass", "remaining"].includes(String(latest.result?.phase || "")) && latest.updatedAt !== initial.updatedAt && confirmationOf(latest).pending.length) {
                 // 决议与上一轮执行退出竞态：上一轮释放互斥后再次唤醒。
                 queueMicrotask(() => void this.runWithSlot(latest).catch((error) => this.fail(latest.id, error)));
+            }
+            if(latest?.status==="cancelled"||latest?.status==="failed"){
+                for(const plan of journalPlans)if(!journalReported.has(batchSegmentKey(plan.nodeId,plan.segmentId)))
+                    await report(plan,latest.status==="cancelled"?"cancelled":"blocked",latest.error||undefined);
             }
             await releaseBatchHolds?.();
         }

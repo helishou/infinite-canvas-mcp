@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- With both services updated, start a multi-Clip H3 batch and open Media2API Tasks → multi-segment batches. The whole plan is registered before the first dispatch; each actual engine admission and per-Clip Canvas writeback remain separate. Confirm ComfyUI exports from the first segment, loads the exact archived predecessor latent without an MP4 on the intermediate and last segments, and refuses missing latent rather than producing an unconnected clip. Tela retains video continuation and prefix trimming. Independent engine dispatch is still sequential in this release; no aggregate video is adopted as a segment.
+
 - Folder Studio authoring entries prepare an explicit current-Agent task for script/storyboard adaptation, asset extraction, or selected Clip prompts. Check the exact directory and stable IDs, formal CLI and editing scope; opening or copying does not invoke an inference service, submit media, or write to the database.
 
 - Switch a selected Clip’s incoming tail-frame reference to video continuation: only the consumer becomes outdated, while the predecessor keeps its selected media, prompt, references, and proven reuse eligibility. Repeating the same mode does not invalidate it again.

@@ -1490,3 +1490,34 @@ test("正文不变式允许引用编号映射与显式合图说明，拒绝任�
     assert.equal(h3ScenePrompt({ nodes: [{ id: "s", type: "scene", metadata: { sceneColorCardPrompt: "#112233 主色" } }] },
         {}, { compiledPrompt: saved } as never), saved);
 });
+
+test("multi-clip gateway journal registers the entire plan before dispatch and reports each exact writeback", async t => {
+    const { CanvasEngineClient } = await import("./engine-client.js");
+    const model="engine-local::film";
+    const f=skipFixture(t,["a","b","c"].map(id=>({...pendingClip(id),selectedVideoModel:model})));
+    f.stores.settings.set("ai.config",{videoModel:model,channels:[{id:"engine-local",kind:"api",apiFormat:"openai",baseUrl:"http://127.0.0.1:9",models:[{name:"film"}]}]});
+    const registrations:any[]=[],reports:any[]=[];
+    t.mock.method(CanvasEngineClient.prototype,"registerCanvasBatch",async manifest=>{
+        assert.equal(f.submitted.length,0);registrations.push(manifest);return true;
+    });
+    t.mock.method(CanvasEngineClient.prototype,"reportCanvasBatch",async (id,report)=>{
+        assert.equal(id,registrations[0].id);
+        if(report.state==="written_back"){
+            const i=registrations[0].segments.findIndex((s:any)=>s.key===report.key);
+            assert.ok(i>=0);
+            assert.ok(f.segment(["a","b","c"][i]).resultStorageKey);
+            assert.equal(f.submitted.length,i+1,"do not wait for the rest of the batch before reporting this writeback");
+        }
+        reports.push(report);return true;
+    });
+    const service=new CanvasGenerationService({} as never,f.stores,f.events,undefined,undefined,f.runner);
+    const original=await service.start({mode:"video",operation:"h3-run",projectId:"p",nodeId:"n",segmentIds:["a","b","c"]});
+    const done=await f.settle(original.taskId);
+    assert.equal(done.status,"succeeded",done.error||"");
+    assert.equal(registrations.length,1);
+    assert.equal(registrations[0].segments.length,3);
+    assert.deepEqual(reports.map(r=>r.state),["written_back","written_back","written_back"]);
+    const children=f.stores.tasks.list({kind:"canvas-video"});
+    for(const child of children)assert.equal((child.input.canvasBatch as any).id,registrations[0].id);
+    assert.equal(new Set(children.map(c=>(c.input.canvasBatch as any).key)).size,3);
+});
