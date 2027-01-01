@@ -114,6 +114,7 @@ export class H3ChildSubmission {
         completedByKey: Map<string, Record<string, unknown>>, clip: ReturnType<H3ClipInputs["read"]>,
         canvasBatch?: import("./engine-batch-journal.js").EngineBatchBinding,
         localQueue?: import("./h3-local-queue.js").H3LocalQueue,
+        assertSelectedSource?: () => void,
     ) {
         const media = new H3ChildMedia(this.stores);
         try {
@@ -199,6 +200,7 @@ export class H3ChildSubmission {
             const request = { model: selectedVideoModel, prompt, seconds, ...(input.executionOnly ? { executionOnly: true } : {}), ...(continuationIntent ? { continuation: continuationIntent } : {}), ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
                 workflowReferenceCount: actualReferences.length, params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
             const generationSettings = this.videoDispatcher.generationSettings(request);
+            assertSelectedSource?.();
             const log = this.stores.logs.create({
                 projectId: input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId,
                 status: "queued", platform: "selected-video-model", source: "pipeline", workflow: selectedVideoModel,

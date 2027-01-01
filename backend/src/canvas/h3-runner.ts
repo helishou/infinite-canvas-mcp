@@ -1,4 +1,5 @@
 import { h3PreviousClip } from "./h3-boundary-source.js";
+import { selectedVideoArchiveDigest } from "./archived-media-digest.js";
 import { createHash, randomUUID } from "node:crypto";
 import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject, RuntimeTask } from "../db.js";
@@ -15,7 +16,7 @@ import { writeBackH3Task, manualSelectionWins, selectionAtStart } from "./h3-tas
 import { createLogger } from "../logger.js";
 import { h3ConfirmationKind, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
 import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
-import { inspectH3LocalQueue, h3LocalQueueCapacity, type H3LocalQueue } from "./h3-local-queue.js";
+import { inspectH3LocalQueue, h3LocalQueueCapacity, localQueueDependency, type H3LocalQueue } from "./h3-local-queue.js";
 import { H3ChildSubmission } from "./h3-child-submission.js";
 import { cleanupStoryboardCompositeDirectory } from "./storyboard-composite.js";
 import {
@@ -1217,13 +1218,16 @@ export class CanvasH3Runner {
         }
     }
 
-    /** All members are independently renderable under the same local queue
+    /** All members use the same attested local queue
      * proof. Keep at most the existing queue window active; settle each original
      * child as it finishes. After a restart, reconcile existing intents only. */
     private async executeIndependentQueue(initial:RuntimeTask,queue:H3LocalQueue,recovering:boolean,
         bindings:Awaited<ReturnType<typeof registerEngineBatch>>=new Map()){
         const input=normalizeInput(initial.input as H3RunInput),plans=this.planner.plansForTask(initial);
         const key=(p:H3Plan)=>batchSegmentKey(p.nodeId,p.segmentId);
+        const byKey=new Map(plans.map(p=>[key(p),p]));
+        const dependencies=new Map(plans.map(p=>[key(p),localQueueDependency(this.planner,input,p)]));
+        const sourceKey=(p:H3Plan)=>{const source=dependencies.get(key(p));return source?batchSegmentKey(source.nodeId,source.segmentId):undefined;};
         let task=initial;
         if(recovering&&!bindings.size){
             try{bindings=await registerEngineBatch(this.stores,this.planner,task,input,plans);}catch{/* durable report replay */}
@@ -1231,17 +1235,40 @@ export class CanvasH3Runner {
         const inflight=new Set<string>();
         const errors=new Map<string,string>();
         const done=new Map<string,Record<string,unknown>>();
+        const completedByKey=new Map<string,Record<string,unknown>>();
+        const fingerprints=new Map<string,string>();
+        const retainCompletion=(p:H3Plan,payload:Record<string,unknown>)=>{
+            const id=`${p.nodeId}:${p.segmentId}`;
+            completedByKey.set(id,payload);
+            fingerprints.set(id,String(payload.fingerprint||""));
+            done.set(key(p),recordOf(payload.output));
+        };
+        const completionInputs=(p:H3Plan)=>{
+            const source=dependencies.get(key(p));
+            const id=source?`${source.nodeId}:${source.segmentId}`:"";
+            return {completed:new Map(id&&completedByKey.has(id)?[[id,completedByKey.get(id)!]]:[]),
+                fingerprints:new Map(id&&fingerprints.has(id)?[[id,fingerprints.get(id)!]]:[])};
+        };
+        const assertSelectedSource=(p:H3Plan)=>{
+            const source=dependencies.get(key(p));if(!source)return;
+            const receipt=completedByKey.get(`${source.nodeId}:${source.segmentId}`);
+            const output=recordOf(receipt?.output),storageKey=String(output.storageKey||"");
+            const live=this.segmentFor(input.projectId,{nodeId:source.nodeId,segmentId:source.segmentId} as H3Plan);
+            if(!storageKey||live.resultStorageKey!==storageKey||selectedH3Take(live)?.taskId!==receipt?.childTaskId
+                ||!selectedVideoArchiveDigest(this.stores.media.meta(storageKey)))
+                throw Error("接续链前置片段已改选或归档无法核实，保留现有选片，本段未提交");
+        };
         const refresh=()=>{
             for(const e of this.stores.tasks.events(task.id)){
                 const k=batchSegmentKey(String(e.payload.nodeId),String(e.payload.segmentId));
-                if(e.type==="clip_completed")done.set(k,recordOf(e.payload.output));
+                if(e.type==="clip_completed"){const p=byKey.get(k);if(p)retainCompletion(p,e.payload);}
                 if(e.type==="h3_independent_failed")errors.set(k,String(e.payload.message||"生成失败"));
             }
         };
         const report=async(p:H3Plan,state:Parameters<typeof reportEngineBatch>[4],error?:string)=>{
             await reportEngineBatch(this.stores,task.id,bindings,p,state,error);
         };
-        const failClip=async(p:H3Plan,message:string,child?:RuntimeTask)=>{
+        const failClip=async(p:H3Plan,message:string,child?:RuntimeTask,state:"failed"|"blocked"="failed")=>{
             if(this.stores.tasks.get(task.id)?.status!=="running")return;
             if(child&&child.status!=="succeeded")await writeBackH3Task(this.stores,this.events,child);
             else{
@@ -1251,8 +1278,8 @@ export class CanvasH3Runner {
                     ...(manualSelectionWins(segment,selectionAtStart(task,p.nodeId,p.segmentId))?{status:"success",errorDetails:""}:{status:"error",errorDetails:message,failureLayer:classifyH3Failure(message)}),
                     runtimeTaskId:"",parentTaskId:""});
             }
-            this.stores.tasks.addEvent(task.id,"h3_independent_failed",{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:child?.id,message});
-            errors.set(key(p),message);await report(p,"failed",message);
+            this.stores.tasks.addEvent(task.id,"h3_independent_failed",{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:child?.id,message,state});
+            errors.set(key(p),message);await report(p,state,message);
         };
         refresh();
         while(this.stores.tasks.get(task.id)?.status==="running"){
@@ -1263,6 +1290,10 @@ export class CanvasH3Runner {
                 const k=key(p);if(done.has(k)||errors.has(k))continue;
                 const child=children.get(k);
                 if(!child){
+                    const dependency=sourceKey(p);
+                    if(dependency&&errors.has(dependency)){
+                        await failClip(p,`接续链阻塞：前置片段未成功（${errors.get(dependency)}）`,undefined,"blocked");continue;
+                    }
                     if(recovering||intended.has(k))await failClip(p,"批次已中断，本段没有可核实的原子任务，未重新提交");
                     continue;
                 }
@@ -1300,7 +1331,8 @@ export class CanvasH3Runner {
                     await failClip(p,"原视频日志归属无法核实",child);continue;
                 }
                 const override=withPlannedSeed(input,p,this.planner.clips.continuationOverride(input,p,input.params||{}));
-                const cache=this.planner.clips.cacheState(input,p,override,new Map());
+                const basis=completionInputs(p);
+                const cache=this.planner.clips.cacheState(input,p,override,basis.fingerprints,basis.completed);
                 task=this.stores.tasks.get(task.id)!;
                 let live:H3Segment;
                 try{live=this.segmentFor(input.projectId,p);}catch{await failClip(p,"原 Clip 已不存在，视频保留在原任务归档",child);continue;}
@@ -1316,7 +1348,7 @@ export class CanvasH3Runner {
                     if(!settled){if(this.stores.tasks.get(task.id)?.status!=="running")return;await failClip(p,"终态回写失败，原视频已归档",child);continue;}
                     task=settled;
                 }
-                done.set(k,output);await report(p,"written_back");
+                retainCompletion(p,{output,fingerprint:cache.outputFingerprint,childTaskId:child.id});await report(p,"written_back");
             }
             if(this.stores.tasks.get(task.id)?.status!=="running")return;
             if(done.size+errors.size===plans.length)break;
@@ -1335,7 +1367,7 @@ export class CanvasH3Runner {
                 const accepted=active.every(child=>["queued","running"].includes(child.status)&&!child.error&&this.stores.tasks.events(child.id).some(e=>
                     e.type==="engine_submitted"&&typeof e.payload.engineTaskId==="string"&&e.payload.workflowRevision===queue.pin.revision&&e.payload.channelId===queue.channelId));
                 if(accepted&&active.length<h3LocalQueueCapacity(this.stores,queue)){
-                    const p=plans.find(p=>!intended.has(key(p))&&!done.has(key(p))&&!errors.has(key(p)));
+                    const p=plans.find(p=>!intended.has(key(p))&&!done.has(key(p))&&!errors.has(key(p))&&(!sourceKey(p)||done.has(sourceKey(p)!)));
                     if(p){
                         const row=bindings.get(key(p));
                         const childId=h3ChildId(task.id,p.nodeId,p.segmentId,"first_pass",1);
@@ -1346,13 +1378,14 @@ export class CanvasH3Runner {
                             if(live.parentTaskId!==task.id||live.runtimeTaskId&&live.runtimeTaskId!==task.id)throw Error("本段已解除任务绑定，未提交");
                             task=this.stores.tasks.get(task.id)!;
                             const frozen=this.planner.clips.read(input,p);
+                            assertSelectedSource(p);
                             const override=withPlannedSeed(input,p,this.planner.clips.continuationOverride(input,p,input.params||{}));
                             this.stores.tasks.addEvent(task.id,"child_intent",{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:childId,phase:"first_pass"});
                             this.patchSegment(input.projectId,p.nodeId,p.segmentId,{status:"loading",parentTaskId:task.id,runtimeTaskId:task.id,progress:0,errorDetails:"",recoverableVideoTaskId:""});
-                            await this.children.start(task,p,override,childId,new Map(),frozen,row.binding,queue);
+                            await this.children.start(task,p,override,childId,completionInputs(p).completed,frozen,row.binding,queue,()=>assertSelectedSource(p));
                         }catch(error){
                             if(this.stores.tasks.get(task.id)?.status!=="running")return;
-                            if(!this.independentChildren(task).has(key(p)))await failClip(p,describeFailure(error));
+                            if(!this.independentChildren(task).has(key(p)))await failClip(p,describeFailure(error),undefined,sourceKey(p)?"blocked":"failed");
                         }
                         continue;
                     }

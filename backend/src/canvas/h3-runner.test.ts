@@ -1583,10 +1583,10 @@ test("batch journal preserves an external tail dependency and retries a lost wri
     assert.ok(manifests.every(m=>JSON.stringify(m)===JSON.stringify(manifests[0])));
 });
 
-async function independentQueueFixture(t:TestContext,ids:string[],options:{proof?:boolean;limit?:number;tail?:boolean;omitReceipt?:boolean}={}){
+async function independentQueueFixture(t:TestContext,ids:string[],options:{proof?:boolean;limit?:number;tail?:boolean;videoChain?:boolean;omitReceipt?:boolean}={}){
     const {CanvasEngineClient}=await import('./engine-client.js');
     const model='engine-local::film',revision='v1:'+'a'.repeat(64),queue='v1:'+'b'.repeat(64);
-    const f=skipFixture(t,ids.map((id,i)=>({...pendingClip(id),selectedVideoModel:model,...(options.tail&&i===0?{tailFrameContinuation:true}:{})})),{deferVideo:true});
+    const f=skipFixture(t,ids.map((id,i)=>({...pendingClip(id),selectedVideoModel:model,...(options.tail&&i===0?{tailFrameContinuation:true}:{}),...(options.videoChain&&i<2?{videoContinuation:true}:{})})),{deferVideo:true});
     f.stores.settings.set('ai.config',{videoModel:model,channelConcurrency:options.limit||0,channels:[{id:'engine-local',kind:'api',apiFormat:'openai',baseUrl:'http://127.0.0.1:9',models:[{name:'film'}]}]});
     const reports:any[]=[];
     t.mock.method(CanvasEngineClient.prototype,'registerCanvasBatch',async()=>true);
@@ -1688,11 +1688,12 @@ test('ordinary queue recovery reconciles every original child, never submits an 
     assert.equal(f.stores.tasks.list({kind:'canvas-video'}).length,3);
 });
 
-test('ordinary H3 batch uses actual HTTP gateway admissions before either original video has completed',async t=>{
+for(const chain of [false,true])test(chain?'mixed video chain sends exact latent source receipt and separate MP4 writebacks through HTTP':'ordinary H3 batch uses actual HTTP gateway admissions before either original video has completed',async t=>{
     const {default:http}=await import('node:http');
     const {CanvasVideoDispatcher}=await import('./video-dispatcher.js');
     const revision='v1:'+'a'.repeat(64),queue='v1:'+'b'.repeat(64),model='engine-local::film';
-    const f=skipFixture(t,['a','b','c'].map(id=>pendingClip(id)));
+    const ids=chain?['a','b','c','d']:['a','b','c'];
+    const f=skipFixture(t,ids.map((id,i)=>({...pendingClip(id),...(chain&&i<2?{videoContinuation:true}:{})})));
     const requests:Array<{id:string;requestId:string;key:string;body:any}>=[],finished=new Set<string>(),reports:any[]=[];
     const manifestIds:string[]=[];
     const mp4=Buffer.from('00000018667479706d703432000000006d70343269736f6d','hex');
@@ -1706,11 +1707,15 @@ test('ordinary H3 batch uses actual HTTP gateway admissions before either origin
         if(url.pathname.endsWith('/report')){reports.push(body);return json(200,{ok:true});}
         if(url.pathname==='/v1/models/film')return json(200,{id:'film',driver:'comfyui',capability:'video',run_target:'local',execution_only:{allowed:true,textCalls:0},workflow_revision:revision,fixed_local_prompt_queue:queue,
             fields:[{id:'prompt',node:'1',input:'text',name:'Prompt',type:'text',isPrompt:true}],output_nodes:['2'],image_input:{counts:[0],field_ids:[]},media_inputs:{images:[],videos:[],audios:[]}});
-        if(url.pathname==='/v1/videos/pinned'&&req.method==='POST'){
+        if(['/v1/videos/pinned','/v1/videos/pinned-continuation'].includes(url.pathname)&&req.method==='POST'){
             const id='engine-'+requests.length;
             requests.push({id,requestId:String(req.headers['x-canvas-video-request-id']||''),key:String(req.headers['x-canvas-batch-segment']||''),body});
             if(req.headers['x-canvas-fixed-local-queue']!==queue||body.expected_workflow_revision!==revision)return json(409,{error:'wrong queue'});
             return json(202,{id,workflow_revision:revision});
+        }
+        if(url.pathname.startsWith('/api/runs/')){
+            const id=decodeURIComponent(url.pathname.split('/').at(-1)!).replace(/^task:/,'');
+            return json(200,{taskId:id,status:finished.has(id)?'succeeded':'running',continuation:{saved:requests.find(r=>r.id===id)?.body.continuation?.save_latent===true}});
         }
         if(url.pathname.startsWith('/v1/videos/')){
             const id=url.pathname.split('/').at(-1)!;
@@ -1726,22 +1731,38 @@ test('ordinary H3 batch uses actual HTTP gateway admissions before either origin
     const dispatcher=new CanvasVideoDispatcher(f.stores,{} as never,{} as never);
     const runner=new CanvasH3Runner(f.stores,f.events,dispatcher);
     const service=new CanvasGenerationService({} as never,f.stores,f.events,undefined,dispatcher,runner);
-    const parent=await service.start({mode:'video',operation:'h3-run',projectId:'p',nodeId:'n',segmentIds:['a','b','c'],executionOnly:true,forceRegenerate:true,idempotencyKey:'http-ordinary-batch'});
+    const parent=await service.start({mode:'video',operation:'h3-run',projectId:'p',nodeId:'n',segmentIds:ids,executionOnly:true,forceRegenerate:true,idempotencyKey:'http-ordinary-batch-'+chain});
     const wait=async(predicate:()=>boolean)=>{for(let i=0;i<600;i++){if(predicate())return;await new Promise(r=>setTimeout(r,10));}throw Error('HTTP queue timeout: '+JSON.stringify(f.stores.tasks.list({kind:'canvas-video'}).map(task=>({error:task.error,status:task.status,result:task.result}))).slice(0,1000));};
-    await wait(()=>requests.length===3);
+    await wait(()=>requests.length===(chain?2:3));
     assert.equal(finished.size,0);assert.equal(manifestIds.length,1);
-    assert.equal(new Set(requests.map(r=>r.key)).size,3);
-    assert.equal(new Set(requests.map(r=>r.requestId)).size,3);
+    assert.equal(new Set(requests.map(r=>r.key)).size,requests.length);
+    assert.equal(new Set(requests.map(r=>r.requestId)).size,requests.length);
+    if(chain){
+        assert.deepEqual(requests[0].body.continuation,{mode:'latent',save_latent:true});
+        assert.equal(requests[1].body.continuation,undefined);
+        finished.add(requests[1].id);
+        await wait(()=>Boolean(f.segment('d').resultStorageKey));
+        assert.equal(requests.length,2);
+        finished.add(requests[0].id);
+        await wait(()=>requests.length===3);
+        const sourceSha=f.stores.media.meta(String(f.segment('a').resultStorageKey))?.sha256;
+        assert.deepEqual(requests[2].body.continuation,{mode:'latent',save_latent:true,source_task_id:requests[0].id,source_sha256:sourceSha});
+        finished.add(requests[2].id);
+        await wait(()=>requests.length===4);
+        assert.deepEqual(requests[3].body.continuation,{mode:'latent',save_latent:false,source_task_id:requests[2].id,source_sha256:f.stores.media.meta(String(f.segment('b').resultStorageKey))?.sha256});
+        assert.ok(!f.segment('c').resultStorageKey);
+    }else {
     finished.add(requests[1].id);
     await wait(()=>Boolean(f.segment('b').resultStorageKey));
     assert.ok(!f.segment('a').resultStorageKey);assert.ok(!f.segment('c').resultStorageKey);
+    }
     for(const r of requests)finished.add(r.id);
     await wait(()=>f.stores.tasks.get(parent.taskId)?.status==='succeeded');
-    assert.equal(reports.filter(r=>r.state==='written_back').length,3);
-    const keys=['a','b','c'].map(id=>String(f.segment(id).resultStorageKey));assert.equal(new Set(keys).size,3);
+    assert.equal(reports.filter(r=>r.state==='written_back').length,ids.length);
+    const keys=ids.map(id=>String(f.segment(id).resultStorageKey));assert.equal(new Set(keys).size,ids.length);
     for(const key of keys)assert.ok(f.stores.media.meta(key)?.sha256);
-    assert.equal((await service.start({mode:'video',operation:'h3-run',projectId:'p',nodeId:'n',segmentIds:['a','b','c'],executionOnly:true,forceRegenerate:true,idempotencyKey:'http-ordinary-batch'})).taskId,parent.taskId);
-    assert.equal(requests.length,3);
+    assert.equal((await service.start({mode:'video',operation:'h3-run',projectId:'p',nodeId:'n',segmentIds:ids,executionOnly:true,forceRegenerate:true,idempotencyKey:'http-ordinary-batch-'+chain})).taskId,parent.taskId);
+    assert.equal(requests.length,ids.length);
 });
 
 test('ordinary H3 independent queue preserves a newer selected take and isolates an unknown original receipt',async t=>{
@@ -1765,4 +1786,53 @@ test('ordinary H3 independent queue preserves a newer selected take and isolates
     assert.equal(done.status,'failed');assert.equal((done.result?.clipFailures as any[]).length,1);
     assert.equal(f.segment('a').status,'error');assert.equal(f.segment('d').resultStorageKey,f.children[3]);
     assert.equal(f.segment('b').resultStorageKey,selected.storageKey);
+});
+
+test('same-queue video chain admits an independent Clip immediately and unlocks only the exact predecessor',async t=>{
+    const f=await independentQueueFixture(t,['a','b','c','d'],{videoChain:true});
+    const parent=f.runner.start({projectId:'p',nodeId:'n',segmentIds:['a','b','c','d'],executionOnly:true,forceRegenerate:true},'mixed-video-queue');
+    await f.wait(()=>f.children.length===2);
+    assert.deepEqual(f.submitted,['a','d']);
+    const child=(id:string)=>f.stores.tasks.get(f.children[f.submitted.indexOf(id)])!;
+    assert.deepEqual(child('a').input.continuation,{saveLatent:true});
+    assert.equal(child('d').input.continuation,undefined);
+    f.completeChild(child('d').id);
+    await f.wait(()=>Boolean(f.segment('d').resultStorageKey));
+    assert.ok(!f.segment('b').resultStorageKey);
+    assert.deepEqual(f.submitted,['a','d']);
+    f.completeChild(child('a').id);
+    await f.wait(()=>f.children.length===3);
+    assert.deepEqual(f.submitted,['a','d','b']);
+    assert.deepEqual(child('b').input.continuation,{saveLatent:true,source:{storageKey:child('a').id,url:'/media/'+child('a').id,taskId:child('a').id}});
+    f.completeChild(child('b').id);
+    await f.wait(()=>f.children.length===4);
+    assert.deepEqual(child('c').input.continuation,{saveLatent:false,source:{storageKey:child('b').id,url:'/media/'+child('b').id,taskId:child('b').id}});
+    f.completeChild(child('c').id);
+    const done=await f.settle(parent.id);
+    assert.equal(done.status,'succeeded',done.error||'');
+    assert.deepEqual((done.result?.media as any[]).map(x=>x.storageKey),['a','b','c','d'].map(id=>child(id).id));
+    for(const id of ['a','b','c','d'])assert.equal(f.segment(id).resultStorageKey,child(id).id);
+});
+
+test('same-queue video chain blocks only descendants of a failed or manually replaced source',async t=>{
+    for(const replaced of [false,true]){
+        const f=await independentQueueFixture(t,['a','b','c','d'],{videoChain:true});
+        const parent=f.runner.start({projectId:'p',nodeId:'n',segmentIds:['a','b','c','d'],executionOnly:true,forceRegenerate:true},'mixed-block');
+        await f.wait(()=>f.children.length===2);
+        assert.deepEqual(f.submitted,['a','d']);
+        if(replaced){
+            f.stores.media.store(Buffer.from('replacement'),{storageKey:'replacement',name:'replacement.mp4',mimeType:'video/mp4',category:'output'});
+            f.stores.projects.applyOperations('p',undefined,[{type:'update_h3_segment',nodeId:'n',segmentId:'a',patch:{result:'/media/replacement',resultStorageKey:'replacement',historySelectionId:'manual'}}],{runtimeWrite:true});
+            f.completeChild(f.children[0]);
+        }else f.stores.tasks.update(f.children[0],{status:'failed',error:'engine failed'});
+        f.completeChild(f.children[1]);
+        const done=await f.settle(parent.id);
+        assert.equal(done.status,'failed');
+        assert.deepEqual(f.submitted,['a','d']);
+        assert.equal(f.segment('d').resultStorageKey,f.children[1]);
+        if(replaced)assert.equal(f.segment('a').resultStorageKey,'replacement');
+        assert.ok(f.reports.some(r=>r.state==='blocked'));
+        assert.equal(f.stores.tasks.events(parent.id).filter(e=>e.type==='h3_independent_failed').length,replaced?2:3);
+        t.mock.restoreAll();
+    }
 });
