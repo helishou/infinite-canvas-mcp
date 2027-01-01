@@ -15,6 +15,7 @@ import { writeBackH3Task, manualSelectionWins, selectionAtStart } from "./h3-tas
 import { createLogger } from "../logger.js";
 import { h3ConfirmationKind, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
 import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
+import { inspectH3LocalQueue, h3LocalQueueCapacity, type H3LocalQueue } from "./h3-local-queue.js";
 import { H3ChildSubmission } from "./h3-child-submission.js";
 import { cleanupStoryboardCompositeDirectory } from "./storyboard-composite.js";
 import {
@@ -403,6 +404,13 @@ export class CanvasH3Runner {
         let task = this.stores.tasks.get(selected.id);
         if (task?.status !== "running") return false;
         if (task.result?.stopAfterCurrent === true) { await this.cancel(task.id); return true; }
+        if (task.params.h3LocalQueue) {
+            this.executing.add(task.id);
+            const id=task.id;
+            void this.runIndependentQueue(task,task.params.h3LocalQueue as H3LocalQueue,true)
+                .finally(()=>this.executing.delete(id));
+            return true;
+        }
         const pointer = task.result?.currentChildTaskId;
         let child = this.ownedChild(task, pointer);
         if (child && ["queued", "running"].includes(child.status) && !this.isHeldVideoChild(child)) {
@@ -472,6 +480,14 @@ export class CanvasH3Runner {
     async reclaim(parentId: string): Promise<RuntimeTask> {
         const parent = this.stores.tasks.get(parentId);
         if (!parent || parent.kind !== "canvas-h3-run" || !this.videoDispatcher) throw new Error("找不到可回捞的 H3 父任务");
+        if(parent.params.h3LocalQueue){
+            if(parent.status!=="running")throw new Error("该批次已结束，请在具体片段的原任务详情核对回执");
+            const held=[...this.independentChildren(parent).values()].filter(child=>this.isHeldVideoChild(child));
+            for(const child of held)await this.videoDispatcher.reclaim(child.id);
+
+            if(!this.executing.has(parentId))await this.reconcileOrphanedRunning(parent);
+            return this.stores.tasks.get(parentId)!;
+        }
         if (this.executing.has(parentId) || !["failed", "cancelled", "running"].includes(parent.status)) throw new Error(`任务状态 ${parent.status} 不可回捞`);
         const child = this.ownedChild(parent, parent.result?.submissionReviewChildTaskId || parent.result?.currentChildTaskId)
             ?? this.lastIntendedChild(parent);
@@ -644,7 +660,7 @@ export class CanvasH3Runner {
      */
     reconcileOrphanedOnStartup(task: RuntimeTask) {
         if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
-        if (String(task.result?.currentChildTaskId || "")) return false;
+        if (task.params.h3LocalQueue || String(task.result?.currentChildTaskId || "")) return false;
         this.fail(task.id, "后端重启后该生成任务已没有执行循环，也没有在跑的子任务；已收敛为失败，可重新生成这一段");
         return true;
     }
@@ -660,7 +676,7 @@ export class CanvasH3Runner {
      */
     reconcileNoChildStale(task: RuntimeTask, now = Date.now()) {
         if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
-        if (String(task.result?.currentChildTaskId || "")) return false;
+        if (task.params.h3LocalQueue || String(task.result?.currentChildTaskId || "")) return false;
         if (this.executing.has(task.id)) return false;
         const updatedAt = Date.parse(task.updatedAt || "");
         if (!Number.isFinite(updatedAt) || now - updatedAt <= H3_PARENT_NO_CHILD_STALE_MS) return false;
@@ -718,7 +734,7 @@ export class CanvasH3Runner {
                             const owner = this.stores.tasks.get(String(selected.params.parentTaskId || ""));
                             // Bound H3 children have exactly one reviewer: their parent.
                             if (selected.status !== "cancelled" && owner && (owner.status === "cancelled" || owner.result?.submissionReviewChildTaskId === id
-                                || ["running", "queued", "awaiting_confirmation"].includes(owner.status))) return;
+                                || ["running", "queued", "awaiting_confirmation"].includes(owner.status) && !owner.params.h3LocalQueue)) return;
                             await this.videoDispatcher!.restoreParked(selected, true);
                         }
                     }));
@@ -738,7 +754,7 @@ export class CanvasH3Runner {
     async reconcileTerminal(task: RuntimeTask) {
         if (task.kind !== "canvas-h3-run" || !["succeeded", "failed", "cancelled", "awaiting_confirmation"].includes(task.status)) return;
         if (task.status === "awaiting_confirmation") { this.projectAwaiting(task); return; }
-        if (task.status === "failed" && await this.restoreParkedH3(task)) return;
+        if (task.status === "failed" && !task.params.h3LocalQueue && await this.restoreParkedH3(task)) return;
         const projectId = String((task.input as H3RunInput)?.projectId || "");
         if (!projectId) return;
         const abandoned = task.status === "cancelled" && this.stores.tasks.events(task.id).some((event) => event.type === "h3_decision" && event.payload.action === "discard") ? confirmationOf(task).pending[0] : null;
@@ -799,6 +815,23 @@ export class CanvasH3Runner {
     }
 
     private async cancelOwnedVideoChild(parent: RuntimeTask) {
+        if(parent.params.h3LocalQueue){
+            // Cancel every exact admitted/queued child, not just the last pointer.
+            for(const child of this.independentChildren(parent).values()){
+                const stopped=["queued","running"].includes(child.status)&&this.videoDispatcher?this.videoDispatcher.cancel(child.id):child;
+                if(stopped.status==="cancelled"&&!this.isHeldVideoChild(stopped))await writeBackH3Task(this.stores,this.events,stopped);
+                if(this.isHeldVideoChild(stopped)){
+                    const binding=recordOf(stopped.params.canvasBinding);
+                    const project=this.stores.projects.get(String(parent.input.projectId));
+                    const node=(project?.nodes as Record<string,unknown>[]|undefined)?.find(n=>n.id===binding.nodeId);
+                    const segments=recordOf(node?.metadata).segments;
+                    const live=Array.isArray(segments)?segments.find(s=>s.id===binding.segmentId):undefined;
+                    if(live?.runtimeTaskId===stopped.id&&live.parentTaskId===parent.id)this.patchSegment(String(parent.input.projectId),String(binding.nodeId),String(binding.segmentId),{
+                        status:"cancelled",runtimeTaskId:"",parentTaskId:"",recoverableVideoTaskId:stopped.id,errorDetails:stopped.error||"原任务尚待核对",failureLayer:"submission_reconciliation"});
+                }
+            }
+            return;
+        }
         const child = this.ownedChild(parent, this.currentChildren.get(parent.id))
             ?? this.lastIntendedChild(parent) ?? this.ownedChild(parent, parent.result?.currentChildTaskId);
         if (child?.kind !== "canvas-video" || !this.videoDispatcher) return;
@@ -854,6 +887,20 @@ export class CanvasH3Runner {
                     const holdId = `h3-${randomUUID()}`;
                     releaseBatchHolds = await acquireLocalBatchHolds(this.stores.settings.get("ai.config"), holdId, models);
                 } catch { /* 批次持有登记是尽力而为，绝不阻塞生成主流程 */ }
+            }
+            if(task.params.h3LocalQueue){
+                await this.runIndependentQueue(task,task.params.h3LocalQueue as H3LocalQueue,true,batchBindings);
+                for(const p of plans)journalReported.add(batchSegmentKey(p.nodeId,p.segmentId));
+                return;
+            }
+            const localQueue=await inspectH3LocalQueue(this.stores,this.planner,input,plans,batchBindings);
+            this.assertActive(task.id);
+            if(localQueue && !this.stores.tasks.events(task.id).some(e=>e.type==="child_intent") && this.claimIndependentClips(task,plans)){
+                task=this.stores.tasks.update(task.id,{params:{h3LocalQueue:localQueue}});
+                await this.runIndependentQueue(task,localQueue,false,batchBindings);
+                // The independent runner owns the individual durable reports.
+                for(const p of plans)journalReported.add(batchSegmentKey(p.nodeId,p.segmentId));
+                return;
             }
             const effectiveFingerprints = new Map<string, string>();
             const parentEvents = this.stores.tasks.events(task.id);
@@ -1110,7 +1157,7 @@ export class CanvasH3Runner {
             this.finishSuccessfulRun(finished);
         } catch(error) {
             const active=this.stores.tasks.get(initial.id);
-            if(active?.status!=="cancelled"){
+            if(active?.status!=="cancelled"&&!active?.params.h3LocalQueue){
                 const message=describeFailure(error);
                 for(const plan of journalPlans)if(!journalReported.has(batchSegmentKey(plan.nodeId,plan.segmentId)))
                     await report(plan,"blocked",message);
@@ -1119,7 +1166,7 @@ export class CanvasH3Runner {
         } finally {
             this.currentChildren.delete(initial.id);
             const latest = this.stores.tasks.get(initial.id);
-            if(latest?.status==="cancelled"||latest?.status==="failed"){
+            if((latest?.status==="cancelled"||latest?.status==="failed")&&!latest.params.h3LocalQueue){
                 for(const plan of journalPlans)if(!journalReported.has(batchSegmentKey(plan.nodeId,plan.segmentId)))
                     await report(plan,latest.status==="cancelled"?"cancelled":"blocked",latest.error||undefined);
             }
@@ -1132,6 +1179,203 @@ export class CanvasH3Runner {
         }
     }
 
+
+    private claimIndependentClips(task:RuntimeTask,plans:H3Plan[]){
+        const projectId=String(task.input.projectId),project=this.stores.projects.get(projectId);
+        if(!project)return false;
+        const ops:CanvasOperation[]=[];
+        for(const p of plans){
+            const live=this.segmentFor(projectId,p);
+            if(live.parentTaskId&&live.parentTaskId!==task.id||live.runtimeTaskId&&live.runtimeTaskId!==task.id)return false;
+            ops.push({type:"update_h3_segment",nodeId:p.nodeId,segmentId:p.segmentId,
+                expectedFields:{runtimeTaskId:live.runtimeTaskId,parentTaskId:live.parentTaskId},
+                patch:{status:"queued",parentTaskId:task.id,runtimeTaskId:task.id,progress:0,errorDetails:""}});
+        }
+        this.stores.projects.applyOperations(projectId,Number(project.revision||0),ops,{runtimeWrite:true,source:{clientId:`task:${task.id}`,kind:"task",label:"H3 批次登记"}});
+        return true;
+    }
+
+    private independentChildren(parent:RuntimeTask){
+        const children=new Map<string,RuntimeTask>();
+        for(const event of this.stores.tasks.events(parent.id)){
+            if(event.type!=="child_intent")continue;
+            const child=this.ownedChild(parent,event.payload.childTaskId,event.payload);
+            if(child?.kind==="canvas-video"&&event.payload.childTaskId===h3ChildId(parent.id,String(event.payload.nodeId),String(event.payload.segmentId),"first_pass",1)
+                &&child.input.fixedLocalPromptQueue===recordOf(parent.params.h3LocalQueue).id)
+                children.set(batchSegmentKey(String(event.payload.nodeId),String(event.payload.segmentId)),child);
+        }
+        return children;
+    }
+
+    private async runIndependentQueue(task:RuntimeTask,queue:H3LocalQueue,recovering:boolean,bindings?:Awaited<ReturnType<typeof registerEngineBatch>>){
+        try{await this.executeIndependentQueue(task,queue,recovering,bindings);}
+        catch(error){
+            // Keep original bindings and receipts live if settlement itself fails.
+            // The next orphan sweep observes only, never dispatches new work.
+            const live=this.stores.tasks.get(task.id);
+            if(live?.status==="running")this.update(task.id,{error:`批次回写待恢复：${describeFailure(error)}`});
+        }
+    }
+
+    /** All members are independently renderable under the same local queue
+     * proof. Keep at most the existing queue window active; settle each original
+     * child as it finishes. After a restart, reconcile existing intents only. */
+    private async executeIndependentQueue(initial:RuntimeTask,queue:H3LocalQueue,recovering:boolean,
+        bindings:Awaited<ReturnType<typeof registerEngineBatch>>=new Map()){
+        const input=normalizeInput(initial.input as H3RunInput),plans=this.planner.plansForTask(initial);
+        const key=(p:H3Plan)=>batchSegmentKey(p.nodeId,p.segmentId);
+        let task=initial;
+        if(recovering&&!bindings.size){
+            try{bindings=await registerEngineBatch(this.stores,this.planner,task,input,plans);}catch{/* durable report replay */}
+        }
+        const inflight=new Set<string>();
+        const errors=new Map<string,string>();
+        const done=new Map<string,Record<string,unknown>>();
+        const refresh=()=>{
+            for(const e of this.stores.tasks.events(task.id)){
+                const k=batchSegmentKey(String(e.payload.nodeId),String(e.payload.segmentId));
+                if(e.type==="clip_completed")done.set(k,recordOf(e.payload.output));
+                if(e.type==="h3_independent_failed")errors.set(k,String(e.payload.message||"生成失败"));
+            }
+        };
+        const report=async(p:H3Plan,state:Parameters<typeof reportEngineBatch>[4],error?:string)=>{
+            await reportEngineBatch(this.stores,task.id,bindings,p,state,error);
+        };
+        const failClip=async(p:H3Plan,message:string,child?:RuntimeTask)=>{
+            if(this.stores.tasks.get(task.id)?.status!=="running")return;
+            if(child&&child.status!=="succeeded")await writeBackH3Task(this.stores,this.events,child);
+            else{
+                const live=(this.stores.projects.get(input.projectId)?.nodes as Record<string,unknown>[]|undefined)?.find(n=>n.id===p.nodeId);
+                const segment=Array.isArray(recordOf(live?.metadata).segments)?(recordOf(live?.metadata).segments as H3Segment[]).find(s=>s.id===p.segmentId):undefined;
+                if(segment&&(segment.parentTaskId===task.id||child&&segment.runtimeTaskId===child.id))this.patchSegment(input.projectId,p.nodeId,p.segmentId,{
+                    ...(manualSelectionWins(segment,selectionAtStart(task,p.nodeId,p.segmentId))?{status:"success",errorDetails:""}:{status:"error",errorDetails:message,failureLayer:classifyH3Failure(message)}),
+                    runtimeTaskId:"",parentTaskId:""});
+            }
+            this.stores.tasks.addEvent(task.id,"h3_independent_failed",{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:child?.id,message});
+            errors.set(key(p),message);await report(p,"failed",message);
+        };
+        refresh();
+        while(this.stores.tasks.get(task.id)?.status==="running"){
+            let children=this.independentChildren(task);
+            const intended=new Set(this.stores.tasks.events(task.id).filter(e=>e.type==="child_intent").map(e=>batchSegmentKey(String(e.payload.nodeId),String(e.payload.segmentId))));
+            for(const p of plans){
+                if(this.stores.tasks.get(task.id)?.status!=="running")return;
+                const k=key(p);if(done.has(k)||errors.has(k))continue;
+                const child=children.get(k);
+                if(!child){
+                    if(recovering||intended.has(k))await failClip(p,"批次已中断，本段没有可核实的原子任务，未重新提交");
+                    continue;
+                }
+                if(this.isHeldVideoChild(child)){
+                    if(!inflight.has(`held:${k}`)){
+                        inflight.add(`held:${k}`);await report(p,"reconciling",child.error||undefined);
+                        if(child.status==="running")this.videoDispatcher?.resumeOriginalObservation?.(child);
+                    }
+                    continue; // the existing stopped-video sweep reconciles each original receipt
+                }
+                if(["queued","running"].includes(child.status)){
+                    if(recovering&&!inflight.has(k)){
+                        inflight.add(k);
+                        const events=this.stores.tasks.events(child.id);
+                        if(!events.some(e=>e.type==="engine_video_request"||e.type==="engine_submitted"||e.type==="submission_intent")){
+                            const failed=this.stores.tasks.update(child.id,{status:"failed",error:"后端重启前尚未请求引擎，未重新提交"});
+                            await failClip(p,failed.error!,failed);
+                        }else this.videoDispatcher?.resumeOriginalObservation?.(child);
+                    }
+                    continue;
+                }
+                await cleanupStoryboardCompositeDirectory(recordOf(child.params).storyboardCompositeTempDir);
+                if(this.stores.tasks.get(task.id)?.status!=="running")return;
+                const rawOutput=resultVideo(child),storageKey=String(rawOutput?.storageKey||""),binding=recordOf(child.params.canvasBinding);
+                const output=rawOutput&&storageKey?{...rawOutput,url:`/media/${encodeURIComponent(storageKey)}`}:undefined;
+                const mismatch=recordOf(child.result?.specification).status==="mismatch";
+                if(child.status!=="succeeded"||!output||!storageKey||mismatch||!this.planner.clips.hasSelectedArchive({resultStorageKey:storageKey})
+                    ||!String(this.stores.media.meta(storageKey)?.mimeType||"").startsWith("video/")){
+                    // A specification mismatch still keeps its candidate video and log.
+                    if(mismatch)await writeBackH3Task(this.stores,this.events,child);
+                    await failClip(p,child.error||"原视频失败或缺少有效归档",child);continue;
+                }
+                const log=this.stores.logs.get(String(binding.generationLogId||""));
+                if(!log||log.projectId!==input.projectId||log.nodeId!==p.nodeId||log.segmentId!==p.segmentId||log.runtimeTaskId!==child.id){
+                    await failClip(p,"原视频日志归属无法核实",child);continue;
+                }
+                const override=withPlannedSeed(input,p,this.planner.clips.continuationOverride(input,p,input.params||{}));
+                const cache=this.planner.clips.cacheState(input,p,override,new Map());
+                task=this.stores.tasks.get(task.id)!;
+                let live:H3Segment;
+                try{live=this.segmentFor(input.projectId,p);}catch{await failClip(p,"原 Clip 已不存在，视频保留在原任务归档",child);continue;}
+                const exactHistory=Array.isArray(live.results)&&live.results.some(r=>r.taskId===child.id&&r.generationLogId===log.id&&r.storageKey===storageKey);
+                // If a crash happened after releasing the exact Clip, the history
+                // receipt already proves writeback. Never reselect it over an edit.
+                if(exactHistory&&live.runtimeTaskId!==child.id){
+                    const c=confirmationOf(task);
+                    const settled=this.stores.tasks.transitionH3(task.id,"running",c.revision,{status:"running",progress:Math.max(task.progress,Math.min(.99,(done.size+errors.size+1)/plans.length)),result:{...task.result,phase:"remaining",confirmation:{...c,revision:c.revision+1,cursor:done.size+errors.size+1},media:[...done.values(),output]}},{type:"clip_completed",payload:{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:child.id,output,fingerprint:cache.outputFingerprint}});
+                    if(!settled)return;task=settled;
+                }else{
+                    const settled=await this.settleSuccessfulClip(task,p,done.size+errors.size,plans.length,child,output,cache,[...done.values()],confirmationOf(task),false,true);
+                    if(!settled){if(this.stores.tasks.get(task.id)?.status!=="running")return;await failClip(p,"终态回写失败，原视频已归档",child);continue;}
+                    task=settled;
+                }
+                done.set(k,output);await report(p,"written_back");
+            }
+            if(this.stores.tasks.get(task.id)?.status!=="running")return;
+            if(done.size+errors.size===plans.length)break;
+            children=this.independentChildren(task);
+            const pendingChildren=[...children.entries()].filter(([k,c])=>!done.has(k)&&!errors.has(k));
+            const nextActive=pendingChildren.find(([,c])=>this.isHeldVideoChild(c))??pendingChildren.find(([,c])=>["queued","running"].includes(c.status));
+            task=this.stores.tasks.get(task.id)!;
+            const progress=Math.min(.99,(done.size+errors.size+pendingChildren.reduce((sum,[,child])=>sum+Math.max(0,Math.min(1,Number(child.progress)||0)),0))/plans.length);
+            const currentChild=nextActive?.[1];
+            if(task.result?.currentChildTaskId!==currentChild?.id||progress>task.progress)
+                task=this.update(task.id,{progress:Math.max(task.progress,progress),result:{...task.result,currentChildTaskId:currentChild?.id,currentChildKind:currentChild?.kind}});
+            if(!recovering){
+                const active=[...children.entries()].filter(([k])=>!done.has(k)&&!errors.has(k)).map(([,child])=>child);
+                // Do not put the next request on a gateway whose original receipt
+                // is unknown, or whose actual workflow version has not been accepted.
+                const accepted=active.every(child=>["queued","running"].includes(child.status)&&!child.error&&this.stores.tasks.events(child.id).some(e=>
+                    e.type==="engine_submitted"&&typeof e.payload.engineTaskId==="string"&&e.payload.workflowRevision===queue.pin.revision&&e.payload.channelId===queue.channelId));
+                if(accepted&&active.length<h3LocalQueueCapacity(this.stores,queue)){
+                    const p=plans.find(p=>!intended.has(key(p))&&!done.has(key(p))&&!errors.has(key(p)));
+                    if(p){
+                        const row=bindings.get(key(p));
+                        const childId=h3ChildId(task.id,p.nodeId,p.segmentId,"first_pass",1);
+                        try{
+                            // Same persistent child identity, binding, compiler and dispatcher as serial runs.
+                            if(!row)throw Error("批次登记已不可用，未提交本段");
+                            const live=this.segmentFor(input.projectId,p);
+                            if(live.parentTaskId!==task.id||live.runtimeTaskId&&live.runtimeTaskId!==task.id)throw Error("本段已解除任务绑定，未提交");
+                            task=this.stores.tasks.get(task.id)!;
+                            const frozen=this.planner.clips.read(input,p);
+                            const override=withPlannedSeed(input,p,this.planner.clips.continuationOverride(input,p,input.params||{}));
+                            this.stores.tasks.addEvent(task.id,"child_intent",{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:childId,phase:"first_pass"});
+                            this.patchSegment(input.projectId,p.nodeId,p.segmentId,{status:"loading",parentTaskId:task.id,runtimeTaskId:task.id,progress:0,errorDetails:"",recoverableVideoTaskId:""});
+                            await this.children.start(task,p,override,childId,new Map(),frozen,row.binding,queue);
+                        }catch(error){
+                            if(this.stores.tasks.get(task.id)?.status!=="running")return;
+                            if(!this.independentChildren(task).has(key(p)))await failClip(p,describeFailure(error));
+                        }
+                        continue;
+                    }
+                }
+            }
+            await new Promise<void>(resolve=>{
+                const wake=()=>{clearTimeout(timer);if(this.wakeChildPoll.get(task.id)===wake)this.wakeChildPoll.delete(task.id);resolve();};
+                const timer=setTimeout(wake,500);this.wakeChildPoll.set(task.id,wake);
+            });
+        }
+        task=this.stores.tasks.get(task.id)!;
+        if(task.status!=="running")return;
+        const media=plans.flatMap(p=>done.has(key(p))?[done.get(key(p))!]:[]);
+        if(errors.size){
+            const failures=plans.filter(p=>errors.has(key(p))).map(p=>({nodeId:p.nodeId,segmentId:p.segmentId,message:errors.get(key(p))!}));
+            const message=failures.map(f=>`Clip「${f.segmentId}」：${f.message}`).join("；");
+            const result=this.stores.tasks.transitionH3(task.id,"running",confirmationOf(task).revision,{status:"failed",progress:1,error:message,result:{...task.result,media,currentChildTaskId:undefined,currentChildKind:undefined,clipFailures:failures,phase:"complete_with_clip_failures"}},{type:"h3_completed_with_clip_failures",payload:{taskId:task.id,clipFailures:failures}});
+            if(result){this.publish(result,"task.failed");this.finishParentNode(result,"error",message,"clip");}
+        }else{
+            task=this.stores.tasks.update(task.id,{error:null,result:{...task.result,media,currentChildTaskId:undefined,currentChildKind:undefined}});
+            this.finishSuccessfulRun(task);
+        }
+    }
 
     private finishSuccessfulRun(finished: RuntimeTask) {
         const task = this.stores.tasks.transitionH3(finished.id, "running", confirmationOf(finished).revision, { status: "succeeded", progress: 1, result: { ...recordOf(finished.result), phase: "complete" } }, { type: "h3_completed", payload: { taskId: finished.id } })!;

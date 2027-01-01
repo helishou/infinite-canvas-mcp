@@ -523,6 +523,11 @@ export class CanvasVideoDispatcher {
             || this.reconciling.has(task.id) || this.restoringResults.has(task.id) || this.videoObservers.has(task.id)) return;
         const input = task.input as CanvasVideoGenerationInput;
         const events = this.stores.tasks.events(task.id);
+        if(input.fixedLocalPromptQueue && task.params.parentTaskId && this.stores.tasks.get(String(task.params.parentTaskId))?.params.h3LocalQueue){
+            // The independent H3 parent owns startup recovery, including a
+            // queued child with no POST intent. Never replay the paid request here.
+            return;
+        }
         try {
             const receipt = this.engineReceipt(task, events);
             const hasEngineIntent = events.some(event => event.type === "engine_video_request");

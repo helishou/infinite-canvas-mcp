@@ -96,9 +96,9 @@ export async function replayEngineBatchJournal(stores:Stores,planner:H3RunPlanne
     // even if the process exited during that short interval.
     const done=new Map<string,EngineBatchReport>();
     for(const event of stores.tasks.events(task.id)){
-        if(event.type!=="clip_completed"&&event.type!=="clip_reused"&&event.type!=="specification_mismatch")continue;
+        if(event.type!=="clip_completed"&&event.type!=="clip_reused"&&event.type!=="specification_mismatch"&&event.type!=="h3_independent_failed")continue;
         const key=batchSegmentKey(String(event.payload.nodeId),String(event.payload.segmentId));
-        done.set(key,{key,state:event.type==="clip_completed"?"written_back":event.type==="clip_reused"?"reused":"failed",...(event.type==="specification_mismatch"?{error:String(event.payload.error??"成片规格不符").slice(0,12000)}:{})});
+        done.set(key,{key,state:event.type==="clip_completed"?"written_back":event.type==="clip_reused"?"reused":"failed",...(event.type==="specification_mismatch"||event.type==="h3_independent_failed"?{error:String(event.payload.message??event.payload.error??"成片规格不符").slice(0,12000)}:{})});
     }
     const pending={...Object.fromEntries(done),...(latest.params.engineBatchJournalReports as Record<string,EngineBatchReport>||{})};
     // A later completion event supersedes an old waiting/blocked report.

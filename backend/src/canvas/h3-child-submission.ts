@@ -113,6 +113,7 @@ export class H3ChildSubmission {
         parent: RuntimeTask, plan: H3Plan, override: Record<string, unknown>, childId: string,
         completedByKey: Map<string, Record<string, unknown>>, clip: ReturnType<H3ClipInputs["read"]>,
         canvasBatch?: import("./engine-batch-journal.js").EngineBatchBinding,
+        localQueue?: import("./h3-local-queue.js").H3LocalQueue,
     ) {
         const media = new H3ChildMedia(this.stores);
         try {
@@ -190,7 +191,7 @@ export class H3ChildSubmission {
                 ],
                 continuation: { tailFrame: useTailFrame, previousVideo: previous?.videoContinuation === true, motionContext: Boolean(plan.continuation), requestedMode: taskMode, runtimeMode: runtimeTaskMode },
             };
-            const pin = workflowPinFor(input.expectedWorkflowRevisions, plan.segmentId);
+            const pin = workflowPinFor(input.expectedWorkflowRevisions, plan.segmentId) ?? localQueue?.pin;
             const continuationSource = previous?.videoContinuation === true && previous.result
                 ? { storageKey: previous.resultStorageKey, url: previous.result,
                     taskId: String(previousChildId || selectedH3Take(previous)?.taskId || "") } : undefined;
@@ -209,6 +210,7 @@ export class H3ChildSubmission {
             const started = this.videoDispatcher.start({
                 ...request,
                 ...(canvasBatch?{canvasBatch}:{}),
+                ...(localQueue?{fixedLocalPromptQueue:localQueue.id}:{}),
                 ...videoModelReferences(actualReferences),
                 runTarget,
                 params: {
