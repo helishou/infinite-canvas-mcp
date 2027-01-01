@@ -82,6 +82,7 @@ export type CanvasVideoGenerationInput = {
     /** Optional backend-owned plan pin; never substitute a newly discovered revision. */
     workflowRevisionPin?: WorkflowRevisionPin;
     canvasBatch?: import("./engine-batch-journal.js").EngineBatchBinding;
+    folderBatchJournal?: {binding:import("./engine-batch-journal.js").EngineBatchBinding;planId:string};
     continuation?: { saveLatent: boolean; source?: { storageKey?: string; url: string; taskId?: string } };
     size?: string;
     seconds?: string;

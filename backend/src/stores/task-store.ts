@@ -18,6 +18,7 @@ export function createTaskStore(db: BackendDatabase): Stores["tasks"] {
         finishFolderProductionRun: (...args)=>db.finishFolderProductionRun(...args),
         folderCaptureIntent: id=>db.folderCaptureIntent(id),
         reserveFolderCaptureIntent: input=>db.reserveFolderCaptureIntent(input),
+        listPendingFolderBatchReportIds: (after,limit)=>db.listPendingFolderBatchReportIds(after,limit),
         listFolderCapturePending: limit=>db.listFolderCapturePending(limit),
         listFolderCaptureIntents: scope=>db.listFolderCaptureIntents(scope),
         settleFolderCaptureIntent: (...args)=>db.settleFolderCaptureIntent(...args),

@@ -6,6 +6,7 @@ import {readFolderProject,type FolderProject} from "@basketikun/canvas-agent/dra
 import {folderClipInput,folderExecutionHash,readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
 import {folderSelectionVersion,withFolderLock} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {buildFolderProductionPlan,folderProductionPlanRequestSchema,folderProductionPlanSchema,verifyFolderProductionPlan,verifyFolderProductionPlanCurrent,type FolderProductionPlanRequest} from "@basketikun/canvas-agent/drama/folder-production-plan";
+import {folderBatchKey,type FolderBatchEntry} from "./folder-batch-journal.js";
 import type {FolderExecutionService} from "./folder-execution-service.js";
 
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
@@ -20,7 +21,7 @@ type RowState="pending"|"waiting-tailframe"|"submitting"|"running"|"capturing"|"
 type RunState="running"|"paused"|"cancelled"|"finished";
 type StoredRun=NonNullable<ReturnType<Stores["tasks"]["folderProductionRun"]>>;
 type StoredTarget=StoredRun["targets"][number];
-export type FolderProductionExecutor=Pick<FolderExecutionService,"scope"|"previewFrozen"|"preview"|"run"|"history"|"settleCaptureIntents"|"reclaim"|"verifySelectedForProduction">&Partial<Pick<FolderExecutionService,"defaultModel">>;
+export type FolderProductionExecutor=Pick<FolderExecutionService,"scope"|"previewFrozen"|"preview"|"run"|"history"|"settleCaptureIntents"|"reclaim"|"verifySelectedForProduction">&Partial<Pick<FolderExecutionService,"defaultModel"|"registerProductionBatch">>;
 const terminal=new Set(["completed","skipped","blocked","failed","cancelled"]);
 const errorText=(error:unknown)=>error instanceof Error?error.message:String(error);
 const locator=(t:{episodeId:string;clipId:string})=>t.episodeId+"/"+t.clipId;
@@ -40,6 +41,17 @@ function verify(raw:unknown){
 export class FolderProductionOrchestrator {
     private busy=false;
     private stopping=false;
+    private batchBindings=new Map<string,{checkedAt:number;entries:Map<string,FolderBatchEntry>}>();
+    private async ensureBatch(p:FolderProject,reviewed:ReviewedFolderProductionPlan){
+        if(!this.execution.registerProductionBatch)return;
+        const old=this.batchBindings.get(reviewed.planId);
+        if(old&&(old.entries.size>0&&[...old.entries.values()].every(r=>r.registered)||Date.now()-old.checkedAt<30000))return;
+        try{
+            const entries=await this.execution.registerProductionBatch(p,reviewed.planId,reviewed.plan.targets.filter((t,i)=>t.disposition==="generate"&&reviewed.pins[i]&&!Object.hasOwn(reviewed.pins[i]!,"blocked")));
+            this.batchBindings.set(reviewed.planId,{checkedAt:Date.now(),entries});
+        }catch{/* Observability does not grant or deny generation. */}
+    }
+
     constructor(private readonly stores:Stores,private readonly execution:FolderProductionExecutor){}
     private assertNoUnresolvedAttempt(project:FolderProject,target:{episodeId:string;clipId:string},ownAttempt?:string,ownPlanId?:string){
         const history=this.execution.history(project,target.episodeId,target.clipId);
@@ -234,9 +246,10 @@ export class FolderProductionOrchestrator {
         const gate=()=>{
             if(this.stopping||this.stores.tasks.folderProductionRun(run.planId)?.state!=="running")throw Error("Production paused, cancelled or Backend stopping before admission");
         };
+        const batch=this.batchBindings.get(run.planId)?.entries.get(folderBatchKey(target.episodeId,target.clipId));
         const request={...choice(target),attemptId:row.attemptId,expectedHash:live.inputHash,selectIfUnchanged:{selectionVersion:target.selectionVersion}};
         try{
-            const result=await this.execution.run(p,request,gate);
+            const result=await this.execution.run(p,request,gate,batch,run.planId);
             this.stores.tasks.updateFolderProductionTarget(run.planId,row.ordinal,"submitting",{state:"running",taskId:result.attempt!.taskId});
         }catch(error){
             // Keep submitting/receipt unresolved across restart; a later tick
@@ -266,12 +279,13 @@ export class FolderProductionOrchestrator {
             this.execution.settleCaptureIntents(limit);
             for(const id of this.stores.tasks.listFolderProductionRuns()){
                 const run=this.stores.tasks.folderProductionRun(id);if(!run)continue;
-                if(run.targets.every(row=>terminal.has(row.state))){this.stores.tasks.finishFolderProductionRun(id);continue;}
+                if(run.targets.every(row=>terminal.has(row.state))){this.stores.tasks.finishFolderProductionRun(id);this.batchBindings.delete(id);continue;}
                 const reviewed=verify(run.plan);
                 let p:FolderProject;try{p=this.load(run);}catch(error){
                     for(const row of run.targets.filter(r=>!terminal.has(r.state)&&["pending","waiting-tailframe"].includes(r.state)))this.update(run,row,"blocked",errorText(error));
                     this.stores.tasks.finishFolderProductionRun(id);continue;
                 }
+                if(run.state==="running")await this.ensureBatch(p,reviewed);
                 // Observe existing targets first. Unknown/failed tasks do not
                 // stop unrelated targets, but we hold a single active GPU job.
                 for(const row of run.targets.filter(r=>["running","capturing","reconciling","submitting"].includes(r.state)).slice(0,limit)){

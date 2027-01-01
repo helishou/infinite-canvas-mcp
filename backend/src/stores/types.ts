@@ -132,6 +132,7 @@ export type Stores = {
         finishFolderProductionRun: import("../db.js").BackendDatabase["finishFolderProductionRun"];
         folderCaptureIntent: import("../db.js").BackendDatabase["folderCaptureIntent"];
         reserveFolderCaptureIntent: import("../db.js").BackendDatabase["reserveFolderCaptureIntent"];
+        listPendingFolderBatchReportIds: import("../db.js").BackendDatabase["listPendingFolderBatchReportIds"];
         listFolderCapturePending: import("../db.js").BackendDatabase["listFolderCapturePending"];
         listFolderCaptureIntents: import("../db.js").BackendDatabase["listFolderCaptureIntents"];
         settleFolderCaptureIntent: import("../db.js").BackendDatabase["settleFolderCaptureIntent"];

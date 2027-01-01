@@ -3205,6 +3205,16 @@ export class BackendDatabase {
                 taskKind:row.task_kind,taskStatus:row.task_status?String(row.task_status):undefined,model:row.model?String(row.model):undefined,progress:Number(row.progress??0),error:row.error?String(row.error):undefined,updatedAt:row.task_updated_at?String(row.task_updated_at):undefined,prunedStatus:row.pruned_status,createdAt:row.admission_created_at?String(row.admission_created_at):undefined
             }));
     }
+    listPendingFolderBatchReportIds(afterId:string,limit:number) {
+        return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
+            JOIN tasks t ON t.id=c.task_id WHERE c.task_id>?
+            AND t.status IN ('succeeded','failed','cancelled')
+            AND c.state<>'pending'
+            AND json_extract(stored_json_text(t.input_json),'$.folderBatchJournal.binding.id') IS NOT NULL
+            AND (coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedCaptureState'),'')<>c.state
+                OR coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedTaskStatus'),'')<>t.status)
+            ORDER BY c.task_id LIMIT ?`).all(afterId,limit).map(row=>String(row.id));
+    }
     listFolderCapturePending(limit:number) {
         return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
             JOIN tasks t ON t.id=c.task_id

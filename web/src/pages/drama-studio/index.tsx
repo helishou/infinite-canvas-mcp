@@ -3462,8 +3462,8 @@ function DramaStudioInner() {
                 {/* 右栏：详情 */}
                 <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：显示本集信息和制作工作区页签 */}
-                    {topTab === "制作" ? <div data-studio-episode-header className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4",activeStudioTab==="shots"&&"lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center")}>
-                        <div className={cn("grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:gap-x-2",activeStudioTab==="shots"?"lg:flex-nowrap":"lg:flex-wrap")}>
+                    {topTab === "制作" ? <div data-studio-episode-header className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4",activeStudioTab==="shots"&&"lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:content-center")}>
+                        <div className={cn("grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:gap-x-2",activeStudioTab==="shots"?"lg:flex-nowrap lg:self-center lg:h-10":"lg:flex-wrap")}>
                             <button type="button" data-studio-open-episodes aria-controls="studio-episodes" aria-expanded={episodeRailOpen}
                                 onClick={() => { setEpisodeRailOpen(true); setControlsOpen(false); }}
                                 className="row-span-2 flex h-10 min-w-10 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-primary max-[375px]:px-1.5 lg:hidden">
@@ -3498,7 +3498,7 @@ function DramaStudioInner() {
                                     <span className="shrink-0 text-[10px] text-muted-foreground lg:hidden 2xl:inline">回车保存 · Esc 取消</span>
                                 </span>
                             ) : (
-                                <h2 className="col-start-2 row-start-2 m-0 min-w-0 max-w-[46ch] truncate text-sm leading-5 font-semibold lg:flex-auto" title={current?.title || undefined}>{current?.title || "—"}</h2>
+                                <h2 className="col-start-2 row-start-2 m-0 min-w-0 max-w-[46ch] truncate text-sm leading-5 font-semibold lg:flex-auto lg:self-center lg:!m-0" title={current?.title || undefined}>{current?.title || "—"}</h2>
                             )}
                             {current && !renaming ? (
                                 <button

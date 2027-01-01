@@ -140,6 +140,7 @@ export class H3IdempotencyConflictError extends Error {
 
 export class CanvasH3Runner {
     private readonly currentChildren = new Map<string, string>();
+    private readonly wakeChildPoll = new Map<string, () => void>();
     private readonly executing = new Set<string>();
     /** 自动恢复调度去重：同一 task 在窗口内只挂一个定时器。 */
     private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -780,6 +781,7 @@ export class CanvasH3Runner {
         if (!current || !["queued", "running"].includes(current.status)) throw new Error(`任务状态 ${current?.status || "missing"} 不可取消`);
         // Commit the local decision before the execution loop can dispatch another Clip.
         let task = this.stores.tasks.cancel(id);
+        this.wakeChildPoll.get(id)?.();
         let held: RuntimeTask | undefined;
         try {
             const stopped = await this.cancelOwnedVideoChild(current);
@@ -1374,7 +1376,15 @@ export class CanvasH3Runner {
                 }
                 throw new Error(`H3 子任务长时间无进展且引擎侧已超过无进展阈值仍无终态（${childId}），已停止等待并收敛为失败，不重复提交生成`);
             }
-            await new Promise((resolve) => setTimeout(resolve, 500));
+            await new Promise<void>(resolve => {
+                const wake = () => {
+                    clearTimeout(timer);
+                    if (this.wakeChildPoll.get(parentId) === wake) this.wakeChildPoll.delete(parentId);
+                    resolve();
+                };
+                const timer = setTimeout(wake, 500);
+                this.wakeChildPoll.set(parentId, wake);
+            });
         }
     }
 

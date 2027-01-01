@@ -8,6 +8,7 @@ import type { Stores } from "../stores/types.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import type { RuntimeTask } from "../db.js";
 import {h3Defaults,H3_DEFAULT_SELECTED_VIDEO_MODEL} from "../canvas/h3-run-input.js";
+import { registerFolderBatch,folderBatchKey,reportFolderCapture,type FolderBatchEntry,type FolderBatchTarget } from "./folder-batch-journal.js";
 import { CanvasEngineClient } from "../canvas/engine-client.js";
 import { resolveVideoEngineTarget, normalizeWorkflowEngineUrl } from "../canvas/workflow-revision-pin.js";
 import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScript } from "../canvas/model-workflow.js";
@@ -45,6 +46,8 @@ function fresh(p:FolderProject){const next=readFolderProject(p.root,{includeSour
 
 export class FolderExecutionService {
     private readonly instanceId:string;
+    private journalCursor="";
+    private journalFlight?:Promise<void>;
     private readonly hashCache=new Map<string,{stat:string;value:string}>();
     private historyDigest(project:FolderProject,file:string){
         const key=project.root+"/"+file,st=fs.statSync(resolveFolderPath(project.root,file));
@@ -220,17 +223,31 @@ export class FolderExecutionService {
         const body={version:1 as const,projectId:p.project.id,scope:this.scopeOf(p),requests};
         return {rows,plan:requests.length?{...body,planId:folderExecutionHash(body)}:null,mediaSubmitted:false};
     }
+    registerProductionBatch(project:FolderProject,planId:string,targets:FolderBatchTarget[]){
+        return registerFolderBatch(this.stores,project,planId,targets);
+    }
     async runBatch(project:FolderProject,plan:z.infer<typeof folderBatchRunInput>){
         const {planId,...body}=plan;
         if(body.projectId!==project.project.id||body.scope!==this.scopeOf(project)||folderExecutionHash(body)!==planId)throw Error("Batch identity or digest mismatch; preview this project again");
         // Stable per-Clip attempt IDs survive transport loss and process restart.
         // The existing run pathway revalidates inputs at admission; a stale or
         // unknown sibling cannot make the remaining independent Clips rerun.
+        const bindings=await registerFolderBatch(this.stores,project,planId,body.requests.map(r=>{
+            const boundary=project.episodes[r.episodeId]?.boundaries?.find(b=>b.to===r.clipId&&b.tailFrame);
+            return {...r,...(boundary?{predecessor:{episodeId:r.episodeId,clipId:boundary.from,mode:"selected" as const}}:{})};
+        })).catch(()=>new Map<string,FolderBatchEntry>());
         const rows=[];
         for(const r of body.requests){
             const target={episodeId:r.episodeId,clipId:r.clipId,attemptId:r.attemptId};
-            try{rows.push({...target,result:await this.run(project,r)});}
-            catch(error){rows.push({...target,error:error instanceof Error?error.message:String(error)});}
+            try{rows.push({...target,result:await this.run(project,r,undefined,bindings.get(folderBatchKey(r.episodeId,r.clipId)),planId)});}
+            catch(error){
+                const message=error instanceof Error?error.message:String(error);
+                rows.push({...target,error:message});
+                const batch=bindings.get(folderBatchKey(r.episodeId,r.clipId));
+                // A previously accepted attempt can only be reported from its own receipt.
+                if(batch?.registered&&!this.stores.tasks.get(taskIdOf(body.scope,r.attemptId))&&!this.stores.tasks.folderAdmission(taskIdOf(body.scope,r.attemptId)))
+                    await batch.client.reportCanvasBatch(batch.binding.id,{key:batch.binding.key,state:"blocked",error:message.slice(0,12000)}).catch(()=>false);
+            }
         }
         return {planId,rows};
     }
@@ -288,7 +305,7 @@ export class FolderExecutionService {
                 return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip)||(attempt.useSavedModel||folderSavedVideoModel(project,episodeId,clipId)!==undefined)&&this.savedModel(project,episodeId,clipId)!==attempt.input.model||!this.tailBasisCurrent(project,attempt.input):t.refinement?current===undefined||folderExecutionHash([current,this.savedModel(project,episodeId,clipId)])!==t.refinement.seedHash:t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
             })};
     }
-    async run(project:FolderProject,request:z.infer<typeof folderRunInput>,beforeAdmission?:()=>void){
+    async run(project:FolderProject,request:z.infer<typeof folderRunInput>,beforeAdmission?:()=>void,batch?:FolderBatchEntry,batchPlanId?:string){
         // The exact journal entry exists before task admission. Same operation
         // id after dropped HTTP response observes the original receipt only.
         const scope=this.scopeOf(project),taskId=taskIdOf(scope,request.attemptId);
@@ -365,6 +382,8 @@ export class FolderExecutionService {
         preserveFolderSelection(p,request.episodeId,request.clipId);
         const result=await this.generation.start({mode:"video",executionOnly:true,model:request.model,prompt:plan.input.clip.compiledPrompt,references:refs,
             seconds:String(plan.input.clip.seconds),sourceClipTiming:true,size:request.size,workflowRevisionPin:{model:request.model,baseUrl:normalizeWorkflowEngineUrl(target.baseUrl),engineModel:target.model,revision:plan.input.workflowRevision},
+            ...(batch&&batchPlanId&&batch.model===target.model&&batch.base===target.baseUrl.replace(/\/+$/,"").replace(/\/v1$/i,"")
+                ?{folderBatchJournal:{binding:batch.binding,planId:batchPlanId},...(batch.registered?{canvasBatch:batch.binding}:{})}:{}),
             folderExecution:{scope,attemptId:attempt.id,inputHash:attempt.inputHash,...(attempt.input.tailFrame?{requiredFirstFrameSha256:attempt.input.tailFrame.artifactSha256}:{})},idempotencyKey:taskId,clientTaskId:taskId},{productionManaged:true});
         if(result.taskId!==taskId||!this.ownedTask(p,attempt))throw Error("Executor returned a different task; check original receipt");
         return {attempt,...this.status(p,attempt)};
@@ -469,8 +488,17 @@ export class FolderExecutionService {
             }
         }
     }
+    flushBatchReports(limit=12):Promise<void>{
+        if(this.journalFlight)return this.journalFlight;
+        this.journalFlight=(async()=>{
+            const ids=this.stores.tasks.listPendingFolderBatchReportIds(this.journalCursor,limit);
+            this.journalCursor=ids.length===limit?ids.at(-1)!:"";
+            await Promise.allSettled(ids.map(id=>reportFolderCapture(this.stores,id)));
+        })().finally(()=>{this.journalFlight=undefined;});
+        return this.journalFlight;
+    }
     startCaptureWorker(intervalMs=3000){
-        const tick=()=>{try{this.settleCaptureIntents();}catch(error){console.error("Folder capture worker:",error);}};
+        const tick=()=>{try{this.settleCaptureIntents();void this.flushBatchReports().catch(()=>{});}catch(error){console.error("Folder capture worker:",error);}};
         // First tick uses persisted receipts, including completed tasks from
         // the previous Backend. No browser/session is needed.
         const timer=setInterval(tick,intervalMs);

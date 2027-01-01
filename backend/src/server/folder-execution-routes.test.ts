@@ -33,7 +33,23 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     let nativeTela=false,outputVideo=MP4,modelCounts=[0,1];
     const engine=express();engine.use(express.json({limit:"2mb"}));
     engine.get("/v1/models/:name",(_req,res)=>{const hook=nextModelInfo;nextModelInfo=undefined;hook?.();return res.json({id:_req.params.name,capability:"video",...(nativeTela?{driver:"tela"}:{}),workflow_revision:workflowRevision,execution_only:{allowed:allowExecution,textCalls:0},fields:[{id:"prompt",node:"1",input:"text",type:"text",isPrompt:true},{id:"image1",node:"2",input:"image",type:"image"},{id:"seconds",node:"3",input:"seconds",type:"number"}],image_input:{counts:modelCounts,field_ids:["image1"]},media_inputs:{images:["image1"],videos:[],audios:[]}});});
-    engine.post("/v1/videos/pinned",(req,res)=>{requests.push(req.body);if(loseResponse){res.status(503).json({error:"simulated lost acknowledgment"});return;}res.status(202).json({id:"upstream-"+requests.length,workflow_revision:workflowRevision});});
+    const batchManifests=new Map<string,any>(),batchReports=new Map<string,any>(),batchHeaders:any[]=[];
+    let journalAvailable=true;
+    engine.post("/api/canvas-video-batches",(req,res)=>{
+        if(!journalAvailable)return res.status(503).json({error:"journal offline"});
+        const prior=batchManifests.get(req.body.id);
+        if(prior&&JSON.stringify(prior)!==JSON.stringify(req.body))return res.status(409).json({error:"immutable"});
+        batchManifests.set(req.body.id,req.body);return res.json(req.body);
+    });
+    engine.post("/api/canvas-video-batches/:id/report",(req,res)=>{
+        if(!journalAvailable)return res.status(503).json({error:"journal offline"});
+        if(!batchManifests.get(req.params.id)?.segments.some((r:any)=>r.key===req.body.key))return res.sendStatus(409);
+        batchReports.set(req.params.id+"/"+req.body.key,req.body);return res.json({ok:true});
+    });
+    engine.post("/v1/videos/pinned",(req,res)=>{requests.push(req.body);
+        const id=req.headers["x-canvas-batch-id"],key=req.headers["x-canvas-batch-segment"];
+        if(id){assert.ok(batchManifests.get(String(id))?.segments.some((s:any)=>s.key===key));batchHeaders.push({id,key,prompt:req.body.prompt});}
+        if(loseResponse){res.status(503).json({error:"simulated lost acknowledgment"});return;}res.status(202).json({id:"upstream-"+requests.length,workflow_revision:workflowRevision});});
     engine.get("/v1/videos/:id",(req,res)=>{res.json({id:req.params.id,status:hold?"running":"succeeded",progress:hold?0.5:1,media:hold?[]:[{url:engineUrl+"/media/output.mp4",mime_type:"video/mp4",filename:"output.mp4"}]});});
     engine.get("/media/output.mp4",(_req,res)=>res.type("video/mp4").send(outputVideo));
     const engineServer=engine.listen(0,"127.0.0.1");await once(engineServer,"listening");const engineUrl="http://127.0.0.1:"+(engineServer.address() as any).port;
@@ -312,6 +328,10 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal(taskIds.every(id=>stores.tasks.get(id)?.status==="succeeded"),true);
     assert.equal(requests.length,10);
     assert.equal(taskIds.every(id=>stores.tasks.folderCaptureIntent(id)?.state==="pending"),true);
+    const autoBatch=batchHeaders.find(r=>r.prompt==="auto")!.id;
+    assert.equal(batchManifests.get(autoBatch).segments.length,3);
+    assert.equal(batchHeaders.filter(r=>r.id===autoBatch).length,3);
+    journalAvailable=false;
     put(base+"/prompts/edited.md","A later creative change");
     const selections=readFolderProject(root).episodes.ep.selections;
     put(base+"/selections.json",{...selections,changedSelection:{file:"media/videos/original.mp4"}});
@@ -322,6 +342,13 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     for(let i=0;i<200&&taskIds.some(id=>["pending","blocked"].includes(stores.tasks.folderCaptureIntent(id)?.state??""));i++)await new Promise(r=>setTimeout(r,30));
     stopCaptureWorker();stopCaptureWorker=undefined;
     assert.deepEqual(taskIds.map(id=>stores.tasks.folderCaptureIntent(id)?.state),["selected","selection-skipped","selection-skipped","captured"]);
+    await captureWorker.flushBatchReports();
+    assert.ok(![...batchReports.keys()].some(k=>k.startsWith(autoBatch+"/")),"outage cannot report or rerun media");
+    journalAvailable=true;
+    for(let i=0;i<3;i++)await captureWorker.flushBatchReports();
+    const autoReports=batchManifests.get(autoBatch).segments.map((row:any)=>batchReports.get(autoBatch+"/"+row.key)?.state);
+    assert.deepEqual(autoReports,["written_back","selection_skipped","selection_skipped"]);
+    assert.equal(requests.length,10);
     const newest=readFolderProject(root);
     assert.equal(newest.episodes.ep.prompts.edited,"A later creative change");
     assert.equal(newest.episodes.ep.selections.auto.takeId,reviewed.data.plan.requests[0].attemptId);
@@ -436,4 +463,30 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal((await action("run",childReq)).data.attempt.taskId,childId);
     assert.equal(requests.length,12);
 
+    for(const id of ["lostManifestA","lostManifestB"]){
+        tailScene.shots.push({id:"shot_"+id,duration:4,characters:[]});
+        tailScene.clips.push({id,shotIds:["shot_"+id]});
+        put(base+"/prompts/"+id+".md",id);
+    }
+    put(sceneFile,tailScene);
+    const offline=await action("batch-preview",{episodeId:"ep",clipIds:["lostManifestA","lostManifestB"],model,selectIfUnchanged:true});
+    assert.equal(offline.status,200,JSON.stringify(offline.data));
+    journalAvailable=false;
+    const offlineRun=await action("batch-run",offline.data.plan);
+    assert.equal(offlineRun.status,201);
+    const offlineIds=offlineRun.data.rows.map((r:any)=>r.result.attempt.taskId);
+    for(let i=0;i<300&&offlineIds.some((id:string)=>stores.tasks.get(id)?.status!=="succeeded");i++)await new Promise(r=>setTimeout(r,30));
+    assert.ok(offlineIds.every((id:string)=>stores.tasks.get(id)?.status==="succeeded"));
+    const originalJournal=stores.tasks.get(offlineIds[0])!.input.folderBatchJournal as any;
+    assert.ok(originalJournal?.binding.id);
+    assert.ok(!stores.tasks.get(offlineIds[0])!.input.canvasBatch,"no invented gateway admission association");
+    captureWorker.settleCaptureIntents();
+    await captureWorker.flushBatchReports();
+    assert.ok(!batchManifests.has(originalJournal.binding.id));
+    journalAvailable=true;
+    await shutdown();db.close();db=new BackendDatabase(path.join(tmp,"runtime.sqlite"));stores=createStores(db);await setup();
+    for(let i=0;i<3;i++)await captureWorker.flushBatchReports();
+    assert.deepEqual(batchManifests.get(originalJournal.binding.id).segments.map((r:any)=>batchReports.get(originalJournal.binding.id+"/"+r.key)?.state),["written_back","written_back"]);
+    assert.equal(batchHeaders.filter(r=>r.id===originalJournal.binding.id).length,0);
+    assert.equal(requests.length,14);
 });

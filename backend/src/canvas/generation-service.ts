@@ -81,6 +81,11 @@ export class CanvasGenerationService {
     async start(command: CanvasGenerationCommand, options?: { productionManaged?: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown>; h3BatchTargets?: readonly H3BatchTarget[];
         /** Verified internally by the episode scheduler, never read from the public command. */
         expectedWorkflowRevisions?: WorkflowRevisionPins; workflowProductionTargets?: Readonly<Record<string, string>>; verifyReview?: () => void }) {
+        // Batch attribution is an internal reviewed admission, never an arbitrary client claim.
+        if(!options?.productionManaged){
+            const {canvasBatch:_batch,folderBatchJournal:_journal,...publicCommand}=command;
+            command=publicCommand as CanvasGenerationCommand;
+        }
         const key = command.idempotencyKey || command.clientTaskId;
         const expectedWorkflowRevisions = options?.expectedWorkflowRevisions;
         if (expectedWorkflowRevisions && (command.operation !== "h3-run" || !key || !command.nodeId || !command.segmentIds?.length)) {

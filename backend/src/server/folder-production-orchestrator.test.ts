@@ -242,3 +242,28 @@ test("new explicit review cannot duplicate cancelled unresolved generation, but 
     assert.deepEqual(mock.submits,["ep-b/clip-1","ep-b/clip-1"]);
     assert.equal(mock.runs.size,2);
 });
+
+test("durable reviewed production exposes its whole batch before first per-Clip admission", async t=>{
+    const f=fixture(t),mock=controlledExecutor();
+    const [{BackendDatabase},{createStores},{FolderProductionOrchestrator},{folderBatchKey}]=await Promise.all([
+        import("../db.js"),import("../stores/index.js"),import("./folder-orchestrator.js"),import("./folder-batch-journal.js")]);
+    const db=new BackendDatabase(path.join(f.tmp,"journal.sqlite")),stores=createStores(db);f.onDatabaseClose(()=>db.close());
+    const manifests:any[]=[],bindings:any[]=[];
+    const service={...mock.service,registerProductionBatch:async(_p:unknown,planId:string,targets:any[])=>{
+        manifests.push({planId,targets});
+        assert.equal(mock.submits.length,0);
+        return new Map(targets.map(t=>[folderBatchKey(t.episodeId,t.clipId),{binding:{id:planId,key:folderBatchKey(t.episodeId,t.clipId)},registered:true}]));
+    },run:async(p:any,r:any,_gate:any,batch:any,planId:string)=>{
+        assert.ok(batch?.binding);assert.equal(batch.binding.id,planId);
+        bindings.push(batch.binding);
+        return mock.service.run(p,r);
+    }};
+    const orchestrator=new FolderProductionOrchestrator(stores,service as never);
+    const selected=f.targets.slice(0,3);
+    const reviewed=await orchestrator.preview(f.read(),{targets:selected,model:"fixture::fixed",size:"864x480",skipCurrentSelected:false});
+    await orchestrator.start(f.read(),reviewed);
+    await orchestrator.tick(8);
+    assert.equal(manifests.length,1);assert.equal(manifests[0].targets.length,3);
+    assert.equal(bindings.length,1);assert.equal(mock.submits.length,1);
+    assert.equal((orchestrator.status(f.read(),reviewed.planId) as any).rows.length,3);
+});
