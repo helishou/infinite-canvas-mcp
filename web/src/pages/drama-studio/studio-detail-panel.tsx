@@ -56,7 +56,7 @@ import { StudioQualityReview, type QualityCue, type QualitySlot } from "./studio
 import { studioEditorVisibleSegments } from "./studio-editor-filter";
 import { studioPromptDrafts } from "./studio-prompt-drafts";
 import { SegmentEditorSplit } from "./studio-segment-editor-layout";
-import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, type PreviewPlayback } from "./studio-preview-playback";
+import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, usePreviewVideoDeck, type PreviewPlayback } from "./studio-preview-playback";
 import { StudioTakeComparison } from "./studio-take-comparison";
 import { listPlayableSegmentVersions, shouldFetchSegmentVersionHistory } from "./studio-version-clip-videos";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion, StudioVideoDimensions } from "./use-studio-data";
@@ -6201,19 +6201,27 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const clipPreviewSrc = clipPreview
         ? clipPreview.folderVideoUrl || (backendMediaUrl(clipPreview.storageKey) + (previewDigest ? `&reviewSha256=${previewDigest}` : ""))
         : "";
+    const nextPlayableClip = !previewFinal && clipPreview
+        ? nextPlayablePreviewIndex(slots, activeClip, playablePreviewClip) : -1;
+    const nextClip = nextPlayableClip >= 0 ? slots[nextPlayableClip] : undefined;
+    const nextClipPreviewSrc = nextClip?.folderVideoUrl || (nextClip?.storageKey ? backendMediaUrl(nextClip.storageKey) : "");
     const clipPreviewPoster = clipPreview && !clipPreview.folderVideoUrl
         ? backendVideoPosterUrl(clipPreview.storageKey) + (previewDigest ? `&reviewSha256=${previewDigest}` : "")
         : undefined;
     const { time: previewTime, duration: previewDuration } = previewPosition.key === playerKey ? previewPosition : { time: 0, duration: 0 };
     const [playerState, setPlayerState] = useState<{ key: string; buffering: boolean; error: string }>({ key: "", buffering: false, error: "" });
+    const desiredPreviewSrc = previewFinal ? backendMediaUrl(finalResource!.storageKey!) : clipPreviewSrc;
+    const { deck: previewDeck, activate: activatePreviewSource, prewarm: prewarmNextPreview } = usePreviewVideoDeck(desiredPreviewSrc);
+    const inactivePreviewDeck = previewDeck.active === "a" ? "b" : "a";
+    const warmupSrc = !previewFinal && nextClipPreviewSrc && previewDeck[inactivePreviewDeck] === nextClipPreviewSrc ? nextClipPreviewSrc : "";
     const playerView = playerState.key === playerKey ? playerState : { key: playerKey, buffering: false, error: "" };
     const setBuffering = (buffering: boolean) => setPlayerState({ key: playerKey, buffering, error: "" });
     const playerEvents = {
-        onLoadStart: () => setBuffering(true),
-        onWaiting: () => setBuffering(true),
-        onPlaying: () => {setBuffering(false);setResumeNeededKey("");},
-        onCanPlay: () => setBuffering(false),
-        onError: () => setPlayerState({ key: playerKey, buffering: false, error: "视频加载失败，请检查网络或稍后重试" }),
+        onLoadStart: (event: SyntheticEvent<HTMLVideoElement>) => { if(videoRef.current===event.currentTarget)setBuffering(true); },
+        onWaiting: (event: SyntheticEvent<HTMLVideoElement>) => { if(videoRef.current===event.currentTarget)setBuffering(true); },
+        onPlaying: (event: SyntheticEvent<HTMLVideoElement>) => { if(videoRef.current!==event.currentTarget)return;setBuffering(false);setResumeNeededKey("");prewarmNextPreview(!previewFinal&&nextClipPreviewSrc&&nextClipPreviewSrc!==clipPreviewSrc?nextClipPreviewSrc:""); },
+        onCanPlay: (event: SyntheticEvent<HTMLVideoElement>) => { if(videoRef.current===event.currentTarget)setBuffering(false); },
+        onError: (event: SyntheticEvent<HTMLVideoElement>) => { if(videoRef.current===event.currentTarget)setPlayerState({ key: playerKey, buffering: false, error: "视频加载失败，请检查网络或稍后重试" }); },
     };
     const syncPreviewTime = useCallback((video: HTMLVideoElement, key: string) => {
         if (videoRef.current !== video) return;
@@ -6361,8 +6369,6 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         }
     };
     // Preview only archived media; the next playable segment may be beyond a missing one.
-    const nextPlayableClip = !previewFinal && clipPreview
-        ? nextPlayablePreviewIndex(slots,activeClip,playablePreviewClip) : -1;
     const nextPlayableShot = nextPlayableClip >= 0
         ? previewTimeline.shots.find(shot => shot.segmentIndex === nextPlayableClip && Boolean(shot.clipKey)) : undefined;
     const seekPreviewShot = useCallback((shot: FinalPreviewShot, playNext = false) => {
@@ -6381,11 +6387,15 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
             duration: seekInFinal ? previewTimeline.totalSec : shot.clipDuration,
             playback: !samePlayer && videoRef.current ? readPreviewPlayback(videoRef.current) : undefined,
         };
+        if(!samePlayer){
+            const targetSha=shot.segmentIndex===activeClip?qualityMediaSha:undefined;
+            activatePreviewSource(seekInFinal?backendMediaUrl(finalResource!.storageKey!):targetClip!.folderVideoUrl||(backendMediaUrl(targetClip!.storageKey)+(targetSha?`&reviewSha256=${targetSha}`:"")));
+        }
         setFollowActiveShot(true);
         if (previewFinalIsStale) setPreviewCurrentSegments(true);
         if (samePlayer && videoRef.current) syncPreviewTime(videoRef.current, key);
         else setSelectedSegmentId(segmentId(shot.segmentIndex));
-    }, [previewFinal, previewFinalIsStale, playerKey, slots, previewTimeline.totalSec, clipPlayerKey, segmentId, syncPreviewTime,activeClip,qualityMediaSha]);
+    }, [previewFinal, previewFinalIsStale, playerKey, slots, previewTimeline.totalSec, clipPlayerKey, segmentId, syncPreviewTime,activeClip,qualityMediaSha,activatePreviewSource,finalResource]);
     const continuePreview = (event: SyntheticEvent<HTMLVideoElement>) => {
         if (videoRef.current !== event.currentTarget || previewFinal || !nextPlayableShot) return;
         seekPreviewShot(nextPlayableShot, true);
@@ -6406,13 +6416,14 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         const key=clipPlayerKey(index,target,cue.sha256);
         videoRef.current?.pause();
         pendingSeekRef.current={key,seconds:cue.seconds,duration:0,resume:false};
+        activatePreviewSource(target.folderVideoUrl||backendMediaUrl(target.storageKey)+`&reviewSha256=${cue.sha256}`);
         setQualityMedia(cue);
         setSelectedSegmentId(segmentId(index));
         setPreviewCurrentSegments(true);
         setFollowActiveShot(true);
         if(key===playerKey&&videoRef.current)syncPreviewTime(videoRef.current,key);
         return true;
-    },[segments,slots,clipPlayerKey,playerKey,segmentId,syncPreviewTime]);
+    },[segments,slots,clipPlayerKey,playerKey,segmentId,syncPreviewTime,activatePreviewSource]);
     const timelineActive = previewFinal ? activeShot?.segmentIndex ?? -1 : activeClip;
     const activeSpan = previewTimeline.segments.find(span => span.segmentIndex === timelineActive);
     const timelineProgress = previewFinal
@@ -6533,35 +6544,29 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     <span className="shrink-0 tabular-nums" data-studio-preview-timecode>时间码: {formatPreviewTimecode(previewTime)}</span>
                                 </div>
                             ) : null}
-                            {previewFinal ? (
-                                <video
-                                    key={playerKey}
-                                    ref={videoRef}
-                                    src={backendMediaUrl(finalResource!.storageKey!)}
-                                    poster={backendVideoPosterUrl(finalResource!.storageKey!)}
-                                    controls
-                                    playsInline
-                                    preload="metadata"
-                                    className="size-full object-contain"
-                                    {...playerEvents}
-                                    {...previewVideoEvents}
-                                    data-studio-video="final"
-                                />
-                            ) : clipPreview ? (
-                                <video
-                                    key={playerKey}
-                                    ref={videoRef}
-                                    src={clipPreviewSrc}
-                                    poster={clipPreviewPoster}
-                                    controls
-                                    playsInline
-                                    preload="metadata"
-                                    className="size-full object-contain"
-                                    {...playerEvents}
-                                    {...previewVideoEvents}
-                                    onEnded={continuePreview}
-                                    data-studio-video="clip"
-                                />
+                            {desiredPreviewSrc ? (
+                                (["a","b"] as const).map(deckId=>{
+                                    const src=previewDeck[deckId];if(!src)return null;
+                                    const active=previewDeck.active===deckId;
+                                    return <video
+                                        key={deckId}
+                                        ref={active?videoRef:undefined}
+                                        src={src}
+                                        poster={active?(previewFinal?backendVideoPosterUrl(finalResource!.storageKey!):clipPreviewPoster):undefined}
+                                        controls={active}
+                                        muted={!active}
+                                        playsInline
+                                        preload={active?"metadata":"auto"}
+                                        aria-hidden={!active}
+                                        tabIndex={active?0:-1}
+                                        className={active?"size-full object-contain":"pointer-events-none absolute size-px opacity-0"}
+                                        {...playerEvents}
+                                        {...previewVideoEvents}
+                                        onEnded={continuePreview}
+                                        data-studio-video={active?(previewFinal?"final":"clip"):undefined}
+                                        data-studio-preview-preload={!active&&warmupSrc===src?"":undefined}
+                                    />;
+                                })
                             ) : (
                                 <div className="text-center text-white/40">
                                     <Film className="mx-auto size-10" />
@@ -6672,7 +6677,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         ) : null}
                         {hasArchivedFinal ? (
                             <button type="button" data-studio-preview-source-toggle
-                                onClick={() => {pendingSeekRef.current=null;setResumeNeededKey("");setQualityMedia(null);setPreviewCurrentSegments((current) => !current);}}
+                                onClick={() => {videoRef.current?.pause();pendingSeekRef.current=null;setResumeNeededKey("");setQualityMedia(null);setPreviewCurrentSegments((current) => !current);}}
                                 className="mt-2 inline-flex items-center rounded border border-border px-2 py-1 text-[11px] text-foreground hover:bg-muted">
                                 {previewFinal ? t("studioLayout.finalPreviewCurrentSegments") : t("studioLayout.finalPreviewArchivedFinal")}
                             </button>

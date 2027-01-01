@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { Button, Modal } from "antd";
 import { Film, Play } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, type PreviewPlayback } from "../drama-studio/studio-preview-playback";
+import { nextPlayablePreviewIndex, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, usePreviewVideoDeck, type PreviewPlayback } from "../drama-studio/studio-preview-playback";
 
 export type FolderReviewSlot = { id: string; src?: string; sceneId: string };
 
@@ -15,6 +15,7 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
     const currentIndex = slots.findIndex(slot => slot.id === selectedId);
     const slot = slots[currentIndex];
     const key = slot?.src ? JSON.stringify([slot.id, slot.src]) : "";
+    const { deck, activate, prewarm } = usePreviewVideoDeck(slot?.src ?? "");
     const videoRef = useRef<HTMLVideoElement>(null);
     const pending = useRef<{key: string; playback: PreviewPlayback; resume: boolean} | null>(null);
     const [blockedKey, setBlockedKey] = useState("");
@@ -30,6 +31,13 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
     const play = (video: HTMLVideoElement, targetKey: string) => void resumePreviewPlayback(video, () => {
         if (videoRef.current === video && video.paused) setBlockedKey(targetKey);
     });
+    useLayoutEffect(()=>{
+        if(pending.current?.key!==key)return;
+        const video=videoRef.current,transition=pending.current;
+        if(!video||video.readyState<1||!transition)return;
+        pending.current=null;restorePreviewPlayback(video,transition.playback);
+        if(transition.resume)play(video,key);
+    },[key,deck.active]);
     const select = (index: number, resume = false) => {
         const target = slots[index];
         if (!target?.src) return;
@@ -40,6 +48,7 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
         }
         pending.current = video ? { key: JSON.stringify([target.id, target.src]), playback: readPreviewPlayback(video), resume } : null;
         video?.pause();
+        activate(target.src);
         setBlockedKey(""); setFailedKey(""); setSelectedId(target.id);
     };
     const loaded = (video: HTMLVideoElement) => {
@@ -52,10 +61,17 @@ export function FolderReviewPanel({ slots, title, onClose }: { slots: readonly F
         <section className="space-y-3" data-testid="folder-continuous-review">
             <p className="text-sm text-muted-foreground">{t("studioLayout.finalContinuousPreview",{available:slots.filter(s=>!!s.src).length,total:slots.length})}</p>
             <div className="relative flex aspect-video max-h-[55vh] items-center justify-center overflow-hidden rounded-md bg-black">
-                {slot?.src ? <video key={key} ref={videoRef} src={slot.src} controls playsInline preload="auto" className="size-full object-contain"
-                    onLoadedMetadata={e=>loaded(e.currentTarget)} onPlaying={()=>{setBlockedKey("");setFailedKey("");}} onError={()=>setFailedKey(key)}
-                    onEnded={e=>{if(videoRef.current===e.currentTarget)select(nextPlayablePreviewIndex(slots,currentIndex,slot=>!!slot.src),true);}}
-                    data-testid="folder-review-video"/> : <div className="text-center text-white/70"><Film className="mx-auto size-10"/><p>{t("folderProject.noVideo")}</p></div>}
+                {slot?.src ? (["a","b"] as const).map(deckId=>{
+                    const src=deck[deckId];if(!src)return null;
+                    const active=deck.active===deckId;
+                    return <video key={deckId} ref={active?videoRef:undefined} src={src} controls={active} muted={!active} playsInline preload="auto" aria-hidden={!active} tabIndex={active?0:-1}
+                        className={active?"size-full object-contain":"pointer-events-none absolute size-px opacity-0"}
+                        onLoadedMetadata={e=>loaded(e.currentTarget)}
+                        onPlaying={e=>{if(videoRef.current!==e.currentTarget)return;setBlockedKey("");setFailedKey("");const next=nextPlayablePreviewIndex(slots,currentIndex,row=>!!row.src);const nextSrc=next>=0?slots[next]?.src:"";prewarm(nextSrc??"");}}
+                        onError={e=>{if(videoRef.current===e.currentTarget)setFailedKey(key);}}
+                        onEnded={e=>{if(videoRef.current===e.currentTarget)select(nextPlayablePreviewIndex(slots,currentIndex,row=>!!row.src),true);}}
+                        data-testid={active?"folder-review-video":"folder-review-preload"}/>;
+                }) : <div className="text-center text-white/70"><Film className="mx-auto size-10"/><p>{t("folderProject.noVideo")}</p></div>}
                 {failedKey===key&&key&&<div className="absolute inset-0 grid place-items-center bg-black/75 px-4 text-center text-sm text-white" role="alert"><div><p>{t("folderProject.reviewMediaError")}</p><Button className="!mt-2" onClick={()=>{if(videoRef.current){setFailedKey("");videoRef.current.load();}}}>{t("folderProject.refresh")}</Button></div></div>}
                 {blockedKey===key&&key&&failedKey!==key&&<Button type="primary" className="!absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2" onClick={()=>{if(videoRef.current)play(videoRef.current,key);}}>{t("studioLayout.finalContinuePlayback")}</Button>}
             </div>
