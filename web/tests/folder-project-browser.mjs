@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import {spawn} from "node:child_process";
 import {once} from "node:events";
-import {createServer} from "vite";
+import {build,createServer,preview} from "vite";
 import {chromium} from "playwright";
 import {initFolderProject} from "../../canvas-agent/dist/drama/folder-project.js";
 const speechCheck=process.argv.includes("--speech");
@@ -55,7 +55,18 @@ const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().p
 let server,browser;
 try{
     const port=await new Promise((resolve,reject)=>{backend.stdout.on("data",b=>{const m=String(b).match(/PORT:(\d+)/);if(m)resolve(m[1]);});backend.once("exit",code=>reject(Error("Backend exited "+code)));});
-    server=await createServer({root:path.resolve(import.meta.dirname,".."),server:{port:0,host:"127.0.0.1",hmr:false},optimizeDeps:{entries:[speechCheck?"tests/studio-refresh.html":"tests/folder-project.html"]}});await server.listen();
+    const webRoot=path.resolve(import.meta.dirname,"..");
+    if(speechCheck){
+        // Use a compiled version of the actual Studio harness. Its dynamic
+        // mount after draft lease acquisition previously caused Vite's cold
+        // dependency discovery to reload the page during module fetch.
+        const outDir=path.join(tmp,"studio-harness");
+        await build({root:webRoot,build:{outDir,emptyOutDir:true,rollupOptions:{input:path.join(webRoot,"tests/studio-refresh.html")}}});
+        server=await preview({root:webRoot,build:{outDir},preview:{port:0,host:"127.0.0.1"}});
+    }else{
+        server=await createServer({root:webRoot,server:{port:0,host:"127.0.0.1",hmr:false},optimizeDeps:{entries:["tests/folder-project.html"]}});
+        await server.listen();
+    }
     const origin="http://127.0.0.1:"+server.httpServer.address().port;
     browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
     const page=await browser.newPage({viewport:{width:1440,height:900}}),errors=[];
@@ -122,7 +133,23 @@ try{
         assert.equal(wire.match(/<scenetrans>/g)?.length,2);
         assert.match(wire,/speaks off screen/);
         assert.deepEqual(errors,[]);
-        console.log("PASS Studio cross-shot edit");
+        // The new episode is created through the same original Studio button;
+        // its imported original is independent of the previously authored Clip.
+        await page.getByRole("button",{name:"添加第 2 集",exact:true}).first().click();
+        const episodeModal=page.locator("[data-studio-episode-modal]");
+        await episodeModal.getByRole("textbox",{name:"集标题",exact:true}).fill("追加分集");
+        await episodeModal.getByLabel("素材类型").selectOption("script");
+        await episodeModal.getByRole("textbox",{name:"本集原文"}).fill("新集原文");
+        await page.getByRole("button",{name:"保存本集原文",exact:true}).click();
+        await page.getByRole("heading",{name:"追加分集",exact:true}).waitFor();
+        const newId=JSON.parse(fs.readFileSync(path.join(root,"project.json"),"utf8")).episodes[1];
+        const created=JSON.parse(fs.readFileSync(path.join(root,"episodes",newId,"episode.json"),"utf8"));
+        assert.equal(created.sourceText,"新集原文");
+        assert.equal(created.sourceFormat,"script");
+        assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),stored);
+        assert.equal((await (await fetch(api+"/fixture-count")).json()).sent,1);
+        assert.deepEqual(errors,[]);
+        console.log("PASS Studio cross-shot edit and append episode");
     }catch(e){console.log(errors, (await page.locator("body").innerText()).slice(-900));throw e;}
     }else{
     const url=origin+"/tests/folder-project.html?theme="+(process.argv.includes("--dark")?"dark":"light");
@@ -215,14 +242,16 @@ try{
     // the real-input preview; the fixture writes outside the editor event loop.
     await page.getByRole("button",{name:"刷新",exact:true}).click();
     try {
-        await section.getByRole("button",{name:"核对实际输入",exact:true}).and(page.locator(":not([disabled])")).waitFor();
+        // All five actual guards were clear in CI; the intersection with
+        // a page-root locator failed to match inside the scoped panel.
+        // Click waits for the real button to be visible and enabled.
+        await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
     } catch(error) {
         const guards=await section.evaluate(el=>({...el.dataset}));
         console.error("Folder preflight recovery diagnostics",JSON.stringify({guards,historyResponses,errors,
             panel:await section.innerText(),alerts:await page.getByRole("alert").allTextContents()}));
         throw error;
     }
-    await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
     const modal=page.getByRole("dialog",{name:"核对与生成当前段"});await modal.waitFor();
     assert.match(await modal.innerText(),/刷新后恢复草稿/);
     assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,0);
@@ -350,4 +379,4 @@ try{
     assert.deepEqual(errors,[]);
     console.log("PASS opened actual folder, external reload, three-way merge, conflict resolution, draft restoration, exact execution and take selection",process.argv.includes("--dark")?"dark":"light");
     }
-}finally{await browser?.close();await server?.close();if(backend.exitCode===null){const exited=once(backend,"exit");backend.kill();await exited.catch(()=>{});}fs.rmSync(tmp,{recursive:true,force:true});}
+}finally{await browser?.close();if(server?.close)await server.close();else if(server?.httpServer)await new Promise(resolve=>server.httpServer.close(resolve));if(backend.exitCode===null){const exited=once(backend,"exit");backend.kill();await exited.catch(()=>{});}fs.rmSync(tmp,{recursive:true,force:true});}

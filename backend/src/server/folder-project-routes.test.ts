@@ -193,3 +193,38 @@ test("strict deployed mode continues to reject folder operations, including auth
         assert.equal(r.status,403);assert.equal((await r.json()).reason,"deployment_restricted");
     }
 });
+
+test("folder Studio append and insert are stable, preserve originals and survive interrupted publication",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-create-")),root=path.join(tmp,"独立工程");
+    t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));initFolderProject(root,{id:"show",title:"Fixture"});
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"});
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const post=async(route:string,body:unknown,token="test")=>{const r=await fetch(url+route,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
+    const opened=await post("/open",{directory:root});assert.equal(opened.status,200);
+    const route="/"+opened.data.sessionId+"/episodes/create";
+    const hash=(snapshot:any)=>snapshot.files.find((r:any)=>r.file==="project.json").sha256;
+    const first={episodeId:"first",expectedManifestHash:hash(opened.data),title:"旧集",sourceFormat:"novel",sourceText:"原文甲"};
+    assert.equal((await post(route,first,"bad")).status,403);
+    const appended=await post(route,first);assert.equal(appended.status,200,JSON.stringify(appended.data));
+    assert.equal(appended.data.receipt.episodeNumber,1);assert.equal(appended.data.episodes.first.sourceText,"原文甲");
+    assert.equal(appended.data.episodes.first.script,"");assert.deepEqual(appended.data.episodes.first.selections,{});
+    assert.equal((await post(route,first)).data.receipt.writes,0);
+    assert.equal((await post(route,{...first,sourceText:"另一原文"})).status,409);
+    const manifest=path.join(root,"episodes","first","episode.json"),old=fs.readFileSync(manifest,"utf8");
+    const inserted={episodeId:"new",expectedManifestHash:hash(appended.data),title:"插入",sourceFormat:"storyboard",sourceText:"分镜原文",anchor:{episodeId:"first",position:"before"}};
+    const rename=fs.renameSync.bind(fs);
+    const hook=t.mock.method(fs,"renameSync",(from:fs.PathLike,to:fs.PathLike)=>{
+        if(String(to)===path.join(root,"project.json"))throw Error("Injected manifest publish failure");
+        rename(from,to);
+    });
+    try{assert.equal((await post(route,inserted)).status,400);}finally{hook.mock.restore();}
+    const reopened=await post("/open",{directory:root});assert.deepEqual(reopened.data.project.episodes,["first"]);
+    const recovered=await post(route,inserted);assert.equal(recovered.status,200,JSON.stringify(recovered.data));
+    assert.deepEqual(recovered.data.project.episodes,["new","first"]);assert.equal(recovered.data.receipt.episodeNumber,1);
+    assert.equal(recovered.data.episodes.new.sourceText,"分镜原文");assert.equal(recovered.data.episodes.new.sourceFormat,"storyboard");
+    assert.equal(fs.readFileSync(manifest,"utf8"),old);assert.equal(recovered.data.mediaSubmitted,false);
+    assert.equal((await post(route,inserted)).data.receipt.writes,0);
+    assert.equal((await post(route,{...inserted,episodeId:"other"})).status,409);
+    assert.deepEqual((await post("/open",{directory:root})).data.project.episodes,["new","first"]);
+});

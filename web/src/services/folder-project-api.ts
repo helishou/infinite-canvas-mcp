@@ -7,7 +7,7 @@ export type Picture = {picture:number;assetId:string;name:string;lookId:string;p
 export type FolderSnapshot = {
     sessionId:string; directory:string; revision:string; project:{id:string;title:string;episodes:string[];directingRules?:DirectingRules;videoModel?:string};
     assets:Record<string,{id:string;name:string;kind:string;defaultLook:string;looks:Record<string,unknown>}>;
-    episodes:Record<string,{id:string;title:string;scenes:string[];script:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
+    episodes:Record<string,{id:string;title:string;scenes:string[];script:string;sourceFormat?:"novel"|"script"|"storyboard";sourceText?:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
         sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[];videoModel?:string;videoSize?:string}>}>;
         prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string;takeId?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
@@ -36,6 +36,8 @@ export type FolderAttempt=FolderExecutionPreview&{useSavedModel?:true;id:string;
 export type FolderTake={id:string;createdAt:string;file:string;sha256:string;source:"local"|"execution";refinement?:{workspaceId:string;nodeId:string;segmentId:string;taskId:string;logId:string;storageKey:string;durationMs:number;model:string;prompt?:string;seedHash:string};attemptId?:string;engineTaskId?:string;available:boolean;verified:boolean;selected:boolean;inputOutdated:boolean|null};
 export type FolderHistory={selectionHash:string;selectionVersion?:string;attempts:FolderAttempt[];takes:FolderTake[]};
 const route=(sessionId:string,action:string)=>base+"/"+encodeURIComponent(sessionId)+"/"+action;
+export type FolderEpisodeCreate={episodeId:string;expectedManifestHash:string;title:string;sourceFormat:"novel"|"script"|"storyboard";sourceText:string;anchor?:{episodeId:string;position:"before"|"after"}};
+export const createFolderEpisode=(sessionId:string,input:FolderEpisodeCreate)=>request<FolderSnapshot&{receipt:{episodeId:string;episodeNumber:number;writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"episodes/create"),input);
 export const folderModels=(sessionId:string)=>request<{models:{id:string;name:string}[]}>("GET",route(sessionId,"models"));
 export const folderSegmentModels=(sessionId:string,episodeId:string)=>request<import("./backend-api").StudioClipVideoModels>("GET",route(sessionId,"segment-video-models")+"?"+new URLSearchParams({episodeId}));
 export const saveFolderSegmentModels=(sessionId:string,input:{episodeId:string;segmentIds:string[];model:string|null;expected:Record<string,string|null>})=>request<FolderSnapshot & import("./backend-api").StudioClipVideoModelReceipt>("POST",route(sessionId,"segment-video-models"),input);

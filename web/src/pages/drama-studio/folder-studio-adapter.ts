@@ -14,6 +14,7 @@ export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] 
     const chapters = (snapshot.files ?? [])
         .filter(file => /^story\/chapters\/[0-9]+.*\.md$/.test(file.file))
         .sort((a, b) => a.file.localeCompare(b.file));
+    let legacyChapterIndex=0;
     snapshot.project.episodes.forEach((id, index) => {
         const ep = snapshot.episodes[id];
         if (!ep) return;
@@ -21,12 +22,15 @@ export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] 
         const shots = orderedScenes(ep).flatMap(scene => scene.shots);
         const selections = Object.keys(ep.selections);
         const promptCount = Object.values(ep.prompts).filter(text => String(text || "").trim()).length;
-        const chapter = chapters[index];
+        // Newly imported episodes carry their own original text and cannot
+        // shift the previous positional chapter mapping of legacy episodes.
+        const chapter = ep.sourceText===undefined ? chapters[legacyChapterIndex++] : undefined;
         rows.push({
             id, no: index + 1, title: ep.title || `第 ${index + 1} 集`,
             synopsis: String(ep.script || "").slice(0, 160),
             fullPlot: ep.script || "",
-            sourceChapters: chapter ? [{ no: 1, id: chapter.file, title: `第 ${index + 1} 段`, body: chapter.text, sourceFormat: "novel" }] : [],
+            ...(ep.sourceText!==undefined?{sourceText:ep.sourceText,sourceFormat:ep.sourceFormat}:{}),
+            sourceChapters: ep.sourceText!==undefined ? (ep.sourceText?[{no:1,id:`episode:${id}`,title:ep.title,body:ep.sourceText,sourceFormat:ep.sourceFormat??"novel"}]:[]) : chapter ? [{ no: 1, id: chapter.file, title: `第 ${index + 1} 段`, body: chapter.text, sourceFormat: "novel" }] : [],
             canvasId: null,
             status: selections.length === clips.length && clips.length > 0 ? "已完成" : "待生成",
             progress: clips.length > 0 ? Math.min(4, Math.round((selections.length / clips.length) * 4)) : 0,

@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake } from "@/services/folder-project-api";
-import type { StudioSegmentVersion } from "./use-studio-data";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { folderInputOutdated,folderSegmentModels,saveFolderSegmentModels,folderHistory,folderHistoryMedia,adoptFolderTake,createFolderEpisode } from "@/services/folder-project-api";
+import type { StudioSegmentVersion, EpisodeSourcePayload } from "./use-studio-data";
 import type { StudioProjectProvider } from "./studio-project-source";
 import { folderStudioAssets, folderStudioClipMedia, folderStudioEpisodes, folderStudioProduction } from "./folder-studio-adapter";
 
@@ -47,6 +47,24 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         await folder.refresh();
     }, [folder, snapshot]);
 
+    const pendingCreate=useRef<{key:string;request:import("@/services/folder-project-api").FolderEpisodeCreate}|null>(null);
+    const createEpisode = async(title?:string,source?:EpisodeSourcePayload,anchor?:{episodeId:string;position:"before"|"after"})=>{
+        if(!snapshot)throw Error("文件工程尚未打开");
+        const manifest=snapshot.files.find(row=>row.file==="project.json");
+        if(!manifest)throw Error("工程清单缺失");
+        const at=anchor?snapshot.project.episodes.indexOf(anchor.episodeId)+(anchor.position==="after"?1:0):snapshot.project.episodes.length;
+        const details={title:title?.trim()||`第 ${at+1} 集`,sourceFormat:source?.sourceFormat??"novel" as const,
+            sourceText:source?.sourceText??"",...(anchor?{anchor}:{})};
+        const key=JSON.stringify([snapshot.directory,snapshot.project.id,title??"",source??null,anchor??null]);
+        // A lost response may already have published the new episode; retain
+        // the exact original ID and manifest basis for an unchanged retry.
+        if(pendingCreate.current?.key!==key)pendingCreate.current={key,request:{episodeId:crypto.randomUUID(),expectedManifestHash:manifest.sha256,...details}};
+        const next=await createFolderEpisode(snapshot.sessionId,pendingCreate.current.request);
+        folder.acceptSnapshot(next);
+        pendingCreate.current=null;
+        return {id:next.receipt.episodeId,episodeNumber:next.receipt.episodeNumber};
+    };
+
     return {
         dramaId: snapshot?.project.id ?? null,
         episodeId: currentEpisodeId,
@@ -67,8 +85,12 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         error: folder.error ? new Error(folder.error) : null,
         connected: true,
         refreshAll: folder.refresh,
-        addEpisode: unsupported("新增分集"), batchCreateEpisodes: unsupported("批量建集"),
-        insertEpisode: unsupported("插入分集"), removeEpisode: unsupported("删除分集"),
+        addEpisode: (title?:string,source?:EpisodeSourcePayload)=>createEpisode(title,source), batchCreateEpisodes: unsupported("批量建集"),
+        insertEpisode: async (atNo:number,position:"before"|"after",title?:string,_synopsis?:string,source?:EpisodeSourcePayload)=>{
+            const anchor=episodes.find(row=>row.no===atNo);
+            if(!anchor)throw Error("插入位置已变化，请刷新");
+            return createEpisode(title,source,{episodeId:anchor.id,position});
+        }, removeEpisode: unsupported("删除分集"),
         adaptEpisode: unsupported("改编分集"), extractEpisodeAssets: unsupported("提取资产"),
         writeSegmentPrompt: unsupported("后台撰写提示词"),
         saveSegmentPrompt,

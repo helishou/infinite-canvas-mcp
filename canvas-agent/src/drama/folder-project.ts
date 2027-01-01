@@ -42,6 +42,8 @@ const canvasPosition=z.object({x:z.number().finite().min(-1e6).max(1e6),y:z.numb
 export const folderEpisodeSchema = z.object({
     canvasLayout:z.object({version:z.literal(1),positions:z.record(z.string().min(1),canvasPosition)}).passthrough().optional(),
     id:identifier,title,scenes:z.array(identifier),
+    sourceFormat:z.enum(["novel","script","storyboard"]).optional(),
+    sourceText:z.string().optional(),
     directingRules:directingRulesSchema.optional(),
     boundaries:z.array(folderBoundarySchema).optional(),
     fps_num:z.number().int().positive().optional(),fps_den:z.number().int().positive().optional(),

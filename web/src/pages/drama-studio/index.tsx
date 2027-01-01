@@ -2143,7 +2143,7 @@ function DramaStudioInner() {
     const handleAddEpisode = (options?: { ignorePlanningGate?: boolean }) => {
         // 影策 episode-rail.tsx:123-124：顶部「+ 添加第 N 集」**不受分集规划门禁**，随时可加；
         // 只有底部整行入口在 planning 时隐藏/禁用（:232）。本地原来两处都卡门禁，导致规划没跑完加不出第 4 集。
-        if (!options?.ignorePlanningGate && planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_ADD);
+        if (source.kind !== "folder" && !options?.ignorePlanningGate && planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_ADD);
         openEpisodeDraft({ mode: "add" });
     };
 
@@ -2183,7 +2183,7 @@ function DramaStudioInner() {
                 ? await addEpisode(title || undefined, source)
                 : await insertEpisode(draft.no!, draft.position!, title || undefined, undefined, source);
             message.success(created
-                ? `已${isAdd ? "添加" : "插入"}第 ${created.episodeNumber} 集，原文已落库`
+                ? `已${isAdd ? "添加" : "插入"}第 ${created.episodeNumber} 集，原文已保存`
                 : `已${isAdd ? "添加" : "插入"}剧集`);
             setEpisodeDraft(null);
             if (created && activePipelineOwner.current === owner) {
@@ -2659,7 +2659,7 @@ function DramaStudioInner() {
     /** 影策：插入集与追加共用同一个原文弹窗，新集取插入位置集号、后面顺延。 */
     const handleInsertEpisode = (no: number, position: "before" | "after") => {
         // 影策 detail.tsx:821：planDone=false（分集规划尚未完成）时禁止插入。
-        if (planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_INSERT);
+        if (source.kind !== "folder" && planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_INSERT);
         openEpisodeDraft({ mode: "insert", no, position });
     };
 
@@ -2756,7 +2756,7 @@ function DramaStudioInner() {
     };
 
     // 影策 detail.tsx:821：规划未完成时插入集禁用并给出原因（title）。
-    const insertDisabled = !planningState.planDone;
+    const insertDisabled = source.kind !== "folder" && !planningState.planDone;
 
     /** 手动归档：走制作稿记录级开关 set_archived。归档后本集只读，并按「已完成」对待。 */
     const handleToggleArchive = async (ep: StudioEpisode) => {
@@ -3409,8 +3409,8 @@ function DramaStudioInner() {
                         <button
                             type="button"
                             onClick={() => handleAddEpisode()}
-                            disabled={busy === "add" || !planningState.planDone}
-                            title={!planningState.planDone ? PLAN_GATE_TIP_ADD : undefined}
+                            disabled={busy === "add" || (source.kind !== "folder" && !planningState.planDone)}
+                            title={source.kind !== "folder" && !planningState.planDone ? PLAN_GATE_TIP_ADD : undefined}
                             className="flex h-9 w-full items-center justify-center gap-1 rounded-md border border-dashed border-border text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
                         >
                             <Plus className="size-3.5" /> {total ? `添加第 ${total + 1} 集` : "添加第一集"}
@@ -4497,7 +4497,7 @@ function DramaStudioInner() {
                         </span>
                         <button type="button" disabled={Boolean(busy)} onClick={() => setEpisodeDraft(null)} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">取消</button>
                         <button type="button" disabled={Boolean(busy) || episodeSourceCharCount > EPISODE_SOURCE_CHARS} onClick={() => void submitEpisodeDraft()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50" data-studio-episode-submit>
-                            {busy === "add" || busy === "insert" ? "提交中…" : episodeFormat === "storyboard" ? "导入这一集" : episodeDraft?.mode === "insert" ? "插入并开始拆镜" : "添加并开始拆镜"}
+                            {busy === "add" || busy === "insert" ? "提交中…" : source.kind === "folder" ? "保存本集原文" : episodeFormat === "storyboard" ? "导入这一集" : episodeDraft?.mode === "insert" ? "插入并开始拆镜" : "添加并开始拆镜"}
                         </button>
                     </div>
                 }

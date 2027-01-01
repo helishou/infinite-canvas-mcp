@@ -11,7 +11,7 @@ import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, folderIdSchema, folderIdPathRegExp, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
-import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode } from "@basketikun/canvas-agent/drama/folder-transactions";
 import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingRestore,applyFolderMissingRestore} from "@basketikun/canvas-agent/drama/folder-edit-history";
 import {listFolderQualityReviews,recordFolderQualityReview} from "@basketikun/canvas-agent/drama/folder-quality-review";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
@@ -208,6 +208,17 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const s=sessionOf(req),p=load(s),revision=hash(JSON.stringify(Object.entries(p.inputHashes).sort(([a],[b])=>a.localeCompare(b))));
             if(req.query.revision===revision)return res.json({ok:true,unchanged:true,revision});
             res.json({ok:true,...snapshot(s,p)});
+        }catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/episodes/create",(req,res)=>{
+        try{
+            const s=sessionOf(req),input=z.object({
+                episodeId:folderIdSchema,expectedManifestHash:z.string().regex(/^[a-f0-9]{64}$/),
+                title:z.string().trim().min(1).max(60),sourceFormat:z.enum(["novel","script","storyboard"]),
+                sourceText:z.string(),anchor:z.object({episodeId:folderIdSchema,position:z.enum(["before","after"])}).strict().optional(),
+            }).strict().parse(req.body);
+            const receipt=createFolderEpisode(s.root,s.projectId,input);
+            res.json({ok:true,...snapshot(s,load(s)),receipt});
         }catch(error){handle(res,error);}
     });
     app.post(base+"/:sessionId/save",(req,res)=>{

@@ -106,3 +106,15 @@ test("folder adapter carries rational FPS and preserves canonical seconds indepe
         assert.equal(ep.sceneRecords.sc1.shots[0].duration,4.123);
     }
 });
+
+test("inserting a new file episode with explicit original text does not borrow or shift legacy chapters",()=>{
+    const next=structuredClone(snapshot);
+    next.project.episodes.unshift("new");
+    next.episodes.new={id:"new",title:"插入新集",sourceText:"新的正式原文",sourceFormat:"script",script:"",scenes:[],sceneRecords:{},prompts:{},selections:{}};
+    const rows=folderStudioEpisodes(next);
+    assert.equal(rows[0].sourceChapters?.[0].body,"新的正式原文");
+    assert.equal(rows[0].sourceFormat,"script");
+    assert.equal(rows[1].sourceChapters?.[0].body,"开场：今天跟着幸福村走一天");
+    assert.equal(rows[1].id,"ep1");
+    assert.equal(rows[1].no,2);
+});
