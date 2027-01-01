@@ -64,6 +64,13 @@ test("392 selected clips: repeated polling hashes and compiles changed sources o
         sourceReads=0;
         const unchanged=await poll();assert.equal(unchanged.diagnostics.compiledClips,0);
         assert.equal(sourceReads,0);
+        // Archive only changes visibility, not the selected media or compiled input.
+        const archive=await fetch(url+"/"+opened.sessionId+"/segment-archive",{method:"POST",headers,
+            body:JSON.stringify({episodeId:"ep",segmentIds:["clip-1","clip-2"],archived:true,expected:{"clip-1":false,"clip-2":false}})});
+        assert.equal(archive.status,200,await archive.text());
+        const afterArchive=await poll();assert.equal(afterArchive.diagnostics.compiledClips,0);assert.deepEqual(afterArchive.outdated,{});
+        // Keep the flags in later fixture edits.
+        Object.assign(scene.clips[0],{archived:true});Object.assign(scene.clips[1],{archived:true});
         // Same file size, restore old mtime. ctimeNs must invalidate.
         const prompt="episodes/ep/prompts/clip-20.md",abs=path.join(root,prompt),st=fs.statSync(abs);
         put(prompt,"Edited clip-20");fs.utimesSync(abs,st.atime,st.mtime);

@@ -1,6 +1,6 @@
 import { useWorkbenchCanvas } from "@/lib/canvas/canvas-host";
 import { FolderClipRefinement } from "./folder-clip-refinement";
-import { folderModels, type SourceFile } from "@/services/folder-project-api";
+import { folderModels, setFolderSegmentArchive, type SourceFile } from "@/services/folder-project-api";
 import { CHAPTER_SOURCE_CHARS, EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { FolderBatchExecutionPanel } from "../folder-project/batch-execution-panel";
 import {parseFolderPrompt} from "@basketikun/canvas-agent/drama/folder-prompt-timing";
@@ -3214,6 +3214,21 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     ) => {
         const ids = explicitIds && explicitIds.length ? explicitIds : [...selected];
         if (!ids.length) { message.info("请先选择段落"); return; }
+        if(speechProject.kind==="folder"){
+            const folder=speechProject.folder,snapshot=folder.snapshot;
+            if(action==="lock"||action==="unlock"){message.warning("文件工程暂不支持输入锁定；未修改任何内容");return;}
+            if(!snapshot||folder.loading||folder.error||folder.conflict)return;
+            setFlagBusy(action);
+            try{
+                const expected=Object.fromEntries(cards.filter(c=>ids.includes(c.id)).map(c=>[c.id,c.archived]));
+                const next=await setFolderSegmentArchive(snapshot.sessionId,{episodeId:ep.id,segmentIds:ids,archived:action==="archive",expected});
+                folder.acceptSnapshot(next);
+                setSelected(prev=>new Set([...prev].filter(id=>!ids.includes(id))));
+                message.success((action==="archive"?"已归档 ":"已恢复 ")+ids.length+" 段");
+            }catch(error){message.error(error instanceof Error?error.message:String(error));}
+            finally{setFlagBusy("");}
+            return;
+        }
         if (!ep.canvasId) { message.error("本集画布尚未就绪，请先在画布中打开本集"); return; }
         const lockValue = action === "lock" ? true : action === "unlock" ? false : undefined;
         const archiveValue = action === "archive" ? true : action === "unarchive" ? false : undefined;

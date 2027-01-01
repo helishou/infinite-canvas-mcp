@@ -422,6 +422,35 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             try{const s=sessionOf(req),input=controlSchema.parse(req.body);res.json({ok:true,...production.control(productionIdentity(s.root,s.projectId),input.planId,input.action)});}catch(error){handle(res,error);}
         });
     }
+    // Segment archive is a presentation flag only, just like ordinary
+    // Studio: no execution gate, media change, or change to the clip input.
+    app.post(base+"/:sessionId/segment-archive", (req,res)=>{
+        try{
+            const input=z.object({episodeId:folderIdSchema,segmentIds:z.array(folderIdSchema).min(1),archived:z.boolean(),
+                expected:z.record(folderIdSchema,z.boolean())}).strict().parse(req.body);
+            const s=sessionOf(req),p=load(s,true),ep=p.episodes[input.episodeId];
+            if(!ep)throw Error("Unknown folder episode");
+            const ids=new Set(input.segmentIds),changes=[];
+            for(const sceneId of ep.scenes){
+                const scene=ep.sceneRecords[sceneId];let changed=false;
+                const clips=scene.clips.map(c=>{
+                    if(!ids.delete(c.id))return c;
+                    const current=c.archived===true;
+                    if(!Object.hasOwn(input.expected,c.id))throw Error("Missing segment archive edit basis: "+c.id);
+                    if(current!==input.expected[c.id]&&current!==input.archived)throw new FolderEditConflict(["Clip archive: "+c.id]);
+                    if(current===input.archived)return c;
+                    changed=true;
+                    const next={...c,archived:input.archived};
+                    if(input.archived)next.archivedAt=new Date().toISOString();else delete next.archivedAt;
+                    return next;
+                });
+                if(changed)changes.push({path:"episodes/"+ep.id+"/scenes/"+sceneId+".json",after:JSON.stringify({...scene,clips},null,2)+"\n"});
+            }
+            if(ids.size)throw Error("Unknown folder Clip: "+[...ids].join(", "));
+            const receipt=changes.length?applyFolderEditPlan(s.root,buildFolderEditPlan(p.inputHashes,changes,{readPaths:["episodes/"+ep.id+"/episode.json"]})):{writes:0};
+            res.json({ok:true,...snapshot(s,load(s)),receipt,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
     // Explicit production actions. The editor/poll/save paths never create a task.
     if(execution){
         app.get(base+"/:sessionId/models",(req,res)=>{
@@ -525,7 +554,8 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     // ordered resolved Picture slots, formal shots, incoming edge,
                     // FPS and authored text. Cache only this advisory result.
                     const scoped=clips.get(clipId),row=rows.get(clipId),cacheKey=episodeId+"/"+clipId;
-                    const basis=folderExecutionHash([scoped,ep.prompts[clipId],ep.fps_num,ep.fps_den,ep.boundaries?.filter(b=>b.to===clipId),scoped?.clip.videoSize??ep.defaults?.videoSize??p.project.videoSize,row]);
+                    const {archived:_archived,archivedAt:_archivedAt,...clipInputFields}=scoped?.clip??{};
+                    const basis=folderExecutionHash([scoped?{...scoped,clip:clipInputFields}:null,ep.prompts[clipId],ep.fps_num,ep.fps_den,ep.boundaries?.filter(b=>b.to===clipId),scoped?.clip.videoSize??ep.defaults?.videoSize??p.project.videoSize,row]);
                     let compiled=s.cachedClipBasis.get(cacheKey);
                     if(compiled?.basis!==basis){
                         compiledClips++;

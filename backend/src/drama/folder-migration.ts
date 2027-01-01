@@ -573,6 +573,10 @@ export class FolderMigrationService {
                 for(const [i,clip] of snap.clips.entries()){
                         const physical=rows(liveCanvas?.nodes).find(n=>n.id===clip.nodeId);
                         const live=rows(physical?.metadata?.segments).find(s=>s.id===clip.segmentId),next=snap.clips[i+1];
+                        if(live?.archived===true){
+                            const folderClip=[...sceneMap.values()].flatMap(scene=>scene.clips).find(row=>row.legacyTargetId===clip.targetId);
+                            if(folderClip)Object.assign(folderClip,{archived:true,...(typeof live.archivedAt==="string"?{archivedAt:live.archivedAt}:{})});
+                        }
                         if(!live||!next)continue;
                         const flags={tailFrame:live.tailFrameContinuation===true,motionContext:live.motionContextEnabled===true,videoContinuation:live.videoContinuation===true};
                         const edge=boundaries.find(b=>b.from===clip.targetId&&b.to===next.targetId);

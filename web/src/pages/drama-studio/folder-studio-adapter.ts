@@ -145,6 +145,7 @@ export function folderStudioClipMedia(snapshot: FolderSnapshot, episodeId: strin
             outputState: selection ? (outdated[clip.id] ? "outdated" : "unverified") : undefined,
             prompt: ep.prompts[clip.id] ?? "", duration: seconds,
             status: selection ? "succeeded" : "idle", inputOutdated: Boolean(outdated[clip.id]),
+            archived:clip.archived===true,archivedAt:clip.archivedAt,
             referenceBindings: bindings,
             videoDimensions: undefined,
         } as unknown as StudioClipMedia;

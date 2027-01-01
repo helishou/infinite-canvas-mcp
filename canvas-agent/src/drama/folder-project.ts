@@ -34,7 +34,7 @@ export const folderShotSchema = z.object({
 // `lookId` is only needed when one asset contributes several Pictures with the
 // same purpose to the same shots (two archived looks of one character).
 const pictureOrderSlot=z.object({assetId:identifier,purpose:z.enum(["identity","body","environment","prop"]),shotIds:z.array(identifier).min(1),lookId:identifier.optional()}).strict();
-export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoSize:videoSize.optional(),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional()}).passthrough();
+export const folderClipSchema = z.object({id:identifier,shotIds:z.array(identifier).min(1),videoSize:videoSize.optional(),videoModel:z.string().trim().min(1).optional(),cast:castSchema.optional(),pictureOrder:z.array(pictureOrderSlot).min(1).optional(),archived:z.boolean().optional(),archivedAt:z.string().optional()}).passthrough();
 export const folderSceneSchema = z.object({
     id:identifier,cast:castSchema.optional(),shots:z.array(folderShotSchema),clips:z.array(folderClipSchema),
 }).passthrough();

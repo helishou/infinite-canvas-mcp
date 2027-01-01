@@ -129,3 +129,16 @@ test("explicit chapter ownership survives reordered episodes and refuses unknown
     assert.deepEqual(rows[1].sourceChapters,[{id:chapter.file,no:8,title:"第八章",body:chapter.text,sourceFormat:"script"}]);
     assert.equal(rows[1].sourceFormat,"script");
 });
+
+
+test("folder segment archive affects the original list only, retaining the actual selected video and all episode counts",()=>{
+    const next=structuredClone(snapshot);
+    next.episodes.ep1.sceneRecords.sc1.clips[0].archived=true;
+    next.episodes.ep1.sceneRecords.sc1.clips[0].archivedAt="2027-01-01";
+    const clip=folderStudioClipMedia(next,"ep1")[0];
+    assert.equal(clip.archived,true);assert.equal(clip.archivedAt,"2027-01-01");
+    assert.equal(clip.storageKey,"video:media/videos/a.mp4");
+    assert.equal(clip.inputOutdated,false);
+    assert.equal(folderStudioEpisodes(next)[0].videoReady,1);
+    assert.equal(folderStudioProduction(next,"ep1").draft.clipGroups?.length,1);
+});

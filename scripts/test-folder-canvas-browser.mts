@@ -166,6 +166,17 @@ try{
  await authorDialog.waitFor();assert.match(await taskText(),/"episodeId":"ep"/);assert.match(await taskText(),/不提交生成/);
  await closeTask();
  await page.locator('[data-studio-workspace="shots"]').click();
+ // Folder archive must filter the same list without changing the
+ // selected media or entering the old database canvas route.
+ const archiveButton=page.getByRole("button",{name:"归档第 1 段",exact:true});
+ await archiveButton.click();
+ await page.locator("[data-studio-segment-filter-archived]").click();
+ await page.getByRole("button",{name:"取消归档第 1 段",exact:true}).click();
+ await page.locator("[data-studio-segment-filter-archived]").click();
+ await archiveButton.waitFor();
+ const archivedScene=JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/scenes/sc.json"),"utf8"));
+ assert.equal(archivedScene.clips[0].archived,false);
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),initialSelection);
  await page.locator("[data-studio-seg-checkbox]").first().check();
  await page.locator("[data-studio-segment-select-all]").click();
  assert.equal(await page.locator("[data-studio-seg-checkbox]:checked").count(),2);
