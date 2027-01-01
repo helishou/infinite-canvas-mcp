@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Folder Studio authoring entries prepare an explicit current-Agent task for script/storyboard adaptation, asset extraction, or selected Clip prompts. Check the exact directory and stable IDs, formal CLI and editing scope; opening or copying does not invoke an inference service, submit media, or write to the database.
+
 - Switch a selected Clip’s incoming tail-frame reference to video continuation: only the consumer becomes outdated, while the predecessor keeps its selected media, prompt, references, and proven reuse eligibility. Repeating the same mode does not invalidate it again.
 
 - Generation queues in both project types: verify old superseded errors stay in history, exact failed receipts open with copyable details, preflight rejection never borrows another attempt, and unresolved receipts remain separate from terminal failures.

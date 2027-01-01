@@ -154,6 +154,26 @@ try{
  const audit=await (await fetch(endpoint+"/folder-projects/"+ruleOpened.sessionId+"/storyboard-audit?token=test&episodeId=ep")).json();
  assert.equal(audit.effective.rules.pacing,"standard");assert.equal(audit.metrics.averageShotSeconds,4);assert.equal(audit.mediaSubmitted,false);
  await page.getByRole("button",{name:"制作",exact:true}).click();
+ // Explicit file-authoring entries produce scoped instructions, never
+ // an old DB task or an automatic model request.
+ const authorDialog=page.getByRole("dialog").filter({has:page.locator("[data-folder-authoring-task]")});
+ const taskText=()=>authorDialog.getByRole("textbox",{name:"正式创作任务"}).inputValue();
+ const closeTask=async()=>{await authorDialog.getByRole("button",{name:"关闭",exact:true}).click();await authorDialog.waitFor({state:"hidden"});};
+ await page.locator('[data-studio-workspace="story"]').click();
+ await page.getByRole("button",{name:"交给当前 Agent 改编",exact:true}).first().click();
+ await authorDialog.waitFor();assert.match(await taskText(),/"episodeId":"ep"/);assert.match(await taskText(),/不提交生成/);
+ await closeTask();
+ await page.locator('[data-studio-workspace="shots"]').click();
+ await page.locator("[data-studio-segment-select-all]").click();
+ await page.locator("[data-studio-segment-batch-rewrite]").click();
+ await authorDialog.waitFor();assert.match(await taskText(),/"clipIds":\["c1","c2"\]/);await closeTask();
+ await page.getByRole("button",{name:"项目资产",exact:true}).click();
+ await page.locator("[data-folder-extract-assets]").click();
+ await authorDialog.waitFor();assert.match(await taskText(),/不生成图片/);await closeTask();
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/prompts/c1.md"),"utf8"),initialPrompt);
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),initialSelection);
+ assert.equal(forbidden.filter(p=>/\/canvas\/projects|\/drama|generation/.test(p)).length,0,JSON.stringify(forbidden));
+ await page.getByRole("button",{name:"制作",exact:true}).click();
  await page.getByRole("button",{name:"在画布中打开本集"}).waitFor();
  await page.getByRole("button",{name:"在画布中打开本集"}).click();
  const canvas=page.getByTestId("folder-canvas-view");

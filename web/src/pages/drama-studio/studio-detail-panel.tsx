@@ -1914,6 +1914,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
 
     const confirmRescript = () => {
         if (scriptReview || rescripting) return;
+        if(studioSource.kind==="folder"){onRescript();return;}
         return modal.confirm({
         title: `重新改编第 ${ep.no} 集？`,
         // 影策 script-view.tsx:101：已生成的段视频保留在版本记录中；本地真值补充制作稿段标记为过期。
@@ -1944,7 +1945,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                                 </button>
                             ) : null}
                             <button type="button" onClick={confirmRescript} disabled={rescripting || Boolean(scriptReview)} className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground disabled:opacity-50">
-                                {rescripting ? <LoaderCircle className="size-3 animate-spin" /> : <Wand2 className="size-3" />} {rescripting ? "改编中…" : "重新改编"}
+                                {rescripting ? <LoaderCircle className="size-3 animate-spin" /> : <Wand2 className="size-3" />} {studioSource.kind==="folder"?"交给当前 Agent 改编":rescripting ? "改编中…" : "重新改编"}
                             </button>
                             <button type="button" aria-pressed={sourceOpen} aria-label={sourceOpen ? "收起原文" : "对照原文"}
                                 onClick={() => setSourceOpen((open) => !open)}
@@ -2069,7 +2070,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                         </p>
                         <button type="button" onClick={confirmRescript} disabled={rescripting || Boolean(scriptReview)} className="mt-4 flex h-8 items-center gap-1.5 rounded-md bg-foreground px-4 text-xs font-medium text-background transition hover:opacity-90 disabled:opacity-60">
                             {rescripting ? <LoaderCircle className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-                            {rescripting ? "改编中…" : "重新改编本集"}
+                            {studioSource.kind==="folder"?"交给当前 Agent 改编":rescripting ? "改编中…" : "重新改编本集"}
                         </button>
                     </section>
                 ) : null}
@@ -2699,7 +2700,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
 
 type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
-function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onDiscussShot, onOpenShotContinuity, segmentFilter = "all", onSegmentFilterChange }: {
+function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onFolderAuthorPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onDiscussShot, onOpenShotContinuity, segmentFilter = "all", onSegmentFilterChange }: {
     ep: StudioEpisode;
     segmentFilter?: "all" | "outdated";
     onSegmentFilterChange?: (filter: "all" | "outdated") => void;
@@ -2716,6 +2717,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     /** 整剧暂停不阻止明确选中的局部手动任务。 */
     paused?: boolean;
     onWriteSegmentPrompt?: (segmentId: string) => Promise<{ text: string; warnings: string[] }>;
+    onFolderAuthorPrompt?: (clipIds:string[])=>void;
     onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite, baseline?: string) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     /** 未附图 chip 点击：带资产身份跳到资产库并聚焦该资产（影策 segment-parts.tsx:143-150 的 onOpenCast 同语义）。 */
@@ -4353,8 +4355,9 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         } finally { markWriting(segmentId, null); }
     };
     const handleWritePrompt = async (segmentId: string) => {
-        if (!onWriteSegmentPrompt) return void message.warning("撰写入口尚未就绪");
         if (editingSegmentId === segmentId && promptDirty) return void message.warning("请先保存或放弃未保存的正文。");
+        if(onFolderAuthorPrompt){onFolderAuthorPrompt([segmentId]);return;}
+        if (!onWriteSegmentPrompt) return void message.warning("撰写入口尚未就绪");
         markWriting(segmentId, "running");
         try {
             await ensureSegmentUnlockedForEdit(segmentId);
@@ -4370,9 +4373,10 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     };
     /** 影策批量重写：点完立刻清空勾选（storyboard.tsx:396-398），工具条回到常态，其余段照常可点。 */
     const handleBatchWritePrompt = () => {
-        if (!onWriteSegmentPrompt) return void message.warning("撰写入口尚未就绪");
         const ids = toWrite.map((c) => c.id);
         if (!ids.length) return;
+        if(onFolderAuthorPrompt){onFolderAuthorPrompt(ids);return;}
+        if (!onWriteSegmentPrompt) return void message.warning("撰写入口尚未就绪");
         setSelected(new Set());
         setPromptWritingById((prev) => {
             const next = { ...prev };
@@ -4560,10 +4564,10 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                     中止
                                 </button>
                             ) : null}
-                            <Tooltip title="逐段在段卡上显示排队/撰写中；提交后立即取消选择，不占用其他段的操作">
-                                <button type="button" onClick={handleBatchWritePrompt} disabled={!onWriteSegmentPrompt || !toWrite.length}
+                            <Tooltip title={onFolderAuthorPrompt?"仅准备所选段落的一份创作任务；不会启动后台模型":"逐段在段卡上显示排队/撰写中；提交后立即取消选择，不占用其他段的操作"}>
+                                <button type="button" onClick={handleBatchWritePrompt} disabled={(!onWriteSegmentPrompt&&!onFolderAuthorPrompt) || !toWrite.length}
                                     className="flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground disabled:opacity-50" data-studio-segment-batch-rewrite>
-                                    <Sparkles className="size-3" /> 重新撰写提示词 · {toWrite.length} 段
+                                    <Sparkles className="size-3" /> {onFolderAuthorPrompt?"交给当前 Agent 撰写":"重新撰写提示词"} · {toWrite.length} 段
                                 </button>
                             </Tooltip>
                             {batchSkipped ? <span className="text-[11px] text-amber-500" data-studio-segment-batch-skipped>跳过 {batchSkipped} 段（未就绪/生成中）</span> : null}
@@ -5828,7 +5832,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                     <div className="flex min-w-0 flex-wrap items-center gap-2">
                                         {/* 影策 segment-dialog.tsx:351/696：writing 时按钮转 loading，排队/进行中都不重复提交。 */}
                                         <button type="button" disabled={Boolean(promptWritingById[c.id]) || promptDirty} onClick={() => void handleWritePrompt(c.id)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground disabled:opacity-50" data-studio-seg-rewrite>
-                                            {promptWritingById[c.id] ? <><LoaderCircle className="size-3 animate-spin" /> {promptWritingById[c.id] === "queued" ? "排队撰写中…" : "正在撰写本段视频提示词…"}</> : c.prompt ? "重新撰写提示词" : "撰写提示词"}
+                                            {promptWritingById[c.id] ? <><LoaderCircle className="size-3 animate-spin" /> {promptWritingById[c.id] === "queued" ? "排队撰写中…" : "正在撰写本段视频提示词…"}</> : onFolderAuthorPrompt?"交给当前 Agent 撰写":c.prompt ? "重新撰写提示词" : "撰写提示词"}
                                         </button>
                                         {promptWritebackRetryById[c.id] ? (
                                             <button type="button" disabled={Boolean(promptWritingById[c.id])} onClick={() => void handleRetryWriteback(c.id)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-amber-500/60 px-2 text-amber-700 transition hover:bg-amber-500/10 disabled:opacity-50" data-studio-seg-retry-writeback title="模型已撰写成功、仅写回画布失败；重试写回不重新调用模型">重试写回</button>
@@ -7034,7 +7038,7 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment, segmentFilter, onSegmentFilterChange }: {
+export function StudioDetailPanel({ tab, episode, production, reviewReadiness, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, issues = [], onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onFolderAuthorPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, scriptReview, onScriptReviewChanged, scriptProcessJob, onOpenScriptProcess, onDiscussShot, onOpenShotContinuity, onLocateSegment, segmentFilter, onSegmentFilterChange }: {
     tab: DetailTab;
     segmentFilter?: "all" | "outdated";
     onSegmentFilterChange?: (filter: "all" | "outdated") => void;
@@ -7059,6 +7063,7 @@ export function StudioDetailPanel({ tab, episode, production, reviewReadiness, i
     generatingSegmentIds?: ReadonlySet<string>;
     onSwitchToScript: () => void;
     onWriteSegmentPrompt?: (segmentId: string) => Promise<{ text: string; warnings: string[] }>;
+    onFolderAuthorPrompt?: (clipIds:string[])=>void;
     onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite, baseline?: string) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
@@ -7086,6 +7091,6 @@ export function StudioDetailPanel({ tab, episode, production, reviewReadiness, i
     const source = useStudioProjectSource();
     if (tab === "clips" && source.kind === "folder") return <FolderFinalPanel key={episode.id} episodeId={episode.id} />;
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} episodeError={issues[0]?.reason || episode.error || ""} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptReview={scriptReview} onScriptReviewChanged={onScriptReviewChanged} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel key={JSON.stringify([episode.id, episode.canvasId, dramaId])} segmentFilter={segmentFilter} onSegmentFilterChange={onSegmentFilterChange} issues={issues} ep={episode} production={production} reviewReadiness={reviewReadiness} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
+    if (tab === "shots") return <ShotsPanel key={JSON.stringify([episode.id, episode.canvasId, dramaId])} segmentFilter={segmentFilter} onSegmentFilterChange={onSegmentFilterChange} issues={issues} ep={episode} production={production} reviewReadiness={reviewReadiness} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onFolderAuthorPrompt={onFolderAuthorPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onDiscussShot={onDiscussShot} onOpenShotContinuity={onOpenShotContinuity} />;
     return <FinalPanel key={episode.id} ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onLocateSegment={onLocateSegment} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

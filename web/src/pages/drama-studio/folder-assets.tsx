@@ -11,11 +11,11 @@ import {
 } from "@/services/folder-project-api";
 import { useStudioProjectSource } from "./studio-project-source";
 
-export function FolderAssets({ snapshot }: { snapshot: FolderSnapshot }) {
+export function FolderAssets({ snapshot,onExtract }: { snapshot: FolderSnapshot;onExtract?:()=>void }) {
     const { t } = useTranslation();
     const assets = Object.values(snapshot.assets);
     return <section data-studio-assets className="min-h-0 flex-1 overflow-y-auto p-4">
-        <h2 className="font-semibold">{t("refinement.assets")}</h2>
+        <div className="flex items-center justify-between gap-2"><h2 className="font-semibold">{t("refinement.assets")}</h2>{onExtract&&<Button onClick={onExtract} data-folder-extract-assets>提取资产（当前 Agent）</Button>}</div>
         <p className="mb-4 text-sm text-muted-foreground">{t(assets.length ? "refinement.hint" : "refinement.empty")}</p>
         <div className="grid items-start gap-4 sm:grid-cols-2 xl:grid-cols-3">
             {assets.flatMap(asset => Object.entries(asset.looks).map(([lookId, value]) => {

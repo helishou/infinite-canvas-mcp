@@ -1,3 +1,4 @@
+import {FolderAuthoringTaskDialog,folderAuthoringTask,type FolderAuthoringScope} from "./folder-authoring-task";
 import { FolderAssets } from "./folder-assets";
 import { FolderExecutionPanel } from "../folder-project/execution-panel";
 import {StudioDirectingRules} from "./studio-directing-rules";
@@ -597,6 +598,13 @@ function DramaStudioInner() {
     const hydrated = useCanvasStore((state) => state.hydrated);
     const backendUrl = useBackendStore((state) => state.url);
     const folderSnapshot = source.kind === "folder" ? source.folder.snapshot : null;
+    const [folderAuthoring,setFolderAuthoring]=useState<{sessionId:string;task:ReturnType<typeof folderAuthoringTask>}|null>(null);
+    const openFolderAuthoring=(scope:FolderAuthoringScope)=>{
+        if(!folderSnapshot||source.folder.loading||source.folder.error||source.folder.conflict)return void message.warning("请先恢复并核对当前文件工程");
+        try{setFolderAuthoring({sessionId:folderSnapshot.sessionId,task:folderAuthoringTask(folderSnapshot,scope)});}
+        catch(error){message.error(error instanceof Error?error.message:String(error));}
+    };
+
     const folderQueueRead=useQuery({queryKey:["folder-studio-queue",backendUrl,folderSnapshot?.sessionId],enabled:!!folderSnapshot,
         queryFn:({signal})=>folderQueue(folderSnapshot!.sessionId,signal),refetchInterval:query=>query.state.data?.runs.some(r=>r.state==="running")||query.state.data?.tasks.some(t=>["running","queued","capturing"].includes(t.state))?2500:6000,refetchIntervalInBackground:false,retry:false});
     const folderQueueData=folderQueueRead.data??null;
@@ -2097,6 +2105,7 @@ function DramaStudioInner() {
 
     /** 与本集「小影/导演」讨论：复用本地导演 agent 面板，带上剧目与本集上下文。 */
     const discussWithDirector = () => {
+        if(source.kind==="folder"&&current)return openFolderAuthoring({action:"discuss",episodeId:current.id});
         if (!dramaId || !current) return void message.warning("请先选一集");
         const result = launchPlanningDirector(planningPrompt("script", {
             dramaId,
@@ -2120,6 +2129,7 @@ function DramaStudioInner() {
             shot.duration_seconds ? `时长：${shot.duration_seconds} 秒` : "",
             dialogues ? `台词：${dialogues}` : "",
         ].filter(Boolean).join("\n");
+        if(source.kind==="folder")return openFolderAuthoring({action:"discuss",episodeId:current.id,focus});
         const result = launchPlanningDirector(planningPrompt("script", {
             dramaId,
             name: currentFolder?.name || dramaId,
@@ -2898,7 +2908,7 @@ function DramaStudioInner() {
     const detailMoreMenu: MenuProps = {
         items: [
             { key: "adapt", icon: <Wand2 className="size-3.5" />, disabled: !current, label: <span title="切到剧本页改编本集剧本并生成分镜">分镜改编</span>, onClick: () => openWorkspace("story") },
-            { key: "split", icon: <Scissors className="size-3.5" />, disabled: !current, label: <span title="把本集分场剧本拆成结构化镜头并同步到画布">拆镜</span>, onClick: () => setSplitOpen(true) },
+            { key: "split", icon: <Scissors className="size-3.5" />, disabled: !current, label: <span title="把本集分场剧本拆成结构化镜头并同步到画布">拆镜</span>, onClick: () => source.kind==="folder"&&current?openFolderAuthoring({action:"adapt",episodeId:current.id}):setSplitOpen(true) },
             { key: "discuss", icon: <Sparkles className="size-3.5" />, disabled: !current, label: <span title="带上本集上下文打开导演对话，优化台词/动作/景别/运镜">导演讨论</span>, onClick: () => discussWithDirector() },
         ],
     };
@@ -3452,7 +3462,7 @@ function DramaStudioInner() {
                 {/* 右栏：详情 */}
                 <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：显示本集信息和制作工作区页签 */}
-                    {topTab === "制作" ? <div data-studio-episode-header className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4",activeStudioTab==="shots"&&"lg:flex-nowrap")}>
+                    {topTab === "制作" ? <div data-studio-episode-header className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4",activeStudioTab==="shots"&&"lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center")}>
                         <div className={cn("grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:gap-x-2",activeStudioTab==="shots"?"lg:flex-nowrap":"lg:flex-wrap")}>
                             <button type="button" data-studio-open-episodes aria-controls="studio-episodes" aria-expanded={episodeRailOpen}
                                 onClick={() => { setEpisodeRailOpen(true); setControlsOpen(false); }}
@@ -3488,7 +3498,7 @@ function DramaStudioInner() {
                                     <span className="shrink-0 text-[10px] text-muted-foreground lg:hidden 2xl:inline">回车保存 · Esc 取消</span>
                                 </span>
                             ) : (
-                                <h2 className="col-start-2 row-start-2 min-w-0 max-w-[46ch] truncate text-sm font-semibold lg:flex-auto" title={current?.title || undefined}>{current?.title || "—"}</h2>
+                                <h2 className="col-start-2 row-start-2 m-0 min-w-0 max-w-[46ch] truncate text-sm leading-5 font-semibold lg:flex-auto" title={current?.title || undefined}>{current?.title || "—"}</h2>
                             )}
                             {current && !renaming ? (
                                 <button
@@ -3512,7 +3522,7 @@ function DramaStudioInner() {
                             {activeStudioTab !== "shots" && <StudioEpisodeIssues key={current?.id} issues={currentIssues} />}
                         </div>
                         {/* 分集导航与段落工具分属两条已有的工作区域；桌面分集导航保持单行。 */}
-                        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:flex-nowrap lg:gap-1.5">
+                        <div className="ml-auto flex max-w-full shrink-0 self-center flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:flex-nowrap lg:gap-1.5">
                             <div className="flex max-w-full flex-wrap items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:flex-nowrap lg:p-1" aria-label="制作工作台">
                                 {WORKSPACE_TABS.map((tab) => {
                                     /* 影策 .drama-tab：高 30 / 左右内边距 16 / 图标 14 + 8 间距，整枚按钮可点；
@@ -3696,7 +3706,9 @@ function DramaStudioInner() {
                                     scriptProcessJob={scriptProcessJob}
                                     onOpenScriptProcess={openScriptProcess}
                                     onDiscussShot={discussShotWithDirector}
-                                    onRescript={() => void (async () => {
+                                    onRescript={() => {
+                                        if(source.kind==="folder")return openFolderAuthoring({action:"adapt",episodeId:current.id});
+                                        void (async () => {
                                         const rescriptId = current.id;
                                         if (currentScriptReview) { openWorkspace("story"); message.info(t("studioScriptReview.pollNotice")); return; }
                                         if (rescriptInFlight.current.has(rescriptId)) return;
@@ -3760,7 +3772,7 @@ function DramaStudioInner() {
                                         } catch (error) {
                                             if (activePipelineOwner.current === pipelineOwner) message.error(`改编失败：${(error as Error).message}`);
                                         } finally { rescriptInFlight.current.delete(rescriptId); markRescripting(rescriptId, false); }
-                                    })()}
+                                    })();}}
                                     rescripting={rescriptingIds.has(current.id) || (pipeline?.jobs || []).some(job => job.episodeId === current.id && job.stage === "script" && Boolean(job.manualRescriptId) && ["queued", "running"].includes(String(job.status)))}
                                     onCompose={(clips) => void (async () => {
                                         if (folderBlock()) return;
@@ -3831,7 +3843,8 @@ function DramaStudioInner() {
                                     generatingSegmentIds={generatingSegmentIds}
                                     onSwitchToScript={() => openWorkspace("story")}
                                     onOpenShotContinuity={shotId => openWorkspace("continuity", { kind: "shot", id: shotId })}
-                                    onWriteSegmentPrompt={(segmentId) => (async () => {
+                                    onFolderAuthorPrompt={source.kind==="folder"?(clipIds)=>openFolderAuthoring({action:"prompt",episodeId:current.id,clipIds}):undefined}
+                                    onWriteSegmentPrompt={source.kind==="folder"?undefined:(segmentId) => (async () => {
                                         // 写作技能真实注入：选中「提示词撰写」技能时取 SKILL.md 方法要点，
                                         // 与全剧画风一起传给段提示词撰写器（影策 prompts 阶段）。
                                         const skillRef = studioSettings.textSkills.prompt;
@@ -3876,7 +3889,7 @@ function DramaStudioInner() {
                             )}
                         </>
                     ) : topTab === "项目资产" && source.kind === "folder" ? (
-                        folderSnapshot && <FolderAssets key={folderSnapshot.sessionId} snapshot={folderSnapshot} />
+                        folderSnapshot && <FolderAssets key={folderSnapshot.sessionId} snapshot={folderSnapshot} onExtract={()=>openFolderAuthoring({action:"assets",...(current?{episodeId:current.id}:{})})} />
                     ) : topTab === "项目资产" ? (
                         <Suspense fallback={<TabChunkFallback />}><StudioAssetsTab
                             key={pipelineOwner}
@@ -3987,6 +4000,8 @@ function DramaStudioInner() {
 
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
+            <FolderAuthoringTaskDialog task={folderAuthoring?.sessionId===folderSnapshot?.sessionId?folderAuthoring?.task??null:null}
+                onClose={()=>setFolderAuthoring(null)} onRefresh={source.folder.refresh}/>
             {source.kind === "folder" ? (folderSnapshot && <FolderProductionPanel key={folderSnapshot.sessionId} snapshot={folderSnapshot}
                 blocked={!!source.folder.error||source.folder.loading||!!source.folder.conflict} queue={folderQueueData} queueError={folderQueueError} refresh={()=>folderQueueRead.refetch()} requestOpen={folderProductionOpen?.sessionId===folderSnapshot.sessionId?folderProductionOpen:null} onInspect={row=>openFolderTask(row.episodeId,row.clipId)}/>) : (
             <div className="studio-queue-bar relative shrink-0 border-t border-border bg-card" data-studio-queue-bar data-open={queueOpen} data-short={shortQueue}>

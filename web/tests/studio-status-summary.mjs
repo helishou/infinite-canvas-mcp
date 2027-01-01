@@ -132,7 +132,7 @@ try {
             });
             assert.ok(metrics.height<=52,"desktop episode header is one line: "+JSON.stringify(metrics));
             assert.ok(metrics.slots.every(r=>r.left>=metrics.left-1&&r.right<=metrics.right+1),"all controls remain inside header");
-            assert.ok(Math.max(...metrics.slots.map(r=>r.cy))-Math.min(...metrics.slots.map(r=>r.cy))<=3,"title and navigation are on one line");
+            assert.ok(Math.max(...metrics.slots.map(r=>r.cy))-Math.min(...metrics.slots.map(r=>r.cy))<=3,"title and navigation are on one line: "+JSON.stringify({width,...metrics}));
         }
         assert.equal(await page.locator("[data-studio-board-list] [data-studio-progress]").count(),0);
         assert.doesNotMatch(await board.innerText(),/14\/14|视频|已过期/);
