@@ -267,3 +267,54 @@ test("durable reviewed production exposes its whole batch before first per-Clip 
     assert.equal(bindings.length,1);assert.equal(mock.submits.length,1);
     assert.equal((orchestrator.status(f.read(),reviewed.planId) as any).rows.length,3);
 });
+
+test("same fixed native queue admits independent targets ahead, preserves exact dependencies and pause/restart",async t=>{
+    const f=fixture(t,8),mock=controlledExecutor();
+    const [{BackendDatabase},{createStores},{FolderProductionOrchestrator},{folderBatchKey}]=await Promise.all([
+        import("../db.js"),import("../stores/index.js"),import("./folder-orchestrator.js"),import("./folder-batch-journal.js")]);
+    const database=path.join(f.tmp,"lookahead.sqlite");
+    let db=new BackendDatabase(database),stores=createStores(db);f.onDatabaseClose(()=>db.close());
+    const proof={id:"v1:"+"d".repeat(64),routeHash,channelId:"fixture"};
+    const otherProof={...proof,id:"v1:"+"e".repeat(64)};
+    let capacity=3;
+    const admissions:Array<{clipId:string;queue?:string}>=[];
+    const service={...mock.service,
+        previewFrozen:async(p:Project,c:Choice)=>({...await mock.service.previewFrozen(p,c),localQueue:c.clipId==="clip-7"?otherProof:proof}),
+        preview:async(p:Project,c:Choice)=>({...await mock.service.preview(p,c),localQueue:c.clipId==="clip-7"?otherProof:proof}),
+        productionQueueCapacity:()=>capacity,
+        registerProductionBatch:async(_p:unknown,planId:string,targets:any[])=>new Map(targets.map(r=>[folderBatchKey(r.episodeId,r.clipId),{binding:{id:planId,key:folderBatchKey(r.episodeId,r.clipId)},registered:true}])),
+        run:async(p:Project,r:RunRequest,_gate:unknown,batch:any,_planId:string,queue?:string)=>{
+            const result=await mock.service.run(p,r);
+            if(!stores.tasks.get(result.attempt.taskId)){
+                admissions.push({clipId:r.clipId,queue});
+                stores.tasks.create(result.attempt.taskId,"canvas-video",{model:r.model,fixedLocalPromptQueue:queue,canvasBatch:batch.binding,workflowRevisionPin:{revision:workflowRevision}},{});
+                stores.tasks.update(result.attempt.taskId,{status:"running"});
+                stores.tasks.addEvent(result.attempt.taskId,"engine_submitted",{engineTaskId:"engine-"+r.clipId});
+            }
+            return result;
+        }
+    };
+    let orchestrator=new FolderProductionOrchestrator(stores,service as never);
+    const plan=await orchestrator.preview(f.read(),{targets:f.targets.slice(0,8),model:"fixture::fixed",size:"864x480",skipCurrentSelected:false});
+    const run:any=await orchestrator.start(f.read(),plan);
+    await orchestrator.tick(20);
+    // 1->2->3, 4->5; 6 is independent. 7 is a different workflow; 8 waits for a slot.
+    assert.deepEqual(mock.submits,["ep-a/clip-1","ep-a/clip-4","ep-a/clip-6"]);
+    assert.ok(admissions.every(x=>x.queue===proof.id));
+    assert.equal((orchestrator.status(f.read(),run.planId) as any).rows[1].state,"waiting-tailframe");
+    orchestrator.control(f.read(),run.planId,"pause");
+    await orchestrator.tick(20);assert.equal(mock.submits.length,3);
+    db.close();db=new BackendDatabase(database);stores=createStores(db);
+    orchestrator=new FolderProductionOrchestrator(stores,service as never);
+    orchestrator.control(f.read(),run.planId,"resume");
+    await orchestrator.tick(20);assert.equal(mock.submits.length,3,"original receipts consume queue capacity after restart");
+    // No fresh attempt when the original is already running; preserve the
+    // different queue and remaining dependency chain when cancelling.
+    orchestrator.control(f.read(),run.planId,"cancel");
+    await orchestrator.tick(20);
+    assert.equal(mock.submits.length,3);
+    const rows=(orchestrator.status(f.read(),run.planId) as any).rows;
+    assert.equal(rows[1].state,"cancelled");
+    assert.equal(rows[6].state,"cancelled");
+    assert.equal(new Set(admissions.map(a=>a.clipId)).size,3);
+});

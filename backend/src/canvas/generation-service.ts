@@ -83,7 +83,7 @@ export class CanvasGenerationService {
         expectedWorkflowRevisions?: WorkflowRevisionPins; workflowProductionTargets?: Readonly<Record<string, string>>; verifyReview?: () => void }) {
         // Batch attribution is an internal reviewed admission, never an arbitrary client claim.
         if(!options?.productionManaged){
-            const {canvasBatch:_batch,folderBatchJournal:_journal,...publicCommand}=command;
+            const {canvasBatch:_batch,folderBatchJournal:_journal,fixedLocalPromptQueue:_queue,...publicCommand}=command;
             command=publicCommand as CanvasGenerationCommand;
         }
         const key = command.idempotencyKey || command.clientTaskId;

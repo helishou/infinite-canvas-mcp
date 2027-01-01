@@ -45,6 +45,7 @@ export type EngineModelInfo = {
     driver?: string;
     dynamicRouting?: boolean;
     executionOnlyAllowed?: boolean;
+    fixedLocalPromptQueue?: string;
     fields: WorkflowField[];
     /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
     workflowRevision?: string;
@@ -105,6 +106,7 @@ export type EngineVideoRequest = {
     continuation?: { mode?: "video" | "latent" | "auto"; save_latent: boolean; source_task_id?: string; source_video?: string; source_sha256?: string; source_frames?: number };
     requestId?: string;
     canvasBatch?: {id:string;key:string};
+    fixedLocalPromptQueue?: string;
     prompt?: string;
     fields: Record<string, unknown>;
     images?: string[];
@@ -239,7 +241,7 @@ export class CanvasEngineClient {
     async modelInfo(name: string, videoPlan?: { referenceCount: number; executionOnly?: boolean; image?: boolean }): Promise<EngineModelInfo> {
         const body = await this.request<{
             id: string; title?: string; capability?: string; model_type?: string; driver?: string; routing_mode?: string; workflow_capability_provisional?: boolean; execution_only?: {allowed?: boolean;textCalls?: number}; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
-            video_size?: unknown; run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
+            video_size?: unknown; run_target?: string; fixed_local_prompt_queue?:unknown; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
         }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?${videoPlan.image ? "" : "video_workflow_plan=1&"}reference_count=${videoPlan.referenceCount}${videoPlan.executionOnly ? "&executionOnly=1" : ""}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
         if (!body || typeof body.id !== "string" || !body.id.trim()
@@ -251,6 +253,7 @@ export class CanvasEngineClient {
         return {
             id: body.id,
             ...(executionOnlyAllowed ? {executionOnlyAllowed} : {}),
+            ...(executionOnlyAllowed&&typeof body.fixed_local_prompt_queue==="string"&&/^v1:[a-f0-9]{64}$/.test(body.fixed_local_prompt_queue)?{fixedLocalPromptQueue:body.fixed_local_prompt_queue}:{}),
             title: body.title,
             ...(typeof (body.capability ?? body.model_type) === "string" ? { capability: body.capability ?? body.model_type } : {}),
             fields: body.fields ?? [],
@@ -318,7 +321,8 @@ export class CanvasEngineClient {
         const body = await this.request<{ id?: string; workflow_revision?: string; execution_route?: Record<string, unknown> }>(request.continuation ? (expected ? "/v1/videos/pinned-continuation" : "/v1/videos/continuation") : expected ? "/v1/videos/pinned" : "/v1/videos", {
             method: "POST", redirect: "error",
             ...(request.requestId ? { headers: { "x-canvas-video-request-id": request.requestId,
-                ...(request.canvasBatch ? {"x-canvas-batch-id":request.canvasBatch.id,"x-canvas-batch-segment":request.canvasBatch.key,"x-comfyui2api-local-engine":"1"} : {}) } } : {}),
+                ...(request.canvasBatch ? {"x-canvas-batch-id":request.canvasBatch.id,"x-canvas-batch-segment":request.canvasBatch.key,"x-comfyui2api-local-engine":"1"} : {}),
+                ...(request.fixedLocalPromptQueue?{"x-canvas-fixed-local-queue":request.fixedLocalPromptQueue}:{}) } } : {}),
             body: JSON.stringify({
                 model: request.model,
                 ...(request.executionOnly === true ? { executionOnly: true } : {}),

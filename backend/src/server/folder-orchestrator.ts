@@ -10,7 +10,8 @@ import {folderBatchKey,type FolderBatchEntry} from "./folder-batch-journal.js";
 import type {FolderExecutionService} from "./folder-execution-service.js";
 
 const sha=z.string().regex(/^[a-f0-9]{64}$/);
-const fixedPin=z.object({workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),routeHash:sha,advisories:z.array(z.object({code:z.string(),message:z.string()}).strict()).optional()}).strict();
+const queueProof=z.object({id:z.string().regex(/^v1:[a-f0-9]{64}$/),routeHash:sha,channelId:z.string().min(1)}).strict();
+const fixedPin=z.object({localQueue:queueProof.optional(),workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),routeHash:sha,advisories:z.array(z.object({code:z.string(),message:z.string()}).strict()).optional()}).strict();
 const blockedPin=z.object({blocked:z.string().min(1)}).strict();
 export const folderProductionPreviewInput=folderProductionPlanRequestSchema;
 const reviewedBody=z.object({version:z.literal(1),reviewId:z.string().uuid(),scope:sha,plan:folderProductionPlanSchema,pins:z.array(z.union([fixedPin,blockedPin,z.null()]))}).strict();
@@ -21,7 +22,7 @@ type RowState="pending"|"waiting-tailframe"|"submitting"|"running"|"capturing"|"
 type RunState="running"|"paused"|"cancelled"|"finished";
 type StoredRun=NonNullable<ReturnType<Stores["tasks"]["folderProductionRun"]>>;
 type StoredTarget=StoredRun["targets"][number];
-export type FolderProductionExecutor=Pick<FolderExecutionService,"scope"|"previewFrozen"|"preview"|"run"|"history"|"settleCaptureIntents"|"reclaim"|"verifySelectedForProduction">&Partial<Pick<FolderExecutionService,"defaultModel"|"registerProductionBatch">>;
+export type FolderProductionExecutor=Pick<FolderExecutionService,"scope"|"previewFrozen"|"preview"|"run"|"history"|"settleCaptureIntents"|"reclaim"|"verifySelectedForProduction">&Partial<Pick<FolderExecutionService,"defaultModel"|"registerProductionBatch"|"productionQueueCapacity">>;
 const terminal=new Set(["completed","skipped","blocked","failed","cancelled"]);
 const errorText=(error:unknown)=>error instanceof Error?error.message:String(error);
 const locator=(t:{episodeId:string;clipId:string})=>t.episodeId+"/"+t.clipId;
@@ -82,7 +83,7 @@ export class FolderProductionOrchestrator {
             try{this.assertNoUnresolvedAttempt(p,target);const live=await this.execution.previewFrozen(p,choice(target));
             if(folderExecutionHash(live.input.clip)!==target.creativeInputHash||live.selectionVersion!==target.selectionVersion)
                 throw Error("Production target changed during preview: "+locator(target));
-            const pin=fixedPin.parse({workflowRevision:live.input.workflowRevision,routeHash:live.input.routeHash,...(live.ruleAudit?.length?{advisories:live.ruleAudit.filter(f=>f.severity!=="error").map(({code,message})=>({code,message}))}:{})});
+            const pin=fixedPin.parse({workflowRevision:live.input.workflowRevision,routeHash:live.input.routeHash,...(live.localQueue?{localQueue:live.localQueue}:{}),...(live.ruleAudit?.length?{advisories:live.ruleAudit.filter(f=>f.severity!=="error").map(({code,message})=>({code,message}))}:{})});
             if(target.disposition==="skip")this.execution.verifySelectedForProduction(p,choice(target),pin);
             pins.push(pin);
             }catch(error){pins.push({blocked:errorText(error)});}
@@ -104,7 +105,7 @@ export class FolderProductionOrchestrator {
             if(!pin||"blocked" in pin)continue;
             try{this.assertNoUnresolvedAttempt(p,target);}catch(error){blocked.set(i,errorText(error));continue;}
             const current=await this.execution.previewFrozen(p,choice(target));
-            if(current.input.workflowRevision!==pin.workflowRevision||current.input.routeHash!==pin.routeHash)throw Error("Reviewed production workflow changed: "+locator(target));
+            if(current.input.workflowRevision!==pin.workflowRevision||current.input.routeHash!==pin.routeHash||pin.localQueue&&current.localQueue?.id!==pin.localQueue.id)throw Error("Reviewed production workflow changed: "+locator(target));
             if(target.disposition==="skip")this.execution.verifySelectedForProduction(p,choice(target),pin);
         }
         withFolderLock(p.root,"production:"+reviewed.planId,()=>{
@@ -238,6 +239,12 @@ export class FolderProductionOrchestrator {
             const i=reviewed.plan.targets.findIndex(t=>locator(t)===locator(target.predecessor!));
             if(live.input.tailFrame?.sourceTakeId!==run.targets[i].attemptId)throw Error("First frame is not this run's predecessor");
         }else if(target.predecessor?.mode==="selected"&&live.input.tailFrame?.sourceTakeId!==target.predecessor.takeId)throw Error("First frame is not reviewed predecessor");
+        const batch=this.batchBindings.get(run.planId)?.entries.get(folderBatchKey(target.episodeId,target.clipId));
+        // A queued target may only use the reviewed local lane after confirming
+        // its present admission and route. Older plans retain serial dispatch.
+        const queue=pin.localQueue&&live.localQueue?.id===pin.localQueue.id&&live.localQueue.routeHash===pin.routeHash&&batch?.registered
+            ?pin.localQueue.id:undefined;
+        if(this.activeTargets(run).some(r=>r.ordinal!==row.ordinal)&&(!queue||!this.canQueue(run,row,reviewed)))return;
         if(row.expectedHash&&row.expectedHash!==live.inputHash)throw Error("Original reserved attempt input changed");
         // Persist the exact request hash before admission. The callback is
         // invoked under the service's authoring lock immediately before its
@@ -246,10 +253,9 @@ export class FolderProductionOrchestrator {
         const gate=()=>{
             if(this.stopping||this.stores.tasks.folderProductionRun(run.planId)?.state!=="running")throw Error("Production paused, cancelled or Backend stopping before admission");
         };
-        const batch=this.batchBindings.get(run.planId)?.entries.get(folderBatchKey(target.episodeId,target.clipId));
         const request={...choice(target),attemptId:row.attemptId,expectedHash:live.inputHash,selectIfUnchanged:{selectionVersion:target.selectionVersion}};
         try{
-            const result=await this.execution.run(p,request,gate,batch,run.planId);
+            const result=await this.execution.run(p,request,gate,batch,run.planId,queue);
             this.stores.tasks.updateFolderProductionTarget(run.planId,row.ordinal,"submitting",{state:"running",taskId:result.attempt!.taskId});
         }catch(error){
             // Keep submitting/receipt unresolved across restart; a later tick
@@ -272,6 +278,27 @@ export class FolderProductionOrchestrator {
             }
         }
     }
+    private activeTargets(run:StoredRun){
+        return run.targets.filter(r=>["running","capturing","submitting"].includes(r.state));
+    }
+    private canQueue(run:StoredRun,row:StoredTarget,reviewed:ReviewedFolderProductionPlan){
+        const active=this.activeTargets(run).filter(r=>r.ordinal!==row.ordinal);
+        if(!active.length)return true;
+        const pin=reviewed.pins[row.ordinal];
+        if(!pin||"blocked" in pin||!pin.localQueue||!this.execution.productionQueueCapacity)return false;
+        const queue=pin.localQueue,target=reviewed.plan.targets[row.ordinal];
+        const entry=this.batchBindings.get(run.planId)?.entries.get(folderBatchKey(target.episodeId,target.clipId));
+        if(!entry?.registered||active.length>=this.execution.productionQueueCapacity(queue.channelId))return false;
+        // Do not switch workflow, engine or channel while its original tasks
+        // are unconfirmed. Only exact, same-lane admissions can fill the queue.
+        return active.every(r=>{
+            const other=reviewed.pins[r.ordinal],task=r.taskId&&this.stores.tasks.get(r.taskId);
+            return other&&!("blocked" in other)&&other.localQueue?.id===queue.id&&other.localQueue.routeHash===queue.routeHash&&other.localQueue.channelId===queue.channelId
+                &&task&&task.id===taskOf(run.scope,r.attemptId)&&task.kind==="canvas-video"
+                &&task.input.fixedLocalPromptQueue===queue.id&&task.input.canvasBatch&&task.input.workflowRevisionPin
+                &&(task.status==="succeeded"||this.stores.tasks.events(task.id).some(e=>e.type==="engine_submitted"&&typeof e.payload.engineTaskId==="string"));
+        });
+    }
     async tick(limit=20){
         if(this.busy||this.stopping)return;
         this.busy=true;
@@ -286,8 +313,8 @@ export class FolderProductionOrchestrator {
                     this.stores.tasks.finishFolderProductionRun(id);continue;
                 }
                 if(run.state==="running")await this.ensureBatch(p,reviewed);
-                // Observe existing targets first. Unknown/failed tasks do not
-                // stop unrelated targets, but we hold a single active GPU job.
+                // Observe existing targets first. Only a proven same-workflow local
+                // prompt queue can admit independent work ahead of completion.
                 for(const row of run.targets.filter(r=>["running","capturing","reconciling","submitting"].includes(r.state)).slice(0,limit)){
                     try{if(await this.observe(run,row,p,reviewed))continue;
                         if(run.state==="cancelled"){
@@ -301,19 +328,25 @@ export class FolderProductionOrchestrator {
                 const current=this.stores.tasks.folderProductionRun(id);if(!current)continue;
                 const elsewhereActive=this.stores.tasks.listFolderProductionRuns().some(other=>other!==id&&
                     this.stores.tasks.folderProductionRun(other)?.targets.some(r=>["running","submitting","capturing"].includes(r.state)));
-                if(current.state==="running"&&!elsewhereActive&&!current.targets.some(r=>["running","capturing","submitting"].includes(r.state))){
-                    let processed=0;
+                if(current.state==="running"&&!elsewhereActive){
+                    let processed=0,latest=current;
+                    const hasQueueProof=reviewed.pins.some(pin=>pin&&!("blocked" in pin)&&pin.localQueue);
+                    if(this.activeTargets(current).length&&!hasQueueProof)continue;
                     for(const row of current.targets.filter(r=>["pending","waiting-tailframe"].includes(r.state))){
+                        if(latest.state!=="running")break;
+                        if(!this.canQueue(latest,row,reviewed))continue;
                         if(processed>=limit)break;
                         const pred=reviewed.plan.targets[row.ordinal].predecessor;
                         if(pred?.mode==="planned"){
-                            const parent=current.targets[reviewed.plan.targets.findIndex(t=>locator(t)===locator(pred))];
+                            const parent=latest.targets[reviewed.plan.targets.findIndex(t=>locator(t)===locator(pred))];
                             if(parent&&!terminal.has(parent.state))continue;
                         }
                         processed++;
-                        try{await this.step(current,row,p,reviewed);}catch(error){this.update(current,row,"blocked",errorText(error));}
-                        const after=this.stores.tasks.folderProductionRun(id);
-                        if(after?.targets.some(r=>["running","capturing","submitting"].includes(r.state)))break;
+                        // A captured predecessor can alter file selection during a prior iteration;
+                        // fresh reads are authoritative before every new admission.
+                        try{await this.step(latest,row,p,reviewed);}catch(error){this.update(latest,row,"blocked",errorText(error));}
+                        const refreshed=this.stores.tasks.folderProductionRun(id);if(!refreshed)break;latest=refreshed;
+                        if(!hasQueueProof&&this.activeTargets(latest).length)break;
                     }
                 }
                 this.stores.tasks.finishFolderProductionRun(id);

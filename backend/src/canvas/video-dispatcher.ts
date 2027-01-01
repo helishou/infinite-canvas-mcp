@@ -82,6 +82,7 @@ export type CanvasVideoGenerationInput = {
     /** Optional backend-owned plan pin; never substitute a newly discovered revision. */
     workflowRevisionPin?: WorkflowRevisionPin;
     canvasBatch?: import("./engine-batch-journal.js").EngineBatchBinding;
+    fixedLocalPromptQueue?:string;
     folderBatchJournal?: {binding:import("./engine-batch-journal.js").EngineBatchBinding;planId:string};
     continuation?: { saveLatent: boolean; source?: { storageKey?: string; url: string; taskId?: string } };
     size?: string;
@@ -874,6 +875,8 @@ export class CanvasVideoDispatcher {
             }
             throw error;
         }
+        if(plan.input.fixedLocalPromptQueue && (!plan.input.executionOnly||!pin||!plan.input.canvasBatch||info.fixedLocalPromptQueue!==plan.input.fixedLocalPromptQueue))
+            throw workflowRevisionChanged("固定本机队列已变化");
         const dynamic = info.dynamicRouting === true;
         if (dynamic && plan.input.executionOnly) throw new Error("EXECUTION_ONLY_LLM_ROUTE_REQUIRED: 请选择固定工作流");
         if (dynamic && pin) throw workflowRevisionChanged("动态模型必须根据真实素材分析，不能固定工作流版本");
@@ -1089,6 +1092,7 @@ export class CanvasVideoDispatcher {
                 created = await engine.createVideo({
                     model: workflowName, requestId,
                     ...(plan.input.canvasBatch ? {canvasBatch:plan.input.canvasBatch}:{}),
+                    ...(plan.input.fixedLocalPromptQueue ? {fixedLocalPromptQueue:plan.input.fixedLocalPromptQueue}:{}),
                     ...(plan.input.executionOnly ? { executionOnly: true } : {}),
                     ...(expected ? { expectedWorkflowRevision: expected } : {}),
                     prompt: plan.input.prompt,

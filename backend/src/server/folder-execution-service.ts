@@ -9,6 +9,7 @@ import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import type { RuntimeTask } from "../db.js";
 import {h3Defaults,H3_DEFAULT_SELECTED_VIDEO_MODEL} from "../canvas/h3-run-input.js";
 import { registerFolderBatch,folderBatchKey,reportFolderCapture,type FolderBatchEntry,type FolderBatchTarget } from "./folder-batch-journal.js";
+import { resolveChannelLimit } from "../canvas/channel-concurrency.js";
 import { CanvasEngineClient } from "../canvas/engine-client.js";
 import { resolveVideoEngineTarget, normalizeWorkflowEngineUrl } from "../canvas/workflow-revision-pin.js";
 import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScript } from "../canvas/model-workflow.js";
@@ -190,7 +191,9 @@ export class FolderExecutionService {
         const tail=wantsTail&&resolveTail?await this.prepareTail(project,request.episodeId,request.clipId):undefined;
         const input=folderExecutionInputSchema.parse({clip,model:request.model,size:request.size,workflowRevision:info.workflowRevision,engineModel:target.model,channelId:target.channelId,routeHash,...(tail?{tailFrame:tail.proof}:{})});
         if(tail)this.assertTailBasis(fresh(project),input);
-        return {input,inputHash:folderExecutionHash(input),selectionVersion:folderSelectionVersion(project,request.episodeId,request.clipId),ruleAudit:targetFindings};
+        const localQueue=info.fixedLocalPromptQueue&&info.runTarget==="local"&&/^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/v1)?\/?$/.test(target.baseUrl)
+            ?{id:info.fixedLocalPromptQueue,routeHash,channelId:target.channelId}:undefined;
+        return {input,inputHash:folderExecutionHash(input),...(localQueue?{localQueue}:{}),selectionVersion:folderSelectionVersion(project,request.episodeId,request.clipId),ruleAudit:targetFindings};
     }
     verifySelectedForProduction(project:FolderProject,request:z.infer<typeof choice>,pin:{workflowRevision:string;routeHash:string}){
         const selection=project.episodes[request.episodeId]?.selections[request.clipId];
@@ -222,6 +225,11 @@ export class FolderExecutionService {
         }
         const body={version:1 as const,projectId:p.project.id,scope:this.scopeOf(p),requests};
         return {rows,plan:requests.length?{...body,planId:folderExecutionHash(body)}:null,mediaSubmitted:false};
+    }
+    productionQueueCapacity(channelId:string){
+        const config=this.stores.settings.get("ai.config");
+        const configured=resolveChannelLimit(config,channelId),global=resolveChannelLimit(config,undefined);
+        return Math.min(3,configured||3,global||3);
     }
     registerProductionBatch(project:FolderProject,planId:string,targets:FolderBatchTarget[]){
         return registerFolderBatch(this.stores,project,planId,targets);
@@ -305,7 +313,7 @@ export class FolderExecutionService {
                 return {...t,available,verified:verified&&available,selected,inputOutdated:attempt?current===undefined||current!==folderExecutionHash(attempt.input.clip)||(attempt.useSavedModel||folderSavedVideoModel(project,episodeId,clipId)!==undefined)&&this.savedModel(project,episodeId,clipId)!==attempt.input.model||!this.tailBasisCurrent(project,attempt.input):t.refinement?current===undefined||folderExecutionHash([current,this.savedModel(project,episodeId,clipId)])!==t.refinement.seedHash:t.legacy?.inputOutdated===true?true:t.legacy?.folderBasis&&current!==t.legacy.folderBasis?true:t.legacy?.inputOutdated??null};
             })};
     }
-    async run(project:FolderProject,request:z.infer<typeof folderRunInput>,beforeAdmission?:()=>void,batch?:FolderBatchEntry,batchPlanId?:string){
+    async run(project:FolderProject,request:z.infer<typeof folderRunInput>,beforeAdmission?:()=>void,batch?:FolderBatchEntry,batchPlanId?:string,queueId?:string){
         // The exact journal entry exists before task admission. Same operation
         // id after dropped HTTP response observes the original receipt only.
         const scope=this.scopeOf(project),taskId=taskIdOf(scope,request.attemptId);
@@ -324,6 +332,7 @@ export class FolderExecutionService {
         if(this.stores.tasks.getTombstone(taskId))throw Error("Original task history was pruned; do not resubmit");
         const plan=await this.preview(p,request);
         if(plan.inputHash!==request.expectedHash)throw new FolderEditConflict(["Clip input or workflow"]);
+        if(queueId&&(!batch?.registered||plan.localQueue?.id!==queueId))throw new FolderEditConflict(["Fixed local prompt queue changed"]);
         request={...request,size:plan.input.size};
         // Resolve and archive external media outside the short authoring lock.
         // The frozen authoring and actual reference bytes are checked again
@@ -365,6 +374,8 @@ export class FolderExecutionService {
             if(request.selectIfUnchanged&&folderSelectionVersion(p,request.episodeId,request.clipId)!==request.selectIfUnchanged.selectionVersion)throw new FolderEditConflict(["Clip selection changed since preview"]);
             const attempt:FolderAttempt=existing??{version:1,kind:"attempt",id:request.attemptId,projectId:p.project.id,scope,taskId,createdAt:new Date().toISOString(),input:plan.input,inputHash:plan.inputHash,...(request.useSavedModel?{useSavedModel:true as const}:{}),...(request.selectIfUnchanged?{selectIfUnchanged:request.selectIfUnchanged}:{})};
             const target=this.target(request.model).target;
+            if(queueId&&(!batch?.registered||batch.model!==target.model||batch.base!==target.baseUrl.replace(/\/+$/,"").replace(/\/v1$/i,"")))
+                throw new FolderEditConflict(["Fixed local queue admission route changed"]);
             // Only attempts which were reserved before writing their immutable
             // journal can later establish non-admission. A pre-upgrade journal
             // without a receipt may resume unchanged but cannot be closed by absence.
@@ -383,7 +394,7 @@ export class FolderExecutionService {
         const result=await this.generation.start({mode:"video",executionOnly:true,model:request.model,prompt:plan.input.clip.compiledPrompt,references:refs,
             seconds:String(plan.input.clip.seconds),sourceClipTiming:true,size:request.size,workflowRevisionPin:{model:request.model,baseUrl:normalizeWorkflowEngineUrl(target.baseUrl),engineModel:target.model,revision:plan.input.workflowRevision},
             ...(batch&&batchPlanId&&batch.model===target.model&&batch.base===target.baseUrl.replace(/\/+$/,"").replace(/\/v1$/i,"")
-                ?{folderBatchJournal:{binding:batch.binding,planId:batchPlanId},...(batch.registered?{canvasBatch:batch.binding}:{})}:{}),
+                ?{folderBatchJournal:{binding:batch.binding,planId:batchPlanId},...(batch.registered?{canvasBatch:batch.binding,...(queueId?{fixedLocalPromptQueue:queueId}:{})}:{})}:{}),
             folderExecution:{scope,attemptId:attempt.id,inputHash:attempt.inputHash,...(attempt.input.tailFrame?{requiredFirstFrameSha256:attempt.input.tailFrame.artifactSha256}:{})},idempotencyKey:taskId,clientTaskId:taskId},{productionManaged:true});
         if(result.taskId!==taskId||!this.ownedTask(p,attempt))throw Error("Executor returned a different task; check original receipt");
         return {attempt,...this.status(p,attempt)};
