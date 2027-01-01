@@ -2748,6 +2748,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     };
     const speechProject = useStudioProjectSource();
     const refinementHost = useWorkbenchCanvas();
+    const [refinementReviewTarget,setRefinementReviewTarget]=useState<string|null>(null);
     const speechEpisode = speechProject.kind === "folder" ? speechProject.folder.snapshot?.episodes[ep.id] : undefined;
     const speechCounts = useMemo(() => {
         const counts = new Map<string, number>();
@@ -2894,6 +2895,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     const versionsLoaderRef = useRef(onListSegmentVersions);
     versionsLoaderRef.current = onListSegmentVersions;
     const editingSegmentId = editingCard?.id;
+    useEffect(()=>{setRefinementReviewTarget(null);},[ep.id,editingSegmentId]);
     const studioClient = useQueryClient();
     const backendUrl = useBackendStore(state => state.url);
     const promptDraftOwner = JSON.stringify([backendUrl, dramaId, ep.id, ep.canvasId]);
@@ -5180,10 +5182,11 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
             {/* 影策段编辑弹窗：镜头 / 提示词 / 参考图 / 生成入口（真实读写，数据均来自本段制作稿与画布） */}
             {/* 编辑器内 Esc 明确放弃正文草稿；关闭弹窗保留未保存内容。 */}
             <Modal
-                open={editIdx !== null && !(speechProject.kind === "folder" && refinementHost?.visible)}
+                open={editIdx !== null && !(speechProject.kind === "folder" && (refinementHost?.visible||refinementReviewTarget===JSON.stringify([ep.id,editingSegmentId])))}
                 // destroyOnHidden：关闭即卸载整棵弹窗子树并清 src，杜绝原生 <video> 在隐藏弹窗里继续播放/出声。
                 // 副作用是每次重开重挂（提示词编辑器重挂载）——开段已走 openPromptSegment 同步基线，可接受。
                 destroyOnHidden={speechProject.kind !== "folder"}
+                focusTriggerAfterClose={speechProject.kind !== "folder" || (!refinementHost?.visible && !refinementReviewTarget)}
                 onCancel={() => guardPromptDiscard(() => setEditorTarget(null))}
                 keyboard={!promptDirty}
                 width="calc(100vw - 32px)"
@@ -5210,7 +5213,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                         </span>
                         {/* 影策 segment-dialog 头部动作：精修镜头下拉 + 上一段/下一段，和关闭按钮同一行。 */}
                         <span className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                            {speechProject.kind === "folder" && editingSegmentId ? <FolderClipRefinement key={JSON.stringify([ep.id,editingSegmentId])} episodeId={ep.id} clipId={editingSegmentId} disabled={!draftReady||savingPrompt||promptDirty||!!promptConflict||speechProject.folder.loading||!!speechProject.folder.error||!!speechProject.folder.conflict} onAdopted={()=>{setVersionReload(n=>n+1);onChanged?.();}}/> : <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
+                            {speechProject.kind === "folder" && editingSegmentId ? <FolderClipRefinement key={JSON.stringify([ep.id,editingSegmentId])} episodeId={ep.id} clipId={editingSegmentId} onReviewOpenChange={open=>setRefinementReviewTarget(open?JSON.stringify([ep.id,editingSegmentId]):null)} disabled={!draftReady||savingPrompt||promptDirty||!!promptConflict||speechProject.folder.loading||!!speechProject.folder.error||!!speechProject.folder.conflict} onAdopted={()=>{setVersionReload(n=>n+1);onChanged?.();}}/> : <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
                                 style={{ fontSize: 13 }} className="flex h-[34px] items-center gap-[6px] rounded-[8px] border border-border px-2 text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-seg-refine>
                                 <Wand2 className="size-4" /> 精修镜头
                             </button>}

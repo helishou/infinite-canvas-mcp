@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { defaultStudioSelection } from "./studio-query-navigation";
+import { defaultStudioSelection, studioWorkspaceSelection } from "./studio-query-navigation";
 
 const params = (data: string) => new URLSearchParams(data);
 test("initial defaults fill only missing selections without erasing the active tab or workspace", () => {
@@ -19,4 +19,13 @@ test("an owner change invalidates the old episode and target; a stale read canno
 test("missing owner can be resolved without changing a selected view, and no results is a no-op", () => {
     assert.equal(defaultStudioSelection(params("studioTab=inbox"),null,null),null);
     assert.deepEqual(Object.fromEntries(defaultStudioSelection(params("studioTab=inbox"),null,"D")!),{studioTab:"inbox",dramaId:"D"});
+});
+
+test("rapid episode switch followed by workspace navigation retains newest episode and clears stale shot",()=>{
+    const latest=params("dramaId=D&episodeId=ep0&workspace=shots&studioFilter=outdated&theme=dark");
+    const next=studioWorkspaceSelection(latest,"D","ep2","story",{kind:"shot",id:"old"});
+    assert.deepEqual(Object.fromEntries(next!),{dramaId:"D",episodeId:"ep0",workspace:"story",theme:"dark"});
+    assert.equal(studioWorkspaceSelection(params("dramaId=other&episodeId=ep0"),"D","ep2","story"),null);
+    const same=studioWorkspaceSelection(latest,"D","ep0","shots",{kind:"shot",id:"new"});
+    assert.equal(same?.get("target"),"shot:new");
 });

@@ -104,9 +104,13 @@ export async function checkClipRefinement(page:Page,web:string,root:string,store
  await page.getByTestId("workspace-view-production").click();await host.waitFor({state:"hidden"});
  const listing=await candidates;assert.ok(listing.ok(),await listing.text());assert.equal((await listing.json()).candidates.length,1);
  const modal=page.getByRole("dialog",{name:"片段精修候选"});
+ await modal.waitFor();
+ await editor.waitFor({state:"hidden"});
  await modal.getByRole("button",{name:"仅采用此视频"}).click();noFormalChange();
- const adopt=receipt("adopt");await modal.getByRole("button",{name:"确认采用",exact:true}).click();
- const adoption=await adopt;assert.ok(adoption.ok(),await adoption.text());const adopted=await adoption.json();
+ const confirmation=modal.getByRole("button",{name:"确认采用",exact:true});
+ const adoption=await Promise.all([receipt("adopt"),confirmation.click()]).then(([response])=>response).catch(async error=>{
+     throw new Error("Clip adoption did not submit: "+JSON.stringify({calls,visible:await modal.isVisible(),text:await modal.innerText().catch(()=>null),enabled:await confirmation.isEnabled().catch(()=>false)}),{cause:error});
+ });assert.ok(adoption.ok(),await adoption.text());const adopted=await adoption.json();
  const picked=JSON.parse(fs.readFileSync(selectionFile,"utf8")).c1;
  assert.equal(picked.takeId,adopted.take.id);assert.deepEqual(fs.readFileSync(path.join(root,picked.file)),video);
  assert.equal(fs.readFileSync(promptFile,"utf8"),prompt);assert.equal(fs.readFileSync(sceneFile,"utf8"),scene);
@@ -131,6 +135,7 @@ export async function checkClipRefinement(page:Page,web:string,root:string,store
  assert.ok(old);assert.equal(history.takes.length,2);assert.deepEqual(fs.readFileSync(path.join(root,old.file)),previousBytes);
  await modal.getByRole("button",{name:"关闭",exact:true}).last().click();
  await modal.waitFor({state:"hidden"});
+ await editor.waitFor({state:"visible"});
  await editor.locator('[data-studio-editor-tab="prompt"]').click();
  await page.waitForFunction(()=>{const field=document.querySelector("[data-studio-seg-prompt-input]");return field&&(field instanceof HTMLTextAreaElement?field.value:field.textContent)?.includes("Reviewed alternate prompt");});
  await editor.locator("[data-studio-history-toggle]").click();

@@ -18,6 +18,21 @@ export function defaultStudioSelection(current: URLSearchParams, renderedDramaId
     return next;
 }
 
+/** Workspace navigation preserves the newest URL episode even while its
+ * data is loading and the header still renders a fallback episode. */
+export function studioWorkspaceSelection(current:URLSearchParams,dramaId:string,renderedEpisodeId:string,workspace:string,focus?:{kind:"shot";id:string}){
+    if(current.get("dramaId")&&current.get("dramaId")!==dramaId)return null;
+    const params=studioNavigationParams(current);
+    params.delete("studioTab");params.delete("studioSection");
+    params.set("dramaId",dramaId);
+    const episodeId=current.get("episodeId")||renderedEpisodeId;
+    params.set("episodeId",episodeId);
+    params.set("workspace",workspace);
+    // A stale detail's shot must never be carried into the newly selected episode.
+    if(focus&&episodeId===renderedEpisodeId)params.set("target",focus.kind+":"+focus.id);
+    return params;
+}
+
 type QueryChange = (current: URLSearchParams) => URLSearchParams | null;
 
 /** React Router's functional setSearchParams does not queue multiple calls made

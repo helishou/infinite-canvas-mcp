@@ -115,7 +115,7 @@ import { studioDirectorAsset, studioNavigationParams } from "./studio-director-a
 import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
 import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, type FolderCatalogEntry } from "@/services/folder-project-api";
-import { defaultStudioSelection, useStudioQueryNavigation } from "./studio-query-navigation";
+import { defaultStudioSelection, studioWorkspaceSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { describeStudioOriginalTask, isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
@@ -1971,15 +1971,7 @@ function DramaStudioInner() {
     const openWorkspace = (next: DirectorWorkspace, focus?: { kind: "shot"; id: string }) => {
         if (!dramaId) return void message.warning("请先选择剧目");
         if (!current) return void message.warning("请先选一集");
-        updateQuery(latest => {
-            const params = studioNavigationParams(latest);
-            params.delete("studioTab"); params.delete("studioSection");
-            params.set("dramaId", dramaId);
-            params.set("episodeId", current.id);
-            params.set("workspace", next);
-            if (focus) params.set("target", focus.kind + ":" + focus.id);
-            return params;
-        });
+        updateQuery(latest => studioWorkspaceSelection(latest,dramaId,current.id,next,focus));
     };
 
     /** 从待处理卡片跳到某集的指定 workspace（制作=story，审阅=shots）。 */

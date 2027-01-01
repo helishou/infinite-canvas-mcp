@@ -101,7 +101,9 @@ export async function checkSchedulerSummary(page, origin, theme) {
     // The only changed-input filter on the storyboard is its own list toolbar.
     // Other workspaces keep the shortcut so users can jump directly to that list.
     await page.locator('[data-studio-workspace="story"]').click();
-    await page.waitForURL(url=>url.searchParams.get("episodeId")==="ep0"&&url.searchParams.get("workspace")==="story");
+    try{
+        await page.waitForURL(url=>url.searchParams.get("episodeId")==="ep0"&&url.searchParams.get("workspace")==="story");
+    }catch(error){throw new Error("Workspace command lost: "+JSON.stringify({url:page.url(),header:await page.locator("[data-studio-episode-header]").innerText().catch(()=>null)}),{cause:error});}
     await page.locator('[data-studio-workspace="story"][aria-pressed="true"]').waitFor();
     const changed=page.locator("[data-studio-episode-header]").getByRole("button",{name:"查看 1 段输入变化"});
     await page.locator('[data-studio-episode-header] h2').getByText("第1集",{exact:true}).waitFor();
