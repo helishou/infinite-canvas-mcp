@@ -4808,7 +4808,7 @@ function ShotsPanel({ ep, issues, shotToolbarHost, production, reviewReadiness, 
                                     aria-label={c.inputLocked ? `解锁第 ${c.index + 1} 段输入` : `锁定第 ${c.index + 1} 段输入`}
                                     onClick={(e) => { e.stopPropagation(); setActive(c.id); void handleSetSegmentFlags(c.inputLocked ? "unlock" : "lock", [c.id]); }}
                                     className={cn("grid size-6 shrink-0 place-items-center rounded transition",
-                                        c.inputLocked ? "text-amber-600 hover:bg-amber-500/10 dark:text-amber-400" : "text-muted-foreground/45 hover:bg-foreground/5 hover:text-foreground")}
+                                        c.inputLocked ? "bg-amber-500/15 text-amber-600 ring-1 ring-inset ring-amber-500/45 hover:bg-amber-500/25 dark:bg-amber-400/15 dark:text-amber-300 dark:ring-amber-400/40 dark:hover:bg-amber-400/25" : "text-muted-foreground/45 hover:bg-foreground/5 hover:text-foreground")}
                                     data-studio-segment-lock={c.inputLocked ? "1" : "0"}>
                                     {flagBusy === "lock" || flagBusy === "unlock"
                                         ? <Loader2 className="size-3.5 animate-spin" />
