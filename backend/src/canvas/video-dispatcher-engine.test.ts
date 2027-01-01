@@ -1019,5 +1019,17 @@ test("explicit batch can consume the verified predecessor latent on its last seg
         await (dispatcher as any).dispatchVideoViaEngine({kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model},
             input:{model,prompt:"last",canvasBatch:{id:"batch",key:"last"},continuation:{saveLatent:false,source:{storageKey:archive.storageKey,url:stores.media.url(archive),taskId:"canvas-old"}}}},"canvas-video-parent");
         assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:false,source_task_id:"engine-old",source_sha256:archive.sha256});
+        // Journal registration is unavailable (no canvasBatch binding on this request).
+        // The reviewed parent still has two exact target Clips.
+        stores.tasks.create("h3-parent","canvas-h3-run",{projectId:"p",runPlan:{plans:[{nodeId:"n",segmentId:"head"},{nodeId:"n",segmentId:"last"}]}},{});
+        await (dispatcher as any).dispatchVideoViaEngine({kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model},
+            input:{model,prompt:"last",params:{parentTaskId:"h3-parent",canvasBinding:{projectId:"p",nodeId:"n",segmentId:"last"}},
+                continuation:{saveLatent:false,source:{storageKey:archive.storageKey,url:stores.media.url(archive),taskId:"canvas-old"}}}},"canvas-video-parent");
+        assert.deepEqual(seen.at(-1)?.continuation,{mode:"latent",save_latent:false,source_task_id:"engine-old",source_sha256:archive.sha256});
+        // A parent belonging to another project is not proof of a reviewed batch.
+        await (dispatcher as any).dispatchVideoViaEngine({kind:"engine",engine:{baseUrl:fake.url,token:"t0ken",model},
+            input:{model,prompt:"last",params:{parentTaskId:"h3-parent",canvasBinding:{projectId:"other",nodeId:"n",segmentId:"last"}},
+                continuation:{saveLatent:false,source:{storageKey:archive.storageKey,url:stores.media.url(archive),taskId:"canvas-old"}}}},"canvas-video-parent");
+        assert.equal((seen.at(-1)?.continuation as {mode:string}).mode,"video");
     }finally{db.close();await fake.close();}
 });

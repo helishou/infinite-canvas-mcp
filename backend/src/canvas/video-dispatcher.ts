@@ -976,7 +976,17 @@ export class CanvasVideoDispatcher {
                 }
                 // Consecutive ComfyUI submissions use latent format and do not need to upload
                 // the predecessor video; isolated submissions pass the video instead.
-                const streamMode = tela ? "video" : plan.input.canvasBatch ? "latent" : await engine.canvasVideoStreamMode();
+                // Batch identity is frozen on the authoritative Canvas parent.
+                // A failed optional Media2API journal registration must not change
+                // the execution route or bring back the short stream timer.
+                const parentId = typeof plan.input.params?.parentTaskId === "string" ? plan.input.params.parentTaskId : "";
+                const parent = parentId ? this.stores.tasks.get(parentId) : undefined;
+                const parentPlans = (parent?.input as import("./h3-run-input.js").H3RunInput | undefined)?.runPlan?.plans;
+                const reviewedBatch = parent?.kind === "canvas-h3-run"
+                    && parent?.input.projectId === binding.projectId
+                    && Array.isArray(parentPlans) && parentPlans.length > 1
+                    && parentPlans.some(p => p.nodeId === binding.nodeId && p.segmentId === binding.segmentId);
+                const streamMode = tela ? "video" : reviewedBatch || plan.input.canvasBatch ? "latent" : await engine.canvasVideoStreamMode();
                 const sha=String(sourceMeta?.sha256||"").toLowerCase();
                 // Independently verify the gateway source was actually exported;
                 // no timer-based guess and no dependence on whether THIS clip exports.
