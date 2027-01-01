@@ -136,7 +136,7 @@ test("尾帧参考追加独立图片，保留原首尾帧和引用编号", () =>
     assert.equal(routed.actualReferences[2].usage, "continuity_reference");
     assert.equal(routed.actualReferences[2].replacesBindingId, undefined);
     const original = "subject_definitions:\n<Picture 1> opening\n<Picture 2> closing\nretention_analysis:\nKeep <Picture 2>.\ndetailed_description:\n[Shot 1] Open with <Picture 1>.";
-    assert.doesNotMatch(original, /is the ending frame from Clip/);
+    assert.doesNotMatch(original, /is the ending frame from Clip|opening pose and blocking reference|Begin on the exact positions/);
     assert.equal(routed.tailImageOrdinal, 3);
 });
 

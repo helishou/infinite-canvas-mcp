@@ -170,6 +170,42 @@ test("optional formal directing rules are preserved in old folder projects witho
     assert.equal(validateFolderProject(f.root).valid,false);
 });
 
+
+  test("folder project accepts Chinese ids but rejects non-NFC and invalid chars",t=>{
+  const parent=fs.mkdtempSync(path.join(os.tmpdir(),"folder-cn-")),root=path.join(parent,"万妖姬录传");
+  t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));
+  initFolderProject(root,{id:"万妖姬录传",title:"万妖姬录传"});
+  const write=(name,value)=>{const file=path.join(root,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof value==="string"?value:JSON.stringify(value,null,2));};
+  write("project.json",{formatVersion:1,id:"万妖姬录传",title:"万妖姬录传",episodes:["01-降妖系统已绑定"]});
+  write("assets/characters/陆沉/asset.json",{id:"陆沉",name:"陆沉",kind:"character",defaultLook:"肖像",looks:{肖像:{portrait:"肖像.png"}}});
+  write("assets/characters/陆沉/肖像.png","img");
+  write("episodes/01-降妖系统已绑定/episode.json",{id:"01-降妖系统已绑定",title:"第一集：降妖系统已绑定",scenes:["01-龙宫密室"]});
+  write("episodes/01-降妖系统已绑定/script.md","剧本");
+  write("episodes/01-降妖系统已绑定/selections.json",{});
+  write("episodes/01-降妖系统已绑定/scenes/01-龙宫密室.json",{id:"01-龙宫密室",shots:[{id:"shot-1",duration:5,characters:[{assetId:"陆沉",presentation:"visible"}]}],clips:[{id:"clip-01",shotIds:["shot-1"]}]});
+  write("episodes/01-降妖系统已绑定/prompts/clip-01.md","{{character:陆沉.identity}}");
+  const p=readFolderProject(root);
+  assert.equal(p.episodes["01-降妖系统已绑定"].title,"第一集：降妖系统已绑定");
+  assert.equal(p.assets["陆沉"].name,"陆沉");
+  // non-NFC
+  const nfd="e\u0301";
+  write("assets/characters/"+nfd+"/asset.json",{id:nfd,name:"bad",kind:"character",defaultLook:"a",looks:{a:{}}});
+  fs.mkdirSync(path.join(root,"assets/characters/"+nfd),{recursive:true});
+  const bad=validateFolderProject(root);
+  assert.ok(bad.issues.some(i=>i.code==="INVALID_ID"));
+});
+test("folder project rejects duplicate asset names in same kind",t=>{
+  const parent=fs.mkdtempSync(path.join(os.tmpdir(),"folder-dup-")),root=path.join(parent,"proj");
+  t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));
+  initFolderProject(root,{id:"proj",title:"proj"});
+  const write=(name,value)=>{const file=path.join(root,name);fs.mkdirSync(path.dirname(file),{recursive:true});fs.writeFileSync(file,typeof value==="string"?value:JSON.stringify(value,null,2));};
+  write("project.json",{formatVersion:1,id:"proj",title:"proj",episodes:[]});
+  write("assets/characters/a/asset.json",{id:"a",name:"陆沉",kind:"character",defaultLook:"x",looks:{x:{}}});
+  write("assets/characters/b/asset.json",{id:"b",name:" 陆沉 ",kind:"character",defaultLook:"x",looks:{x:{}}});
+  const result=validateFolderProject(root);
+  assert.ok(result.issues.some(i=>i.code==="DUPLICATE_NAME" && /陆沉/.test(i.message)));
+});
+
 test("formal chapter associations use exact file paths instead of episode order",t=>{
     const f=fixture(t);f.fill();
     f.write("story/chapters/000001-unused.md","unrelated");f.write("story/chapters/000005-match.md","bound original");

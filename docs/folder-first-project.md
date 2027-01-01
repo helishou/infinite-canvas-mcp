@@ -5,7 +5,7 @@ This is an opt-in offline authoring format with optional explicit local Backend 
 ## Layout
 
 Create a new directory with `canvas project init ./show --id show --title "My show"`.
-Edit the named files directly in UTF-8. JSON is extensible for creative prose and additional metadata; the listed fields are validated. Use portable paths, no symlinks/absolute paths/parent traversal, and stable IDs made of ASCII letters, digits, underscores and hyphens. The order of IDs in lists is the display order, never the identity.
+Edit the named files directly in UTF-8. JSON is extensible for creative prose and additional metadata; the listed fields are validated. Use portable paths, no symlinks/absolute paths/parent traversal, and stable IDs made of NFC letters/numbers plus `_` or `-` (no leading punctuation, no Windows reserved/device names). IDs may be readable Chinese names; the directory name is the creation-time ID and manual renaming is rejected as `IDENTITY_MISMATCH`. Within the same asset kind, two assets with the same normalized name are rejected as `DUPLICATE_NAME` (keep one asset and give other pictures as looks). The order of IDs in lists is the display order, never the identity.
 
 ```text
 project.json
@@ -16,11 +16,11 @@ assets/characters/hero/day.png
 assets/characters/hero/night.png
 assets/scenes/room/asset.json
 assets/scenes/room/main.png
-episodes/episode-stable/episode.json
-episodes/episode-stable/script.md
-episodes/episode-stable/scenes/scene-stable.json
-episodes/episode-stable/prompts/clip-stable.md
-episodes/episode-stable/selections.json
+episodes/01-opening/episode.json
+episodes/01-opening/script.md
+episodes/01-opening/scenes/01-room.json
+episodes/01-opening/prompts/clip-01.md
+episodes/01-opening/selections.json
 media/videos/selected.mp4          # optional
 exports/
 .canvas/{history,transactions,cache}/
@@ -28,7 +28,7 @@ exports/
 
 `project.json`:
 ```json
-{"formatVersion":1,"id":"show","title":"My show","episodes":["episode-stable"]}
+{"formatVersion":1,"id":"show","title":"My show","episodes":["01-opening"]}
 ```
 
 `assets/characters/hero/asset.json`:
@@ -43,28 +43,28 @@ A look can declare `portrait`, `fullbody`, `main`, `description`. Image paths ar
 {"id":"room","name":"Room","kind":"scene","defaultLook":"main","looks":{"main":{"main":"main.png"}}}
 ```
 
-`episodes/episode-stable/episode.json`:
+`episodes/01-opening/episode.json`:
 ```json
-{"id":"episode-stable","title":"Episode 6","scenes":["scene-stable"]}
+{"id":"01-opening","title":"Episode 6","scenes":["01-room"]}
 ```
 
-`episodes/episode-stable/scenes/scene-stable.json`:
+`episodes/01-opening/scenes/01-room.json`:
 ```json
-{"id":"scene-stable","shots":[{"id":"shot-stable","duration":5,"characters":[{"assetId":"hero","presentation":"visible"}],"scene":{"assetId":"room"},"visual":"Hero stands by the window."}],"clips":[{"id":"clip-stable","shotIds":["shot-stable"]}]}
+{"id":"01-room","shots":[{"id":"shot-stable","duration":5,"characters":[{"assetId":"hero","presentation":"visible"}],"scene":{"assetId":"room"},"visual":"Hero stands by the window."}],"clips":[{"id":"clip-01","shotIds":["shot-stable"]}]}
 ```
 
 `formatVersion:2` is required only where a Clip has an explicit `pictureOrder` list of `{assetId,purpose,shotIds,lookId?}` selectors, in actual Picture order. Migration emits this only for a uniquely proven non-default permutation of the same formal references (asset identity, original binding, planned purpose and exact archive bytes), e.g. scene, character, prop, another character. `lookId` is written only when one asset contributes several Pictures with the same purpose to the same shots (two archived looks of one character), because asset, purpose and shots alone cannot tell those slots apart; a `lookId` naming no live Picture is an explicit order conflict. Older readers reject v2 rather than silently misnumber images. The list orders current resolved shots and does not pin inherited looks or duplicate media. A changed or ambiguous membership/purpose requires review of the order before generation; an exact scene replacement updates its environment selectors in the same file transaction. Format 1 retains the existing category ordering.
 
 Each authored shot belongs to one Clip in its scene; duration is seconds, per-Clip total <= 15s. Each scene and Clip ID is stable within an episode. Declare `presentation:"offscreen"` for voices without visual references. Use `props:[{"assetId":"prop-id"}]` for visible props. Keep actual dialogue/prose in the authored files. Scene, Clip, or episode cast rules can include `{"cast":{"hero":{"lookId":"night"}}}` (episode rules are under `defaults`). Shot asset uses optionally have `lookId`. Priority: shot > Clip > scene > episode > asset default. An explicit unknown look is rejected rather than substituted.
 
-`prompts/clip-stable.md`:
+`prompts/clip-01.md`:
 ```text
 {{character:hero.identity}} stands beside the window in {{scene:room}}.
 ```
 
 The compiler returns text, the ordered Picture manifest and actual SHA-256 of reference bytes. It uses the existing shared Subject/Picture purpose and role resolver after looking up the folder hierarchy. `{{prop:prop-id}}`, `{{character:hero.body}}`, and `{{character:hero.identity@night}}` are supported when the actual binding exists. Tags inside H3 literal dialogue markers are unchanged. If an asset has more than one look in a Clip, unqualified ambiguous tags reject. Existing numeric Picture tags aren't silently remapped. Changing media reports affected prompts that need a human/Agent to check wardrobe and prose, not an asserted semantic contradiction.
 
-`selections.json` is initially `{}`. A selection is a local playback intent, e.g. `{"clip-stable":{"file":"media/videos/selected.mp4"}}`; optionally include the exact lowercase SHA-256. This does not prove historical upstream generation identity or publication. When a default changes, existing selections and bytes are retained.
+`selections.json` is initially `{}`. A selection is a local playback intent, e.g. `{"clip-01":{"file":"media/videos/selected.mp4"}}`; optionally include the exact lowercase SHA-256. This does not prove historical upstream generation identity or publication. When a default changes, existing selections and bytes are retained.
 
 ## Preview, apply, recover
 
@@ -73,10 +73,10 @@ canvas project validate ./show --offline
 canvas refs usage ./show --asset hero
 canvas refs preview ./show --asset hero --look night > look.json
 canvas refs apply ./show --plan look.json --edit-only
-canvas refs compile ./show --episode episode-stable --clip clip-stable
+canvas refs compile ./show --episode 01-opening --clip clip-01
 ```
 
-Add `--episode episode-stable` to preview for a new episode-scoped character override. The preview identifies changes, untouched targets, missing images and actual source file. A complete current dependency hash set (including media bytes) and the exact prospective content bind the plan. Changed source, dependency, newly discovered asset or altered plan must be previewed again; a forged plan must not expand the authorized edit. Reapply of the exact poststate is read-only. Subsequent edits use a fresh preview of the same directory, not a checkout. The single-file writer flushes the temporary file then atomically replaces the existing source; cooperating writers have an exclusive lock. Windows directory fsync and simultaneous writes by unrelated raw editors are not proven; do not edit concurrently during apply. After interruption verify that no original process still holds the project lock before removing the stale `.canvas/transactions/edit.lock`; retry the exact plan to determine original/committed state. Multi-file atomic plan apply is explicitly unsupported; no partial writes are performed. Ordinary direct text editing remains possible.
+Add `--episode 01-opening` to preview for a new episode-scoped character override. The preview identifies changes, untouched targets, missing images and actual source file. A complete current dependency hash set (including media bytes) and the exact prospective content bind the plan. Changed source, dependency, newly discovered asset or altered plan must be previewed again; a forged plan must not expand the authorized edit. Reapply of the exact poststate is read-only. Subsequent edits use a fresh preview of the same directory, not a checkout. The single-file writer flushes the temporary file then atomically replaces the existing source; cooperating writers have an exclusive lock. Windows directory fsync and simultaneous writes by unrelated raw editors are not proven; do not edit concurrently during apply. After interruption verify that no original process still holds the project lock before removing the stale `.canvas/transactions/edit.lock`; retry the exact plan to determine original/committed state. Multi-file atomic plan apply is explicitly unsupported; no partial writes are performed. Ordinary direct text editing remains possible.
 
 The initial integrity check hashes declared media (including selected videos) in chunks; byte volume matters. No large real-media benchmark or Windows native client acceptance is claimed. Ordinary file copy can relocate this format with its referenced media, but M5 provides an explicit legacy-copy pilot (see below).
 
@@ -146,7 +146,7 @@ canvas folder migrate-copy /absolute/new-folder --drama drama-id --episodes ep-i
 canvas folder migrate-verify /absolute/new-folder
 ```
 
-Review the returned blocking issues, warning list, counts and planHash before copying. One preview reports every independent problem class: each blocking entry carries a stable `code` (for example `PIPELINE_RUNNING`, `REFERENCE_PICTURE_UNAVAILABLE`, `MEDIA_MISSING_OR_CHANGED`) and `blockingSummary` counts them per class; only a Clip whose own mapping reported an issue is left out of the final validation, so a running pipeline, a changed archive and an unmappable reference appear together instead of one layer per run. The destination must be unused, its parent must exist, and the same frozen source basis is required. The original SQLite drama, revisions, selected takes and task history remain unchanged. The copy models exactly the Pictures the original compiler produced for each Clip: every current Picture, selected take, release, final video and formal/published asset must exist with its recorded digest, and the folder's own resolver must reproduce the same Picture identities and order, otherwise the copy is blocked rather than guessed. Legacy authoring is mapped without inventing content and reported as warnings: references without binding IDs, Subjects typed `animal`/`other` or missing from the registry, several Pictures of one Subject (separate looks, or a separate asset per folder kind when the compiled roles differ across Clips), Subject-less Pictures (blocking, storyboard, keyframe) as prop assets, `first_frame` usage as an ordinary reference, a visible Subject whose picture is gone as no entry, state-context Subjects with pictures as visible, a recurring narrative scene as separate scene runs that keep the original Clip order, a continuation enabled on the live physical Clip but absent from the formal source as a promoted adjacent edge, and an authored Prompt naming a Picture the original could not compile either as a flag the folder raises at execution. Historical generation-log receipts whose archive bytes changed or disappeared are copied verbatim with a warning. Existing text is preserved, and the normal folder editor opens the resulting directory. Historical generator receipts, release selections, take records (including removed Clips), source snapshots and original final-media references are retained in the private migration archive. Current representable video takes appear in the selection history as imported local evidence, never as verified new engine execution. See migration.json for original archive mapping. Keep the migration folder private: original snapshots may contain private prompts, paths and provider metadata.
+Review the returned blocking issues, warning list, counts and planHash before copying. One preview reports every independent problem class: each blocking entry carries a stable `code` (for example `PIPELINE_RUNNING`, `REFERENCE_PICTURE_UNAVAILABLE`, `MEDIA_MISSING_OR_CHANGED`) and `blockingSummary` counts them per class; only a Clip whose own mapping reported an issue is left out of the final validation, so a running pipeline, a changed archive and an unmappable reference appear together instead of one layer per run. The destination must be unused, its parent must exist, and the same frozen source basis is required. Copied directories use readable IDs (Chinese allowed): assets by name, episodes `NN-title`, chapters `000001-第NN章-标题`, scenes `NN-sceneName`, clips `clip-NN`; same-name subjects of the same kind merge into one asset with multiple looks (recording `legacySubjectIds`/`legacyEntities`), cross-kind same names are split with a kind suffix, and every look keeps a display name. The original SQLite drama, revisions, selected takes and task history remain unchanged. The copy models exactly the Pictures the original compiler produced for each Clip: every current Picture, selected take, release, final video and formal/published asset must exist with its recorded digest, and the folder's own resolver must reproduce the same Picture identities and order, otherwise the copy is blocked rather than guessed. Legacy authoring is mapped without inventing content and reported as warnings: references without binding IDs, Subjects typed `animal`/`other` or missing from the registry, several Pictures of one Subject (separate looks, or a separate asset per folder kind when the compiled roles differ across Clips), Subject-less Pictures (blocking, storyboard, keyframe) as prop assets, `first_frame` usage as an ordinary reference, a visible Subject whose picture is gone as no entry, state-context Subjects with pictures as visible, a recurring narrative scene as separate scene runs that keep the original Clip order, a continuation enabled on the live physical Clip but absent from the formal source as a promoted adjacent edge, and an authored Prompt naming a Picture the original could not compile either as a flag the folder raises at execution. Historical generation-log receipts whose archive bytes changed or disappeared are copied verbatim with a warning. Existing text is preserved, and the normal folder editor opens the resulting directory. Historical generator receipts, release selections, take records (including removed Clips), source snapshots and original final-media references are retained in the private migration archive. Current representable video takes appear in the selection history as imported local evidence, never as verified new engine execution. See migration.json for original archive mapping. Keep the migration folder private: original snapshots may contain private prompts, paths and provider metadata.
 
 Verify reports changed or missing files and whether the folder is still structurally valid, plus whether the original project is available and matches the migration baseline. It does not undo intentional edits or copy them back into SQLite. Rollback means reopening the untouched original database drama through its normal entry. No automatic authority switch, destruction, scheduling, full database restore, bidirectional synchronization or new inference occurs. Do not run the same original and copied episode simultaneously. Incomplete staging is retained for inspection. Unused shared-library assets, advanced reference purposes/continuation execution, unrepresented historical editing layouts and full final timeline reconstruction have not been validated. Tests use synthetic media and real temporary SQLite/HTTP/CLI, including the legacy shapes above; one real Windows production drama has been copied from a zero-blocking preview, which is evidence for that drama only. Pause the original pipeline and pass a zero-blocking preview before any production migration.
 

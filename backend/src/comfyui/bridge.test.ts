@@ -231,7 +231,7 @@ test("Ref2VA尾帧参考保留本段分镜图1和Shot1的构图指令", async t 
     assert.equal(graph.nf_v15.inputs["图片2"], "uploaded-saved-next.png");
     assert.equal(graph.nf_v15.inputs["图片3"], "uploaded-captured-tail.png");
     assert.match(prompt, /\[Shot 1\] Use the approved old board from <Picture 1>/);
-    assert.doesNotMatch(prompt, /Start this segment from the physical state shown in <Picture 3>/);
+    assert.doesNotMatch(prompt, /Start this segment from the physical state shown in <Picture 3>|Begin on the exact positions and poses shown in <Picture 3>|opening pose and blocking reference/);
     assert.deepEqual(summarizeH3Workflow(graph, promptA).mediaInputs?.images, ["uploaded-saved-board.png", "uploaded-saved-next.png", "uploaded-captured-tail.png"]);
 });
 

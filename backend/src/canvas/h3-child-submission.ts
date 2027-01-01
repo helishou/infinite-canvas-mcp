@@ -86,9 +86,9 @@ export function projectH3Submission(
         composite ? storyboardCompositeDirective(composite) : undefined);
     // 尾帧参考在运行时才追成最后一个图片槽位；保存正文里没有写它的承接文字时，按实际槽位补尾帧三件套。
     // 撰写期已经写好（无 <Picture N> 的承接段，或已补过的三件套）则原样保留，不重复。
-    const promptFor = (segmentIndex?: number, tailImageOrdinal?: number) => {
+    const promptFor = (tailImageOrdinal?: number) => {
         if (tailImageOrdinal === undefined || previous?.tailFrameContinuation !== true) return auxiliary.prompt;
-        return withTailFramePrompt(auxiliary.prompt, `Clip ${segmentIndex ?? ""}`, tailImageOrdinal);
+        return withTailFramePrompt(auxiliary.prompt, tailImageOrdinal);
     };
     // Pin the result of applying the model cap, not the mutable channel configuration.
     // An irrelevant cap change can still run; a different media list or driver cannot.
@@ -157,12 +157,12 @@ export class H3ChildSubmission {
             const { previousPath, previous, useTailFrame, usePreviousAsReference, previousChildId } = continuation;
             const references = prepared.actualReferences;
             const routed = useTailFrame && previous
-                ? await this.routeTail(parent, plan, media, previous, dependency.nodeId, previousPath, taskMode, prepared.images, references, dependency.sourceClipNumber ?? plan.segmentIndex)
+                ? await this.routeTail(parent, plan, media, previous, dependency.nodeId, previousPath, taskMode, prepared.images, references)
                 : undefined;
             if (useTailFrame && !routed) throw new Error("已开启尾帧接续，但未取得有效的尾帧参考");
             const runtimeTaskMode = routed?.taskMode ?? taskMode;
             const actualReferences = routed?.actualReferences ?? references;
-            const prompt = promptFor(dependency.sourceClipNumber ?? plan.segmentIndex, routed?.tailImageOrdinal);
+            const prompt = promptFor(routed?.tailImageOrdinal);
             const selectedVideoModel = String(params.selectedVideoModel || "").trim();
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
@@ -270,7 +270,7 @@ export class H3ChildSubmission {
 
     private async routeTail(
         parent: RuntimeTask, plan: H3Plan, media: H3ChildMedia, previous: H3Segment, sourceNodeId: string, previousPath: string,
-        taskMode: string, images: string[], actualReferences: Record<string, unknown>[], sourceClipNumber: number,
+        taskMode: string, images: string[], actualReferences: Record<string, unknown>[],
     ) {
         // 尾帧锚点写在「上一段」（previous），不是当前段：影策 TailFrameResourceID 口径——
         // 视频就绪时尾帧已抽出并持久化，下一段直接消费；没有才现场从成片截帧（兼容存量画布）。
@@ -310,7 +310,7 @@ export class H3ChildSubmission {
             if (visualEvidence === "black") throw new Error(BLACK_TAIL_REASON);
             if (tailResolved) {
                 return routeTailFrameInput(taskMode, images, actualReferences, {
-                    id: `runtime-tail-${plan.segmentId}`, name: `Clip ${sourceClipNumber} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
+                    id: `runtime-tail-${plan.segmentId}`, name: "开场站位姿势参考（上一段尾帧）", type: "image", role: "motion_reference", usage: "continuity_reference",
                     runtime: true, sourceNodeId, sourceSegmentId: previous?.id, sourceResultStorageKey: previous?.resultStorageKey, resolved: tailResolved, url: tailUrl, storageKey: tailStorageKey, sha256: tailStorageKey ? this.stores.media.meta(tailStorageKey)?.sha256 : undefined,
                 });
             }

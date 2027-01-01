@@ -46,7 +46,7 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     const segment = { ...target.clip, prompt: input.prompt };
     const defaults = planner.clips.defaults();
     const params = extractParams(segment, {}, metadata, defaults);
-    const { previous, sourceClipNumber } = h3PreviousClip(project, nodeId, segmentId, segments[index - 1]);
+    const { previous } = h3PreviousClip(project, nodeId, segmentId, segments[index - 1]);
     const { taskMode, composite, selected, promptFor, editableReferences } = projectH3Submission({
         project, segment, defaults, sceneDigest: key => stores.media.meta(key)?.sha256 || undefined,
     }, params, stores.settings.get("ai.config"), previous);
@@ -64,7 +64,7 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
         return { ordinal: i + 1, label: sheet ? "合成分镜图" : label, storageKey: sheet ? "" : String(ref.storageKey || "") };
     });
     if (useTailFrame) {
-        images.push({ ordinal: images.length + 1, label: `Clip ${sourceClipNumber ?? index} 尾帧参考`, storageKey: exactH3TailFrameKey(previous) });
+        images.push({ ordinal: images.length + 1, label: "开场站位姿势参考（上一段尾帧）", storageKey: exactH3TailFrameKey(previous) });
     }
     const warnings = [...clipDialogueWarnings(source, targetId), ...dialogueRepeatWarnings(String(segment.prompt || ""), source, targetId)];
     const runtimeMode=useTailFrame?"ref2va":taskMode;
@@ -86,7 +86,7 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
         duration:Number(video.seconds),width:video.params.width??null,height:video.params.height??null,
         resolution:video.params.resolution??null,requiresMaterialization:referenceInputs.some(ref=>!ref.materialized),referenceInputs,
         ...(useVideoContinuation?{continuationSource:{storageKey:previous?.resultStorageKey||null,kind:"previous_video"}}:{})};
-    return { images, submissionPreview, authoredPrompt:input.prompt, warnings: [...warnings, ...writerQualityWarnings(input.prompt, editableReferences.filter(ref => ref.mediaType === "image").length).map(message => ({code: "PROMPT_DIRECTOR_QUALITY", message}))], tailFrameConstraint: useTailFrame ? "soft_reference" as const : "none" as const, compiledPrompt: promptFor(sourceClipNumber ?? index, useTailFrame ? images.length : undefined) };
+    return { images, submissionPreview, authoredPrompt:input.prompt, warnings: [...warnings, ...writerQualityWarnings(input.prompt, editableReferences.filter(ref => ref.mediaType === "image").length).map(message => ({code: "PROMPT_DIRECTOR_QUALITY", message}))], tailFrameConstraint: useTailFrame ? "soft_reference" as const : "none" as const, compiledPrompt: promptFor(useTailFrame ? images.length : undefined) };
 }
 
 

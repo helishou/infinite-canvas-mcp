@@ -286,3 +286,18 @@ test("asset slots isolate body, scene and prop adoption even for identical origi
         assert.equal(readFolderProject(root).assets[kind].looks.a.main,path.basename(result.file));
     }
 });
+
+test("transaction writes Chinese-named asset path",t=>{
+    const base=fs.mkdtempSync(path.join(os.tmpdir(),"canvas-folder-cn-trans-"));
+    t.after(()=>fs.rmSync(base,{recursive:true,force:true}));
+    const root=path.join(base,"工程");
+    initFolderProject(root,{id:"工程",title:"工程"});
+    const write=(relative,content)=>{const dest=path.join(root,relative);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,content,"utf8");};
+    const asset={id:"陆沉",kind:"character",name:"陆沉",defaultLook:"肖像",looks:{肖像:{portrait:"肖像.png"},全身:{portrait:"全身.png"}}};
+    write("assets/characters/陆沉/asset.json",JSON.stringify(asset,null,2)+"\n");
+    write("assets/characters/陆沉/肖像.png","a");write("assets/characters/陆沉/全身.png","b");
+    write("project.json",JSON.stringify({formatVersion:1,id:"工程",title:"工程",episodes:[]},null,2)+"\n");
+    const plan=buildFolderEditPlan(readFolderProject(root).inputHashes,[{path:"assets/characters/陆沉/asset.json",after:JSON.stringify({...asset,defaultLook:"全身"},null,2)+"\n"}]);
+    assert.equal(applyFolderEditPlan(root,plan).status,"applied");
+    assert.equal(readFolderProject(root).assets["陆沉"].defaultLook,"全身");
+});

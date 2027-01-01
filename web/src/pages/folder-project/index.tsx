@@ -234,7 +234,7 @@ export default function FolderProjectPage(){
                         hasDraft={Object.keys(drafts).length>0} selected={!!video} enabled={!busy&&!readError} accept={next=>{if(current.current?.sessionId===next.sessionId&&!busyRef.current){epoch.current++;accept(next);}}}/>}
                     <div className="rounded-lg border border-border bg-card p-3">
                         <h3 className="mb-2 flex items-center gap-2 font-semibold"><Image className="size-4"/>{label("refs")}</h3>
-                        <div className="grid grid-cols-2 gap-2">{refs?.references.map(r=><div key={r.picture} className="min-w-0"><img className="aspect-video w-full rounded bg-muted object-contain" src={folderMedia(snapshot,r.file)} alt={r.name}/><p className="truncate text-xs">{r.picture} · {r.name} · {r.lookId}</p></div>)}</div>
+                        <div className="grid grid-cols-2 gap-2">{refs?.references.map(r=>{const lookName=(snapshot.assets[r.assetId]?.looks?.[r.lookId] as any)?.name||r.lookId;return <div key={r.picture} className="min-w-0"><img className="aspect-video w-full rounded bg-muted object-contain" src={folderMedia(snapshot,r.file)} alt={r.name}/><p className="truncate text-xs">{r.picture} · {r.name} · {lookName}</p></div>;})}</div>
                         {refs?.issues.map((i,n)=><p key={n} className="text-xs text-red-500">{i.message}</p>)}
                         {refs?.warnings.map((w,n)=><p key={n} className="text-xs text-orange-500">{w}</p>)}
                     </div>

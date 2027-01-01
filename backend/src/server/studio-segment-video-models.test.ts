@@ -232,13 +232,14 @@ async function checkSubmission(t: TestContext, withTail: boolean) {
     assert.equal(response.status, 200, JSON.stringify(preview));
     assert.deepEqual(preview.images, [
         { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
-        ...(withTail ? [{ ordinal: 3, label: "Clip 1 尾帧参考", storageKey: "image:tail" }] : []),
+        ...(withTail ? [{ ordinal: 3, label: "开场站位姿势参考（上一段尾帧）", storageKey: "image:tail" }] : []),
     ]);
     if (withTail) {
         assert.match(preview.compiledPrompt, /^River <Picture 1> <Picture 1>, bell <Picture 2>\./);
-        assert.match(preview.compiledPrompt, /<Picture 3> is the ending frame from Clip 1 and is a soft continuity reference, not a pixel-locked opening frame\./);
-        assert.match(preview.compiledPrompt, /<Picture 3>: partially_preserved - the first frame must inherit the character pose, movement direction, scene layout, lighting and ongoing action state/);
-        assert.match(preview.compiledPrompt, /Start this segment from the physical state shown in <Picture 3> from Clip 1/);
+        assert.match(preview.compiledPrompt, /<Picture 3> is the opening pose and blocking reference for this video/);
+        assert.match(preview.compiledPrompt, /<Picture 3>: partially_preserved - the first frame keeps the characters' positions, poses, facing and movement direction, scene layout, lighting and ongoing action state/);
+        assert.match(preview.compiledPrompt, /Begin on the exact positions and poses shown in <Picture 3>/);
+        assert.doesNotMatch(preview.compiledPrompt, /Clip \d/, "尾帧说明不得引用模型无法对应的内部 Clip 编号");
     } else {
         assert.equal(preview.compiledPrompt, "River <Picture 1> <Picture 1>, bell <Picture 2>.",
             "保存正文除必要 Picture 编号映射外直传；尾帧未开启时不注入任何文字");

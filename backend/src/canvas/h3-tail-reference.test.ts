@@ -69,10 +69,11 @@ for (const crossNode of [false, true]) for (const prewritten of [false, true]) t
     if (prewritten) assert.equal(submitted[0].prompt, saved, "已声明尾帧承接的正文不应重复补写");
     else {
         assert.ok(submitted[0].prompt.startsWith(saved), "提交时保留原正文");
-        assert.match(submitted[0].prompt, /<Picture 1> is the ending frame from Clip 1/);
+        assert.match(submitted[0].prompt, /<Picture 1> is the opening pose and blocking reference for this video/);
         assert.match(submitted[0].prompt, /<Picture 1>: partially_preserved/);
-        assert.match(submitted[0].prompt, /Start this segment from the physical state shown in <Picture 1>/);
-        assert.equal(submitted[0].prompt.split("is the ending frame from").length - 1, 1);
+        assert.match(submitted[0].prompt, /Begin on the exact positions and poses shown in <Picture 1>/);
+        assert.equal(submitted[0].prompt.split("opening pose and blocking reference").length - 1, 1);
+        assert.doesNotMatch(submitted[0].prompt, /Clip \d/, "尾帧说明不得引用模型无法对应的内部 Clip 编号");
     }
     assert.equal(submitted[0].prompt.split(cue).length - 1, prewritten ? 1 : 0);
     const log = stores.logs.list({ projectId: "tail-project", nodeId: "h3", segmentId: "next", limit: 1 })[0];

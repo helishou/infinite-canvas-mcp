@@ -117,13 +117,13 @@ export function assertPromptBodyInvariant(saved: string, submitted: string, allo
 /** 尾帧接续说明三件套（subject_definitions 定义、retention 首状态约束、detailed_description 开场承接）。
  *  撰写期未写时由提交链按运行时尾帧图片槽位补回：尾帧在撰写期还不知道编号，写作模型只写不带 `<Picture N>`
  *  的承接文字；老的自定义/影策稿则连承接文字也没有，只靠这里补。 */
-export function tailFramePromptLines(fromClip: string, tailImageOrdinal: number): string[] {
+export function tailFramePromptLines(tailImageOrdinal: number): string[] {
     if (!Number.isInteger(tailImageOrdinal) || tailImageOrdinal < 1 || tailImageOrdinal > 9) throw new Error("无效的尾帧参考图片编号");
     const picture = `<Picture ${tailImageOrdinal}>`;
     return [
-        `${picture} is the ending frame from ${fromClip} and is a soft continuity reference, not a pixel-locked opening frame.`,
-        `${picture}: partially_preserved - the first frame must inherit the character pose, movement direction, scene layout, lighting and ongoing action state, including who holds each prop and the stage of any ongoing interaction. The next shot may change camera position or framing while preserving this physical state.`,
-        `Start this segment from the physical state shown in ${picture} from ${fromClip}, then continue the planned action. If the current storyboard calls for a different pose, prop ownership, or action phase, show the transition after the opening rather than jumping directly to that state. Match physical blocking even if the camera cuts or reframes. Do not reset or repeat an action already completed in the preceding segment.`,
+        `${picture} is the opening pose and blocking reference for this video: the characters' positions, body poses and facing directions on the first frame. Treat it as the starting arrangement, not a frame to copy pixel-for-pixel.`,
+        `${picture}: partially_preserved - the first frame keeps the characters' positions, poses, facing and movement direction, scene layout, lighting and ongoing action state, including who holds each prop and the stage of every interaction. The camera may move or reframe after the opening while this physical blocking stays continuous.`,
+        `Begin on the exact positions and poses shown in ${picture}, then continue the planned action from that state. If the storyboard calls for a different pose, prop ownership or action phase, show that change after the opening rather than starting directly in the new state. Keep the blocking continuous across cuts and reframes, and do not reset or repeat an action already completed before the opening.`,
     ];
 }
 
@@ -133,19 +133,19 @@ export function hasTailFramePrompt(prompt: string, tailImageOrdinal?: number) {
     if (TAIL_FRAME_PROMPT_TEXT.test(text)) return true;
     return tailImageOrdinal !== undefined && new RegExp(`<Picture\\s+${tailImageOrdinal}>`, "i").test(text);
 }
-const TAIL_FRAME_PROMPT_TEXT = /soft continuity reference|is the ending frame from|inherits? (?:the )?previous|inherited physical state|previous[\s-]segment[\s-]?continuity|physical[\s-]state continuity|previous ending (?:physical )?state/i;
+const TAIL_FRAME_PROMPT_TEXT = /opening pose and blocking reference|begin on the exact positions and poses|soft continuity reference|is the ending frame from|inherits? (?:the )?previous|inherited physical state|previous[\s-]segment[\s-]?continuity|physical[\s-]state continuity|previous ending (?:physical )?state/i;
 
-export function appendTailFramePrompt(prompt: string, fromClip: string, tailImageOrdinal = 1) {
-    const [definition, retention, cue] = tailFramePromptLines(fromClip, tailImageOrdinal);
+export function appendTailFramePrompt(prompt: string, tailImageOrdinal = 1) {
+    const [definition, retention, cue] = tailFramePromptLines(tailImageOrdinal);
     const withDefinition = appendToSection(prompt, "subject_definitions", definition);
     const withRetention = appendToSection(withDefinition, "retention_analysis", retention);
     return appendToSection(withRetention, "detailed_description", cue);
 }
 
 /** 只在保存正文还没写尾帧承接时补上三件套；撰写期已写的段落原样保留。 */
-export function withTailFramePrompt(prompt: string, fromClip: string, tailImageOrdinal = 1) {
+export function withTailFramePrompt(prompt: string, tailImageOrdinal = 1) {
     if (hasTailFramePrompt(prompt, tailImageOrdinal)) return prompt;
-    return appendTailFramePrompt(prompt, fromClip, tailImageOrdinal);
+    return appendTailFramePrompt(prompt, tailImageOrdinal);
 }
 
 function appendToSection(prompt: string, section: string, line: string) {

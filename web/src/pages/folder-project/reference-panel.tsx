@@ -24,7 +24,7 @@ export function FolderReferencePanel({snapshot,episodeId,sceneId,enabled,accept}
         <Select aria-label={label("assetChoice")} placeholder={label("assetChoice")} value={assetId||undefined} disabled={busy} showSearch optionFilterProp="label" className="w-full"
             options={assets.map(a=>({value:a.id,label:a.name}))} onChange={v=>{setAssetId(v);setLookId("");clear();}}/>
         <Select aria-label={label("lookChoice")} placeholder={label("lookChoice")} value={lookId||undefined} disabled={busy||!asset} className="w-full" allowClear
-            options={Object.keys(asset?.looks??{}).map(id=>({value:id,label:id===asset?.defaultLook?id+" · "+label("defaultLook"):id}))} onChange={v=>{setLookId(v??"");clear();}}/>
+            options={Object.entries(asset?.looks??{}).map(([id,look])=>{const name=(look as any)?.name||id;return {value:id,label:id===asset?.defaultLook?name+" · "+label("defaultLook"):name};})} onChange={v=>{setLookId(v??"");clear();}}/>
         {kind==="look"&&<Select aria-label={label("changeScope")} value={scope} disabled={busy} className="w-full" options={[{value:"episode",label:label("episode")},{value:"project",label:label("projectScope")}]} onChange={v=>{setScope(v);clear();}}/>}
         {kind==="scene"&&<p className="text-xs text-muted-foreground">{label("sceneScope")}</p>}
         <Button disabled={!enabled||!request||busy} loading={busy} onClick={()=>void act(async()=>{

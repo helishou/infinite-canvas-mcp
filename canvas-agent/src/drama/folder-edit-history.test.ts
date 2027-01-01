@@ -130,3 +130,23 @@ test("diff does not follow links or report link destination as missing",t=>{
     assert.equal(result.episodes[0].missing,0);
     assert.ok(result.episodes[0].recoveryBlocked);
 });
+
+test("history works with Chinese episode and clip paths",t=>{
+    const parent=fs.mkdtempSync(path.join(os.tmpdir(),"edit-history-cn-")),root=path.join(parent,"万妖姬录传");
+    t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));
+    initFolderProject(root,{id:"万妖姬录传",title:"万妖姬录传"});
+    const write=(file,value)=>{const destination=path.join(root,file);fs.mkdirSync(path.dirname(destination),{recursive:true});fs.writeFileSync(destination,value);};
+    const read=(file)=>fs.readFileSync(path.join(root,file),"utf8");
+    write("project.json",encode({formatVersion:1,id:"万妖姬录传",title:"万妖姬录传",episodes:["01-降妖系统已绑定"]}));
+    write("episodes/01-降妖系统已绑定/episode.json",encode({id:"01-降妖系统已绑定",title:"第一集：降妖系统已绑定",scenes:["01-龙宫密室"]}));
+    write("episodes/01-降妖系统已绑定/scenes/01-龙宫密室.json",encode({id:"01-龙宫密室",shots:[{id:"shot-1",duration:2,characters:[]}],clips:[{id:"clip-01",shotIds:["shot-1"]}]}));
+    write("episodes/01-降妖系统已绑定/script.md","原文");
+    write("episodes/01-降妖系统已绑定/prompts/clip-01.md","提示词\n");
+    write("episodes/01-降妖系统已绑定/selections.json",encode({}));
+    const snapshot=recordFolderEditSnapshot(root,readFolderProject(root,{includeSourceFiles:true}),{kind:"checkpoint",operator:"test"});
+    fs.unlinkSync(path.join(root,"episodes/01-降妖系统已绑定/prompts/clip-01.md"));
+    const plan=previewFolderMissingRestore(root,snapshot.id,"01-降妖系统已绑定");
+    assert.equal(plan.missing.length,1);
+    assert.equal(applyFolderMissingRestore(root,plan).restored,1);
+    assert.equal(read("episodes/01-降妖系统已绑定/prompts/clip-01.md"),"提示词\n");
+});

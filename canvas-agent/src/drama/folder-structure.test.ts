@@ -229,3 +229,22 @@ test("reviewed one-line split preserves the full original, selection lineage and
     assert.equal(f.read("media/videos/other.mp4"),"other video");
     assert.equal(folderClipInput(project,"e","next").compiledPrompt.match(/<scenetrans>/g)?.length,2);
 });
+
+test("structure split works with Chinese episode/clip ids",t=>{
+    const parent=fs.mkdtempSync(path.join(os.tmpdir(),"struct-cn-")),root=path.join(parent,"工程");
+    t.after(()=>fs.rmSync(parent,{recursive:true,force:true}));initFolderProject(root,{title:"工程",id:"工程"});
+    const write=(file,value)=>{const dest=path.join(root,file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,value);};
+    const base="episodes/01-降妖系统已绑定";
+    write("project.json",json({formatVersion:1,id:"工程",title:"工程",episodes:["01-降妖系统已绑定"]}));
+    write(base+"/episode.json",json({id:"01-降妖系统已绑定",title:"第一集：降妖系统已绑定",scenes:["01-龙宫密室"]}));
+    write(base+"/script.md","剧本");
+    write(base+"/scenes/01-龙宫密室.json",json({id:"01-龙宫密室",shots:[{id:"镜头-1",characters:[],duration:5,dialogue:"一"},{id:"镜头-2",characters:[],duration:5,dialogue:"二"}],clips:[{id:"clip-01",shotIds:["镜头-1","镜头-2"]}]}));
+    write(base+"/prompts/clip-01.md","旧提示词");
+    write(base+"/selections.json",json({}));
+    const request={episodeId:"01-降妖系统已绑定",clipId:"clip-01",afterShotId:"镜头-1",firstClipId:"clip-01a",secondClipId:"clip-01b",firstPrompt:"第一段",secondPrompt:"第二段",boundaryReason:"拆分",reviewAcknowledged:true};
+    const plan=previewFolderSplitClip(root,request);
+    assert.equal(applyFolderSplitClip(root,plan).status,"applied");
+    const ep=readFolderProject(root).episodes["01-降妖系统已绑定"];
+    assert.deepEqual(ep.sceneRecords["01-龙宫密室"].clips.map(c=>c.id),["clip-01a","clip-01b"]);
+    assert.equal(ep.prompts["clip-01a"],"第一段");
+});

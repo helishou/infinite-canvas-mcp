@@ -195,7 +195,10 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
             protectFormal(previous, patch, operation.patchDelete);
             checkPatch(previous, patch, operation.patchDelete, H3_RUNTIME_SEGMENT_FIELDS);
         }
-        validateH3Edit(Object.fromEntries(Object.entries(patch).filter(([key]) => !H3_RUNTIME_SEGMENT_FIELDS.includes(key as any) && key !== "productionClipProjection")), true);
+        // 段级锁/归档属于协作控制状态，不是 H3 Clip 生成配置：HTTP 写入入口直接放行落库，
+        // 不参与 clip 可编辑字段白名单（MCP 入口的同名白名单在 canvas-agent edit-validation 内单独维护）。
+        const SEGMENT_CONTROL_KEYS = ["inputLocked", "inputLockedAt", "archived", "archivedAt"];
+        validateH3Edit(Object.fromEntries(Object.entries(patch).filter(([key]) => !H3_RUNTIME_SEGMENT_FIELDS.includes(key as any) && key !== "productionClipProjection" && !SEGMENT_CONTROL_KEYS.includes(key))), true);
     } else if (operation.type === "replace_h3_segments") {
         // 方案二：不再校验归属段不可增删重排，画布可完整替换段列表并回写制作稿。
         preserveSegments(operation.segments);

@@ -77,6 +77,10 @@ const kindLabels:Record<"character"|"scene"|"prop",string>={character:"角色",s
 const extension:Record<string,string>={"image/png":"png","image/jpeg":"jpg","image/webp":"webp","video/mp4":"mp4","video/webm":"webm","audio/wav":"wav","audio/mpeg":"mp3"};
 const projectFile="migration.json";
 const recordId=(hash:string)=>hash.slice(0,8)+"-"+hash.slice(8,12)+"-4"+hash.slice(13,16)+"-8"+hash.slice(17,20)+"-"+hash.slice(20,32);
+const cleanEpisodeTitle=(raw:string)=>{const original=String(raw??"").trim();let title=original.replace(/^[【\[(（]?\s*第\s*[0-9零〇一二三四五六七八九十百]+\s*(?:集|章|回)\s*[】\])）]?\s*[：:·\-—.]?\s*/u,"").replace(/^[（(]\s*[)）]\s*/u,"").trim();if(!title)title=original;return title;};
+const pad2=(n:number)=>String(Math.max(0,Math.floor(n||0))).padStart(2,"0");
+const pad6=(n:number)=>String(Math.max(0,Math.floor(n||0))).padStart(6,"0");
+const subjectFallbackId=(episodeId:string,sub:Row,kind:FolderKind)=>{const e=sub.entityRef??{};const identity=e.ownerKind&&e.ownerId&&e.id?[e.ownerKind,e.ownerId,e.id]:["episode",episodeId,String(sub.id)];return "asset-"+folderExecutionHash([kind,...identity]).slice(0,32);};
 type ImportedTake=FolderTake;
 type FolderKind=FolderAsset["kind"];type PictureType="portrait"|"fullbody"|"main";type Purpose="identity"|"body"|"environment"|"prop";
 type MappedPicture={r:Row;m:Media;type:PictureType};
@@ -158,33 +162,23 @@ function issueClass(message:string){
 }
 const referenceSubjectKey=(r:Row)=>r.subjectId?String(r.subjectId):"picture:"+String(r.sha256);
 const pictureName=(label:unknown,sha:string)=>{const text=String(label??"").trim();return text&&!/^<picture\s*\d+>$/i.test(text)?text:"参考图 "+sha.slice(0,8);};
-/** Asset identity includes the folder kind: one legacy Subject compiled with
- * different roles in different Clips becomes one asset per kind, never a mixed one. */
-function subjectAssetId(episodeId:string,sub:Row,kind:FolderKind){
-    const e=sub.entityRef??{};
-    const identity=e.ownerKind&&e.ownerId&&e.id?[e.ownerKind,e.ownerId,e.id]:["episode",episodeId,String(sub.id)];
-    return "asset-"+folderExecutionHash([kind,...identity]).slice(0,32);
-}
 function referenceIdentity(r:FolderClipReferences["references"][number],assets:Record<string,FolderAsset>){
     const bindings=assets[r.assetId]?.looks[r.lookId]?.legacyBindings as Record<string,string>|undefined;
     return [r.assetId,bindings?.[r.purpose]??null,r.sha256,r.purpose];
 }
 /** Expected identity derives from the original compiled reference and the
- * planned folder purpose, never from the folder's own resolution. */
-function expectedReferences(row:FolderClipReferences,original:Row,subjects:ReadonlyMap<string,Row>,purposes:readonly (Purpose|undefined)[]|undefined){
+ * planned folder purpose/asset identity, never from the folder's own resolution. */
+function expectedReferences(original:Row,plan:ClipPlan|undefined){
     const refs=rows(original.references);
-    // The planned purpose alone decides the folder kind, exactly as the resolver sees it.
-    const kindOf=(purpose:Purpose|undefined)=>purpose==="identity"||purpose==="body"?"character":purpose==="environment"?"scene":purpose==="prop"?"prop":null;
-    return refs.map((r,i)=>{const sub=subjects.get(referenceSubjectKey(r)),kind=kindOf(purposes?.[i]);
-        return [sub&&kind?subjectAssetId(row.episodeId,sub,kind):null,r.pictureBindingId??null,r.sha256,purposes?.[i]??null];});
+    return refs.map((r,i)=>[plan?.assets?.[i]??null,r.pictureBindingId??null,r.sha256,plan?.purposes?.[i]??null]);
 }
-function exactReferences(row:FolderClipReferences,original:Row,subjects:ReadonlyMap<string,Row>,purposes:readonly (Purpose|undefined)[]|undefined,assets:Record<string,FolderAsset>){
-    return !row.issues.length&&folderExecutionHash(row.references.map(r=>referenceIdentity(r,assets)))===folderExecutionHash(expectedReferences(row,original,subjects,purposes));
+function exactReferences(row:FolderClipReferences,original:Row,plan:ClipPlan|undefined,assets:Record<string,FolderAsset>){
+    return !row.issues.length&&folderExecutionHash(row.references.map(r=>referenceIdentity(r,assets)))===folderExecutionHash(expectedReferences(original,plan));
 }
 /** Recover only a unique permutation of already resolved, byte-identical formal
  * slots. No speculative alias, role conversion, or duplicate collapse. */
-function exactOrder(row:FolderClipReferences,original:Row,subjects:ReadonlyMap<string,Row>,purposes:readonly (Purpose|undefined)[]|undefined,assets:Record<string,FolderAsset>){
-    const expected=expectedReferences(row,original,subjects,purposes);
+function exactOrder(row:FolderClipReferences,original:Row,plan:ClipPlan|undefined,assets:Record<string,FolderAsset>){
+    const expected=expectedReferences(original,plan);
     if(row.issues.length||expected.length!==row.references.length)return null;
     const used=new Set<number>(),picked:FolderClipReferences["references"][number][]=[];
     for(const identity of expected){
@@ -221,8 +215,14 @@ export class FolderMigrationService {
             const all=this.db.listDramaEpisodes(dramaId),wanted=episodeIds??all.map(e=>e.id);
             if(!wanted.length||new Set(wanted).size!==wanted.length||wanted.some(id=>!all.some(e=>e.id===id)))throw Error("Invalid migration episode scope");
             const episodes=all.filter(e=>wanted.includes(e.id)),issues:Issue[]=[],warnings:Issue[]=[];
-            const files:Record<string,string>=Object.create(null),media=new Map<string,Media>(),paths=new Map<string,string>(),assets=new Map<string,FolderAsset>(),takes:ImportedTake[]=[],incomplete=new Set<string>(),subjectMaps=new Map<string,ReadonlyMap<string,Row>>(),planMaps=new Map<string,ReadonlyMap<string,readonly (Purpose|undefined)[]>>();
-            const projectId=stable(drama.id),projectEpisodes:string[]=[];
+            const files:Record<string,string>=Object.create(null),media=new Map<string,Media>(),paths=new Map<string,string>(),assets=new Map<string,FolderAsset>(),takes:ImportedTake[]=[],incomplete=new Set<string>(),subjectMaps=new Map<string,ReadonlyMap<string,Row>>(),planMaps=new Map<string,ReadonlyMap<string,ClipPlan>>(),clipIdMaps=new Map<string,ReadonlyMap<string,string>>();
+            const usedProjectIds=new Set<string>();
+            const projectId=readableId(String(drama.name??""),{fallback:stable(drama.id),used:usedProjectIds,max:48});
+            const projectEpisodes:string[]=[];
+            const usedEpisodeIds=new Set<string>();
+            const usedAssetIds=new Set<string>();
+            const assetByNameKey=new Map<string,FolderAsset>();
+            const nameOwnerKind=new Map<string,FolderKind>();
             const portableFiles=new Set<string>();
             const put=(file:string,v:unknown)=>{if(portableFiles.has(file.toLowerCase()))throw Error("Duplicate migration file "+file);portableFiles.add(file.toLowerCase());files[file]=typeof v==="string"?v:json(v);};
             // Historical receipts are evidence copied verbatim. Only media the
@@ -256,9 +256,22 @@ export class FolderMigrationService {
             const chapters=this.db.listSourceChapters(dramaId);
             put("story/outline.md",drama.outline??"");put("story/description.md",drama.description??"");
             put(".canvas/migration/drama.json",drama);put(".canvas/migration/chapters.json",chapters);
-            for(const chapter of chapters)put(chapterFile(chapter),chapter.body);
+            const usedChapterIds=new Set<string>();
+            const chapterPathById=new Map<string,string>();
+            for(const chapter of chapters){
+                const chapterTitle=String(chapter.title??"").trim()||`第${chapter.chapterIndex}章`;
+                const chapterId=readableId(chapterTitle,{fallback:stable(chapter.id),used:usedChapterIds,max:80});
+                const chapterPath="story/chapters/"+pad6(Number(chapter.chapterIndex)||0)+"-"+chapterId+".md";
+                chapterPathById.set(String(chapter.id),chapterPath);
+                put(chapterPath,chapter.body);
+            }
             for(const ep of episodes){
-                const episodeId=stable(ep.id),base="episodes/"+episodeId;
+                const epNum=Number(ep.episodeNumber)||0;
+                const epTitleRaw=String(ep.title??"").trim();
+                const epTitle=cleanEpisodeTitle(epTitleRaw);
+                const epName=epTitle?`${pad2(epNum)}-${epTitle}`:pad2(epNum);
+                const episodeId=readableId(epName,{fallback:stable(ep.id),used:usedEpisodeIds,max:80});
+                const base="episodes/"+episodeId;
                 projectEpisodes.push(episodeId);
                 const snap=readEpisodeCheckout(this.production,ep.id),record=this.production.getForRead(ep.id);
                 const modelAssignments=record.draft.director?listStudioClipVideoModels(this.production,ep.id).models:{};
@@ -307,12 +320,33 @@ export class FolderMigrationService {
                 const source=record.draft.director?.source,subjects=new Map(rows(source?.subject_registry).map(s=>[String(s.id),s]));
                 const formalUtterances=rows(source?.utterances),subtitleLines=resolveProductionSubtitles(source).lines;
                 const shotMap=new Map(snap.shots.map(s=>[String(s.id),s])),used=new Set<string>(),sceneMap=new Map<string,FolderScene>(),selections:Row=Object.create(null);
+                const clipIdByTarget=new Map<string,string>();
+                const usedClipIds=new Set<string>();
+                snap.clips.forEach((clip,i)=>{
+                    const clipId=readableId("clip-"+pad2(i+1),{fallback:stable(clip.targetId),used:usedClipIds,max:48});
+                    clipIdByTarget.set(String(clip.targetId),clipId);
+                });
+                const sceneNameByKey=new Map<string,string>();
+                for(const sc of rows(source?.script_scenes)){
+                    const name=String(sc.scene_name??sc.name??"").trim(); if(!name)continue;
+                    for(const k of [sc.scene_id,sc.id]){
+                        const key=String(k??"").trim();
+                        if(key&&!sceneNameByKey.has(key))sceneNameByKey.set(key,name);
+                    }
+                }
+                const knownNames=new Set<string>();
+                for(const n of [...rows(source?.character_registry),...rows(source?.scene_registry),...rows(source?.asset_plan)]){
+                    const name=String((n as any).name??(n as any).asset_name??"").trim(); if(name)knownNames.add(normalizeName(name));
+                }
+                for(const s of rows(source?.subject_registry)){
+                    const name=String((s as any).name??(s as any).display_name??"").trim(); if(name)knownNames.add(normalizeName(name));
+                }
                 // Legacy Subjects missing from the registry and Pictures without
                 // any Subject become explicit folder assets with an exact identity,
                 // so the post-copy comparison addresses them like registered Subjects.
-                const effective=new Map(subjects),clipPlans=new Map<string,readonly (Purpose|undefined)[]>(),subjectKinds=new Map<string,Set<FolderKind>>();let activeKey="",activeScene="";
+                const effective=new Map(subjects),clipPlans=new Map<string,ClipPlan>(),subjectKinds=new Map<string,Set<FolderKind>>();let activeKey="",activeScene="";let sceneIndex=0;const usedSceneIds=new Set<string>();
                 const noteKind=(key:string,kind:FolderKind)=>{const kinds=subjectKinds.get(key)??new Set<FolderKind>();kinds.add(kind);subjectKinds.set(key,kinds);};
-                subjectMaps.set(episodeId,effective);planMaps.set(episodeId,clipPlans);
+                subjectMaps.set(episodeId,effective);planMaps.set(episodeId,clipPlans);clipIdMaps.set(episodeId,clipIdByTarget);
                 const subjectFor=(r:Row)=>{const key=referenceSubjectKey(r),known=effective.get(key);if(known)return known;
                         const sub:Row=r.subjectId?{id:String(r.subjectId),kind:r.role==="scene"?"scene":["character_identity","character_turnaround"].includes(r.role)?"character":"prop",entityRef:{ownerKind:"episode",ownerId:episodeId,id:String(r.subjectId)},name:pictureName(r.label,String(r.sha256))}
                             :{id:key,synthesized:true,kind:r.role==="scene"?"scene":"prop",entityRef:{ownerKind:"migration",ownerId:"picture",id:String(r.sha256)},name:pictureName(r.label,String(r.sha256))};
@@ -323,24 +357,56 @@ export class FolderMigrationService {
                 if(!source&&snap.clips.length)issues.push({episodeId,message:"Director source missing"});
                 if(snap.clips.length!==snap.segments.length)issues.push({episodeId,message:"Clip membership count mismatch"});
                 if(snap.archived)warnings.push({episodeId,message:"Archived episode copied as a separate folder; original archive status retained"});
-                const ensureAsset=(sub:Row,kind:FolderKind,lookId:string,look:FolderAsset["looks"][string])=>{
-                        // Scope by source owner+stable Subject identity; cross-episode
-                        // reuse only when the authoritative entityRef is identical.
+                const labelPersonName=(raw:string)=>{const text=String(raw??"").trim();const m=text.match(/^([^·:：|/\\]+?)\s*[·:：|/\\]\s*.+$/);if(!m)return text;const head=m[1].trim();return head&&knownNames.has(normalizeName(head))?head:text;};
+                const resolveAssetName=(sub:Row,kind:FolderKind)=>{
                         const entity=sub.entityRef??{};
-                        const assetId=subjectAssetId(episodeId,sub,kind);
-                        let asset=assets.get(assetId);
+                        const names=[...rows(source?.character_registry),...rows(source?.scene_registry),...rows(source?.asset_plan)];
+                        const reg=names.find(n=>String(n.id??n.asset_id??n.entity_id)===String(entity.id));
+                        let name=String(reg?.name??reg?.asset_name??sub.name??sub.display_name??sub.id??"").trim();
+                        if(sub?.synthesized===true||String(sub?.id??"").startsWith("picture:"))name=labelPersonName(name);
+                        if(!name)name=String(sub.id??kind);
+                        const key=normalizeName(name);
+                        const owner=nameOwnerKind.get(key);
+                        let suffixed=false;
+                        if(owner&&owner!==kind){name=name+"-"+kindLabels[kind];suffixed=true;}
+                        return {name,suffixed,owner};
+                };
+                const ensureAsset=(sub:Row,kind:FolderKind,lookId:string,look:FolderAsset["looks"][string],slotType:PictureType)=>{
+                        const entity=sub.entityRef??{};
+                        const resolved=resolveAssetName(sub,kind);
+                        const rawName=resolved.name;
+                        const nameKey=kind+"/"+normalizeName(rawName);
+                        let asset=assetByNameKey.get(nameKey);
                         if(!asset){
-                                const names=[...rows(source?.character_registry),...rows(source?.scene_registry),...rows(source?.asset_plan)];
-                                const name=names.find(n=>String(n.id??n.asset_id)===String(entity.id))?.name??sub.name??sub.display_name??sub.id;
-                                asset={id:assetId,kind,name:String(name),defaultLook:lookId,looks:{},legacySubjectId:String(sub.id),legacyEntity:entity};
-                                assets.set(assetId,asset);
+                                const assetId=readableId(rawName,{fallback:subjectFallbackId(episodeId,sub,kind),used:usedAssetIds,max:48});
+                                const displayName=rawName;
+                                asset={id:assetId,kind,name:displayName,defaultLook:lookId,looks:{},legacySubjectId:String(sub.id),legacyEntity:entity,legacySubjectIds:[String(sub.id)],legacyEntities:[entity]} as any;
+                                assets.set(assetId,asset!);assetByNameKey.set(nameKey,asset!);nameOwnerKind.set(normalizeName(displayName),kind);
+                                if(resolved.suffixed)warnings.push({episodeId,message:"同名不同类资产已拆分: "+displayName+" ("+kindLabels[resolved.owner as FolderKind]+" / "+kindLabels[kind]+")"});
+                        }else{
+                                if(asset.kind!==kind)throw Error("Conflicting migrated asset kind");
+                                const ids=((asset as any).legacySubjectIds??=((asset as any).legacySubjectIds=[])) as string[];
+                                if(!ids.includes(String(sub.id))){ids.push(String(sub.id));warnings.push({episodeId,message:"同名资产已合并: "+asset.name+" <- "+String(sub.id)});}
+                                const ents=((asset as any).legacyEntities??=((asset as any).legacyEntities=[])) as any[];
+                                const ekey=JSON.stringify(entity??{});
+                                if(!ents.some((e:any)=>JSON.stringify(e??{})===ekey))ents.push(entity);
                         }
-                        if(asset.kind!==kind)throw Error("Conflicting migrated asset kind");
-                        if(asset.looks[lookId]&&folderExecutionHash(asset.looks[lookId])!==folderExecutionHash(look))throw Error("Conflicting migrated asset look");
-                        asset.looks[lookId]=look;return asset;
+                        // look name
+                        const baseLookName=slotType==="portrait"?"肖像":slotType==="fullbody"?"全身":"主图";
+                        const namedLook={...look,name:(look as any).name||baseLookName} as any;
+                        const existing=asset!.looks[lookId] as any;
+                        if(existing){
+                                if(folderExecutionHash({...existing,name:undefined})!==folderExecutionHash({...namedLook,name:undefined}))throw Error("Conflicting migrated asset look");
+                                if(!existing.name)existing.name=namedLook.name;
+                                return asset!;
+                        }
+                        const usedLookNames=new Set(Object.values(asset!.looks).map((l:any)=>String(l?.name??"")).filter(Boolean));
+                        let lookName=namedLook.name||baseLookName,n=2;while(usedLookNames.has(lookName))lookName=baseLookName+"-"+(n++);
+                        namedLook.name=lookName;
+                        asset!.looks[lookId]=namedLook;return asset!;
                 };
                 for(const clip of snap.clips){
-                    const clipId=stable(clip.targetId),at={episodeId,clipId},planned=issues.length;
+                    const clipId=clipIdByTarget.get(String(clip.targetId))??stable(clip.targetId),at={episodeId,clipId},planned=issues.length;
                     if(typeof clip.prompt!=="string"||!clip.prompt.trim()||clip.bindingStatus!=="resolved"||!clip.nodeId||!clip.segmentId||!clip.promptBasis){issues.push({...at,message:"Missing formal Clip binding or prompt"});continue;}
                     const errors=rows(clip.referenceIssues).filter(i=>i.severity==="error");
                     if(errors.length)warnings.push({...at,message:"Original reference validation reported errors; copied as-is: "+errors.map(i=>String(i.message)).join("; ").slice(0,300)});
@@ -351,14 +417,26 @@ export class FolderMigrationService {
                     if(sceneIds.size!==1){issues.push({...at,message:"Cross-scene Clip needs explicit migration mapping"});continue;}
                     // A narrative scene that recurs after another scene is split into contiguous
                     // runs so the flattened folder order equals the original Clip order.
-                    const sceneKey=[...sceneIds][0]||"main",sceneBase=stable(sceneKey);let sceneId=activeKey===sceneKey?activeScene:sceneBase;
-                    if(activeKey!==sceneKey&&sceneMap.has(sceneId)){let run=2;while(sceneMap.has(sceneBase+"-r"+run))run++;sceneId=sceneBase+"-r"+run;warnings.push({...at,message:"Narrative scene recurs after another scene; copied as separate scene run "+sceneId});}
+                    const sceneKey=[...sceneIds][0]||"main";
+                    const sceneDisplayName=sceneNameByKey.get(sceneKey)||sceneKey||"scene";
+                    let sceneId=activeKey===sceneKey?activeScene:"";
+                    if(!sceneId){
+                        // first time we see this key in this episode? assign by first appearance index
+                        // but if key appeared before as a different run, we need -rN
+                        const existingIds=[...sceneMap.keys()];
+                        const baseAssigned=(sceneMap as any).__baseByKey?.get?.(sceneKey) as string|undefined;
+                        const sceneBase = baseAssigned ?? readableId(`${pad2(++sceneIndex)}-${sceneDisplayName}`,{fallback:stable(sceneKey),used:usedSceneIds,max:80});
+                        if(!((sceneMap as any).__baseByKey)) (sceneMap as any).__baseByKey=new Map<string,string>();
+                        if(!baseAssigned) (sceneMap as any).__baseByKey.set(sceneKey,sceneBase);
+                        sceneId=sceneBase;
+                        if(activeKey!==sceneKey&&sceneMap.has(sceneId)){let run=2;while(sceneMap.has(sceneBase+"-r"+run)||usedSceneIds.has((sceneBase+"-r"+run).toLowerCase()))run++;sceneId=sceneBase+"-r"+run;usedSceneIds.add(sceneId.toLowerCase());warnings.push({...at,message:"Narrative scene recurs after another scene; copied as separate scene run "+sceneId});}
+                    }
                     activeKey=sceneKey;activeScene=sceneId;
                     const scene=sceneMap.get(sceneId)??{id:sceneId,shots:[],clips:[],legacySceneId:sceneKey};sceneMap.set(sceneId,scene);
                     // Model exactly the Pictures the original compiler produced for this Clip.
                     // Complex legacy keyframes, audio, motion and custom purposes remain in the
                     // backup; do not invent a lossy active mapping.
-                    const refs=rows(clip.references),bySubject=new Map<string,Row[]>(),plan:(Purpose|undefined)[]=[],roleNotes=new Map<string,number>(),noted=new Set<string>();
+                    const refs=rows(clip.references),bySubject=new Map<string,Row[]>(),plan:(Purpose|undefined)[]=[],planAssets:(string|undefined)[]=[],roleNotes=new Map<string,number>(),noted=new Set<string>();
                         for(const [i,r] of refs.entries()){
                             if(r.mediaType!=="image"||!r.storageKey){issues.push({...at,message:"Reference type or identity not representable by current folder format: "+String(r.mediaType)+" "+String(r.storageKey??"")});continue;}
                             // The checkout records no digest when the archived bytes no longer match media_files.
@@ -396,10 +474,11 @@ export class FolderMigrationService {
                             for(const slots of looks){
                                     const items=Object.values(slots) as MappedPicture[],purposes=lookPurposes(slots,kind);
                                     const lookId="look-"+folderExecutionHash(items.map(x=>[x.type,x.r.pictureBindingId??null,x.m.sha256])).slice(0,32);
+                                    const slotType:PictureType = (slots as any).portrait?"portrait":(slots as any).fullbody?"fullbody":"main";
                                     // Asset image files are materialized as copies, and
                                     // exact digest verified against original media.
-                                    const asset=ensureAsset(sub,kind,lookId,{...Object.fromEntries(items.map(x=>[x.type,x.m.sha256+"."+extension[x.m.mimeType]])),legacyBindings:Object.fromEntries(items.filter(x=>x.r.pictureBindingId).map(x=>[purposes[x.type],x.r.pictureBindingId]))});
-                                    for(const x of items)paths.set(folderAssetRelativePath(asset)+"/"+x.m.sha256+"."+extension[x.m.mimeType],paths.get(x.m.file)!);
+                                    const asset=ensureAsset(sub,kind,lookId,{...Object.fromEntries(items.map(x=>[x.type,x.m.sha256+"."+extension[x.m.mimeType]])),legacyBindings:Object.fromEntries(items.filter(x=>x.r.pictureBindingId).map(x=>[purposes[x.type],x.r.pictureBindingId]))},slotType);
+                                    for(const x of items){paths.set(folderAssetRelativePath(asset)+"/"+x.m.sha256+"."+extension[x.m.mimeType],paths.get(x.m.file)!); planAssets[refs.indexOf(x.r)]=asset.id;}
                                     const ref={assetId:asset.id,lookId};
                                     if(kind==="scene"){if(looks.length>1)issues.push({...at,message:"Multiple scene pictures for one Subject cannot be represented in a shot"});if(entry.scene)issues.push({...at,message:"Multiple scene references in a shot"});else entry.scene=ref;}
                                     else if(kind==="character"){
@@ -427,7 +506,7 @@ export class FolderMigrationService {
                             for(const usage of rows(raw.subject_usages)){
                                     const key=String(usage.subjectId),sub=effective.get(key),subjectRefs=bySubject.get(key)??[],kind=sub?folderKind(sub,subjectRefs):null;
                                     if(!sub||!kind){warnings.push({...at,message:"Subject "+key+" has no registry entry and no reference picture; omitted"});continue;}
-                                    if(usage.presentation==="offscreen_voice"&&kind==="character"){const asset=ensureAsset(sub,"character","unpictured",{});entry.characters.push({assetId:asset.id,lookId:"unpictured",presentation:"offscreen"});continue;}
+                                    if(usage.presentation==="offscreen_voice"&&kind==="character"){const asset=ensureAsset(sub,"character","unpictured",{},"portrait");entry.characters.push({assetId:asset.id,lookId:"unpictured",presentation:"offscreen"});continue;}
                                     if(usage.presentation!=="visible"&&usage.presentation!=="state_context"){issues.push({...at,message:"Unsupported subject presentation: "+usage.presentation});continue;}
                                     if(!subjectRefs.length){if(usage.presentation==="visible")warnings.push({...at,message:"Visible Subject "+key+" has no reference picture in the original; no folder entry was created"});continue;}
                                 // A scene environment is a visible background input in the original too;
@@ -449,7 +528,7 @@ export class FolderMigrationService {
                     }
                     if(roleNotes.size)warnings.push({...at,message:"Picture roles normalized by the folder contract: "+[...roleNotes].map(([k,n])=>k+" ×"+n).join("; ")});
                     if(issues.length>planned)incomplete.add(episodeId+"\0"+clipId);
-                    clipPlans.set(clipId,plan);
+                    clipPlans.set(clipId,{purposes:plan,assets:planAssets});
                     scene.shots.push(...folderShots);scene.clips.push({id:clipId,shotIds:folderShots.map(s=>s.id),...(modelAssignments[clip.targetId]?{videoModel:modelAssignments[clip.targetId]}:{}),legacyTargetId:clip.targetId,legacyPhysicalClipId:clip.segmentId,legacyNodeId:clip.nodeId});
                     sceneMap.set(sceneId,scene);
                     put(base+"/prompts/"+clipId+".md",clip.prompt);
@@ -501,14 +580,15 @@ export class FolderMigrationService {
                         if(!missing.length)continue;
                         if(edge){const at=boundaries.indexOf(edge);boundaries[at]={...edge,tailFrame:edge.tailFrame||flags.tailFrame,motionContext:edge.motionContext||flags.motionContext,videoContinuation:edge.videoContinuation||flags.videoContinuation||undefined};}
                         else boundaries.push({from:clip.targetId,to:next.targetId,...flags,reason:"Live physical Clip continuation flag migrated onto the formal adjacent edge"});
-                        warnings.push({episodeId,clipId:stable(clip.targetId),message:"Live physical Clip continuation was not in the formal source; promoted onto the adjacent edge: "+missing.join(", ")});
+                        warnings.push({episodeId,clipId:clipIdByTarget.get(String(clip.targetId))??stable(clip.targetId),message:"Live physical Clip continuation was not in the formal source; promoted onto the adjacent edge: "+missing.join(", ")});
                 }
                 if(boundaries.some(b=>b.tailFrame||b.motionContext||b.videoContinuation))warnings.push({episodeId,message:"Continuation decisions preserved; folder execution cannot yet consume their dependent targets"});
                 for(const [sceneId,scene] of sceneMap)put(base+"/scenes/"+sceneId+".json",scene);
                 const boundChapters=chapters.filter(chapter=>ep.chapterIds.includes(chapter.id));
                 if(boundChapters.length!==new Set(ep.chapterIds).size)warnings.push({episodeId,message:"Some original chapter identities could not be resolved; no positional chapter was substituted"});
-                const originals=ep.chapterIds.length?{sourceChapterFiles:boundChapters.length===new Set(ep.chapterIds).size?boundChapters.map(chapter=>({file:chapterFile(chapter),no:chapter.chapterIndex,title:chapter.title||`第 ${chapter.chapterIndex} 章`,sourceFormat:sourceFormat(chapter.sourceFormat)})):[]}:{sourceText:ep.sourceText,sourceFormat:sourceFormat(ep.sourceFormat)};
-                put(base+"/episode.json",{...originals,id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),...(record.draft.settings?.directingRules?{directingRules:record.draft.settings.directingRules}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,...(record.draft.director?{boundaries:boundaries.map(b=>({...b,from:stable(b.from),to:stable(b.to)}))}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
+                const originals=ep.chapterIds.length?{sourceChapterFiles:boundChapters.length===new Set(ep.chapterIds).size?boundChapters.map(chapter=>({file:chapterPathById.get(String(chapter.id))??chapterFile(chapter),no:chapter.chapterIndex,title:chapter.title||`第 ${chapter.chapterIndex} 章`,sourceFormat:sourceFormat(chapter.sourceFormat)})):[]}:{sourceText:ep.sourceText,sourceFormat:sourceFormat(ep.sourceFormat)};
+                const mapClipId=(id:string)=>clipIdByTarget.get(String(id))??stable(id);
+                put(base+"/episode.json",{...originals,id:episodeId,title:ep.title||episodeId,scenes:[...sceneMap.keys()],...(Object.keys(cast).length?{defaults:{cast}}:{}),...(record.draft.settings?.directingRules?{directingRules:record.draft.settings.directingRules}:{}),fps_num:source?.fps_num??24,fps_den:source?.fps_den??1,...(record.draft.director?{boundaries:boundaries.map(b=>({...b,from:mapClipId(b.from),to:mapClipId(b.to)}))}:{}),legacyEpisodeId:ep.id,legacyEpisodeNumber:ep.episodeNumber,legacyRevision:snap.revision,legacyCheckout:snap.checkoutFingerprint});
                 put(base+"/script.md",snap.originalText);
                 put(base+"/selections.json",selections);
             }
@@ -535,7 +615,8 @@ export class FolderMigrationService {
             // takes, grouping) never make a Clip's mapping unreliable and never skip this validation.
             const originals=new Map(projectEpisodes.map(episodeId=>{
                     const legacy=JSON.parse(files[".canvas/migration/"+episodeId+"/checkout.json"]);
-                    return [episodeId,{clips:new Map<string,Row>(legacy.clips.map((c:Row)=>[stable(c.targetId),c])),subjects:subjectMaps.get(episodeId)!,plans:planMaps.get(episodeId)!}] as const;
+                    const clipIds=clipIdMaps.get(episodeId)??new Map<string,string>();
+                    return [episodeId,{clips:new Map<string,Row>(legacy.clips.map((c:Row)=>[clipIds.get(String(c.targetId))??stable(c.targetId),c])),plans:planMaps.get(episodeId)!}] as const;
             }));
             const changedScenes=new Map<string,{episodeId:string;sceneId:string}>();
             try{
@@ -543,19 +624,19 @@ export class FolderMigrationService {
                             const ep=prospective.episodes[episodeId],evidence=originals.get(episodeId)!;
                             for(const sceneId of ep.scenes as string[])for(const clip of ep.sceneRecords[sceneId].clips as FolderClip[]){
                                     if(incomplete.has(episodeId+"\0"+clip.id))continue;
-                                    const original=evidence.clips.get(clip.id),purposes=evidence.plans?.get(clip.id);
+                                    const original=evidence.clips.get(clip.id),plan=evidence.plans?.get(clip.id);
                                     // One Clip at a time shares the real records, so an explicit order lands in the plan.
                                     const single:FolderProject={...prospective,project:{...prospective.project,episodes:[episodeId]},episodes:{[episodeId]:{...ep,scenes:[sceneId],sceneRecords:{[sceneId]:{...ep.sceneRecords[sceneId],clips:[clip]}}}}};
                                     const detail=(row:FolderClipReferences|undefined)=>row?.issues.length?" ("+row.issues.map(i=>i.code+": "+i.message).join("; ")+")":"";
                                     try{
                                             let row=resolveFolderReferences(single)[0];
                                             if(!row)throw Error("Clip did not resolve");
-                                            if(row.issues.length||!original||!exactReferences(row,original,evidence.subjects,purposes,prospective.assets)){
-                                                const order=original&&exactOrder(row,original,evidence.subjects,purposes,prospective.assets);
+                                            if(row.issues.length||!original||!exactReferences(row,original,plan,prospective.assets)){
+                                                const order=original&&exactOrder(row,original,plan,prospective.assets);
                                                 if(!order){issues.push({episodeId,clipId:clip.id,message:"Actual Picture identity, order or role cannot be preserved by this folder mapping"+detail(row)});continue;}
                                                 clip.pictureOrder=order;changedScenes.set("episodes/"+episodeId+"/scenes/"+sceneId+".json",{episodeId,sceneId});
                                                 row=resolveFolderReferences(single)[0];
-                                                if(!row||row.issues.length||!exactReferences(row,original,evidence.subjects,purposes,prospective.assets)){issues.push({episodeId,clipId:clip.id,message:"Explicit Picture order does not reproduce the original Pictures"+detail(row)});continue;}
+                                                if(!row||row.issues.length||!exactReferences(row,original,plan,prospective.assets)){issues.push({episodeId,clipId:clip.id,message:"Explicit Picture order does not reproduce the original Pictures"+detail(row)});continue;}
                                             }
                                             const failure=folderInputProblem(single,episodeId,clip.id,original!,warnings);
                                             if(failure)issues.push({episodeId,clipId:clip.id,message:"Folder reference validation failed: "+failure});
@@ -572,7 +653,7 @@ export class FolderMigrationService {
             for(const i of issues)i.code??=issueClass(i.message);
             const provenance={dramaId,episodeIds:wanted,episodes:projectEpisodes,files:Object.fromEntries(Object.entries(files).map(([f,v])=>[f,digest(v)])),media:[...media.values()],takes,issues,warnings};
             const planHash=folderExecutionHash(provenance);
-            return {planHash,provenance,files,paths,issues,warnings,projectId,dramaId,takes,subjectMaps,planMaps};
+            return {planHash,provenance,files,paths,issues,warnings,projectId,dramaId,takes,planMaps,clipIdMaps};
         });
     }
     preview(dramaId:string,episodeIds?:string[]){
@@ -614,7 +695,7 @@ export class FolderMigrationService {
                 const legacy=JSON.parse(plan.files[".canvas/migration/"+row.episodeId+"/checkout.json"]);
                 const ep=loaded.episodes[row.episodeId],clip=ep.sceneRecords[row.sceneId].clips.find(c=>c.id===row.clipId)!;
                 const original=legacy.clips.find((c:Row)=>c.targetId===clip.legacyTargetId);
-                if(!original||!exactReferences(row,original,plan.subjectMaps.get(row.episodeId)!,plan.planMaps.get(row.episodeId)?.get(row.clipId),loaded.assets))throw Error("Reference identity/order/role mismatch: "+row.episodeId+"/"+row.clipId);
+                if(!original||!exactReferences(row,original,plan.planMaps.get(row.episodeId)?.get(row.clipId),loaded.assets))throw Error("Reference identity/order/role mismatch: "+row.episodeId+"/"+row.clipId);
                 const failure=folderInputProblem(loaded,row.episodeId,row.clipId,original,[]);if(failure)throw Error("Folder reference validation failed: "+row.episodeId+"/"+row.clipId+": "+failure);
                 if(absentPictures(original).length)flagged.add(row.episodeId+"/"+row.clipId);
             }
