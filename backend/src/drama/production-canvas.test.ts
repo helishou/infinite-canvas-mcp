@@ -2994,6 +2994,45 @@ test("tail frame toggle is stored on the predecessor and does not toggle the con
     }
 });
 
+test("switching incoming tail-frame to video continuation only stales the consumer", async t => {
+    const f = referenceClipFixture(t);
+    const groups = f.episode.get("ep").draft.clipGroups;
+    const getClip = (group: typeof groups[number]) => {
+        const node = (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(row=>row.id===group.nodeId);
+        return node.metadata.segments.find((row:any)=>row.id===group.segmentId);
+    };
+    const apply = async (tailFrame:boolean,videoContinuation:boolean) => {
+        await f.episode.edit("ep",{operationId:crypto.randomUUID(),expectedRevision:f.episode.get("ep").revision,ops:[{type:"set_director_boundary",
+            boundary:{from:"seg1",to:"seg2",tailFrame,motionContext:false,videoContinuation,reason:"Change incoming continuity"}}]});
+    };
+    await apply(true,false);
+    for (const group of groups.slice(0,2)) {
+        const project=f.db.getCanvasProject(f.projectId)!;
+        f.stores.projects.applyOperations(f.projectId,Number(project.revision),[{type:"update_h3_segment",nodeId:group.nodeId!,segmentId:group.segmentId!,
+            patch:{status:"success",resultStorageKey:"video:"+group.id,inputOutdated:false,result:"/media/video:"+group.id}}],{runtimeWrite:true});
+    }
+    const previous=structuredClone(getClip(groups[0]));
+    const consumer=structuredClone(getClip(groups[1]));
+    const tasks=Number((f.db.db.prepare("SELECT COUNT(*) AS n FROM tasks").get() as any).n);
+    await apply(false,true);
+    const changed=getClip(groups[0]),next=getClip(groups[1]);
+    assert.equal(changed.videoContinuation,true);
+    assert.equal(changed.tailFrameContinuation,false);
+    assert.equal(changed.inputOutdated,false);
+    assert.equal(changed.resultStorageKey,previous.resultStorageKey);
+    assert.equal(changed.prompt,previous.prompt);
+    assert.deepEqual(changed.referenceBindings,previous.referenceBindings);
+    assert.equal(next.inputOutdated,true);
+    assert.equal(next.resultStorageKey,consumer.resultStorageKey);
+    assert.equal(Number((f.db.db.prepare("SELECT COUNT(*) AS n FROM tasks").get() as any).n),tasks);
+    // Repeating the same edge must not invalidate a subsequently selected consumer.
+    const project=f.db.getCanvasProject(f.projectId)!;
+    f.stores.projects.applyOperations(f.projectId,Number(project.revision),[{type:"update_h3_segment",nodeId:groups[1].nodeId!,segmentId:groups[1].segmentId!,patch:{inputOutdated:false}}],{runtimeWrite:true});
+    await apply(false,true);
+    assert.equal(getClip(groups[0]).inputOutdated,false);
+    assert.equal(getClip(groups[1]).inputOutdated,false);
+});
+
 test("removing a shared asset still used by Shots is rejected when its Subject is drama-owned", async t => {
     // Shared assets adopted from the drama canvas register their Subject against `drama`/`canvas`
     // instead of the episode. Matching the removal guard on the owner kind let those registrations

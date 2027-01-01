@@ -489,6 +489,21 @@ test("reference changes during an accepted chain prevent submission of its remai
     assert.equal(f.segment("second").status, "error");
 });
 
+test("outgoing tail-to-video toggle preserves exact completed source reuse; creative edits still invalidate", async t => {
+    const f = skipFixture(t, [{id:"source",mode:"t2v",prompt:"A quiet forest.",tailFrameContinuation:true,videoContinuation:false},
+        {id:"consumer",mode:"t2v",prompt:"The river."}]);
+    const input={projectId:"p",nodeId:"n",segmentId:"source",skipCompleted:true,requireMatchingOutput:true};
+    const done=await f.settle(f.runner.start(input,"outgoing-source").id);
+    assert.equal(done.status,"succeeded",done.error||"");
+    const key=f.segment("source").resultStorageKey;
+    f.stores.projects.applyOperations("p",undefined,[{type:"update_h3_segment",nodeId:"n",segmentId:"source",patch:{tailFrameContinuation:false,videoContinuation:true}}],{runtimeWrite:true});
+    assert.equal(f.runner.preview(input).batch.readyCount,0,"source reuse does not depend on next clip's reference mode");
+    assert.equal(f.segment("source").resultStorageKey,key);
+    f.stores.projects.applyOperations("p",undefined,[{type:"update_h3_segment",nodeId:"n",segmentId:"source",patch:{prompt:"A different forest."}}],{runtimeWrite:true});
+    assert.equal(f.runner.preview(input).batch.readyCount,1);
+    assert.deepEqual(f.submitted,["source"]);
+});
+
 test("legacy archive fingerprints reuse unchanged assets only with exact historical content evidence", async t => {
     const { f, refs, setLimit } = queuedAudioFixture(t);
     setLimit(2);

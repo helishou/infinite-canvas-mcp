@@ -15,7 +15,7 @@ test("a captured result does not bypass a failed adoption or falsely complete th
 });
 
 test("completed attempts hide obsolete failure reasons, failed plan retains exact task reason",()=>{
-    const rows=folderQueueRows({tasks:[{...task("a","failed"),reason:"full engine error"},{...task("b","completed"),reason:"old failure"}],runs:[{planId:"p",state:"completed",counts:{},rows:[{...target,ordinal:0,attemptId:"a",taskId:"task-a",state:"failed" }]}]});
+    const rows=folderQueueRows({tasks:[{...task("a","failed"),reason:"full engine error"},{...task("b","completed"),reason:"old failure"}],runs:[{planId:"p",state:"finished",counts:{},rows:[{...target,ordinal:0,attemptId:"a",taskId:"task-a",state:"failed" }]}]});
     assert.equal(rows[0].reason,"full engine error");
     assert.equal(rows[1].reason,undefined);
 });

@@ -463,9 +463,15 @@ export function setBoundary(draft: EpisodeProductionData, op: Op<"set_director_b
     const segments = Array.isArray(draft.director.source.segments) ? draft.director.source.segments.map(record) : [];
     const index = segments.findIndex(item => String(item.id || "") === op.boundary.from);
     if (index < 0 || String(segments[index + 1]?.id || "") !== op.boundary.to) throw new Error("连续性边界必须连接相邻 Segment");
+    const prior = draft.director.boundaries.find(item => item.from === op.boundary.from && item.to === op.boundary.to);
+    const changed = Boolean(prior?.tailFrame) !== op.boundary.tailFrame || Boolean(prior?.motionContext) !== op.boundary.motionContext
+        || Boolean(prior?.videoContinuation) !== Boolean(op.boundary.videoContinuation);
     draft.director.boundaries = [...draft.director.boundaries.filter(item => item.from !== op.boundary.from), op.boundary];
-    draft.director.executionAuthorized = false;
-    draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.kind === "h3" && (artifact.targetId === op.boundary.from || artifact.targetId === op.boundary.to) ? { ...artifact, status: "stale" as const } : artifact);
+    if (changed) {
+        draft.director.executionAuthorized = false;
+        // The source clip supplies media; only the consuming clip changes input.
+        draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.kind === "h3" && artifact.targetId === op.boundary.to ? { ...artifact, status: "stale" as const } : artifact);
+    }
 }
 
 export function setSegmentGroup(draft: EpisodeProductionData, op: Op<"set_director_segment_group">, ctx: Pick<EditContext, "assertTargetsIdle">) {

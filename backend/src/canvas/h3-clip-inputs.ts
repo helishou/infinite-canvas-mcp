@@ -204,23 +204,37 @@ export class H3ClipInputs {
                     if (historical.segment[key] === undefined) delete oldOffRepresentation[key];
                     else oldOffRepresentation[key] = false;
                 }
+                // The outgoing tail/video toggle only changes what the next Clip
+                // consumes. For a completed source take, replay just its proven
+                // original outgoing switches when testing the historical digest.
+                // Never borrow its actual incoming source, prompt or references.
+                const comparisonParams = { ...contentParams };
+                if (segment.motionContextEnabled !== true && historical.segment.motionContextEnabled !== true
+                    && params.motionContextEnabled !== true && historical.effectiveParams.motionContextEnabled !== true) {
+                    for (const key of ["tailFrameContinuation", "videoContinuation"] as const) {
+                        if (historical.segment[key] === undefined) delete oldOffRepresentation[key];
+                        else oldOffRepresentation[key] = historical.segment[key];
+                        if (historical.effectiveParams[key] === undefined) delete comparisonParams[key];
+                        else comparisonParams[key] = historical.effectiveParams[key];
+                    }
+                }
                 const historicalArchivesProven = h3ReferenceArchivesProven(archiveKeys, currentDigest, historical.referenceDigests);
                 const past = [
-                    completedDigest(digest(contentParams, oldOffRepresentation)),
-                    completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation)),
+                    completedDigest(digest(comparisonParams, oldOffRepresentation)),
+                    completedDigest(digest({ ...comparisonParams, ...historical.controls }, oldOffRepresentation)),
                 ];
                 if (currentArchiveHash && historicalArchivesProven) {
-                    past.push(completedDigest(digest(contentParams, oldOffRepresentation, false, true)),
-                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, false, true)));
+                    past.push(completedDigest(digest(comparisonParams, oldOffRepresentation, false, true)),
+                        completedDigest(digest({ ...comparisonParams, ...historical.controls }, oldOffRepresentation, false, true)));
                 }
                 // Older hashes omitted audio selection and/or archive contents.
                 // Only the exact producing receipt's frozen evidence bridges them.
                 if (currentAudioHash && historical.audioSelectionHash === currentAudioHash) {
-                    past.push(completedDigest(digest(contentParams, oldOffRepresentation, true)),
-                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, true)));
+                    past.push(completedDigest(digest(comparisonParams, oldOffRepresentation, true)),
+                        completedDigest(digest({ ...comparisonParams, ...historical.controls }, oldOffRepresentation, true)));
                     if (currentArchiveHash && historicalArchivesProven) past.push(
-                        completedDigest(digest(contentParams, oldOffRepresentation, true, true)),
-                        completedDigest(digest({ ...contentParams, ...historical.controls }, oldOffRepresentation, true, true)));
+                        completedDigest(digest(comparisonParams, oldOffRepresentation, true, true)),
+                        completedDigest(digest({ ...comparisonParams, ...historical.controls }, oldOffRepresentation, true, true)));
                 }
                 if (past.includes(String(segment.cacheFingerprint))) matchingOutputFingerprint = String(segment.cacheFingerprint);
                 else {
@@ -232,7 +246,7 @@ export class H3ClipInputs {
                         return now && then && now !== then;
                     });
                     if ((unknownArchives || (currentAudioHash && !historical.audioSelectionHash)) && !knownArchiveChange) {
-                        const oldDigests = [contentParams, { ...contentParams, ...historical.controls }].flatMap(values => [
+                        const oldDigests = [comparisonParams, { ...comparisonParams, ...historical.controls }].flatMap(values => [
                             completedDigest(digest(values, oldOffRepresentation, false, true)),
                             completedDigest(digest(values, oldOffRepresentation, true, true)),
                             completedDigest(digest(values, oldOffRepresentation, true)),

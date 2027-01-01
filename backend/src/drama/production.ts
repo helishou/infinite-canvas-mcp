@@ -5385,7 +5385,49 @@ export class EpisodeProductionService {
             if (hasRepartition && !canvas) throw new Error("重组 Clip 缺少制作画布，源稿未写入");
             if (canvas && next.draft.director && synchronizeDirectorModesFromH3(next.draft.director, canvas, { kind: this.ownerKind, id: episodeId })) projectDirector(next.draft);
             history.recordChanges(current.draft.director?.source, next.draft.director?.source, next.revision, operationId);
-            if (canvas) {
+            // A boundary-only edit is an execution dependency change, not a
+            // creative reprojection. The outgoing flag lives on the producer
+            // for H3 compatibility; only its immediate consumer uses the new input.
+            const boundaryOnly = options.shotAddressOps?.length && options.shotAddressOps.every(op => op.type === "set_director_boundary");
+            if (canvas && boundaryOnly && next.draft.director) {
+                const owner = { kind: this.ownerKind, id: episodeId };
+                const targets = segmentExecutionTargets(canvas.nodes, owner);
+                const operations: CanvasOperation[] = [];
+                const patches = new Map<string, Record<string, any>>();
+                const effectiveMode = (edge: { tailFrame?: boolean; videoContinuation?: boolean; motionContext?: boolean } | undefined) => JSON.stringify([!!edge?.tailFrame, !!edge?.videoContinuation, !!edge?.motionContext]);
+                for (const edge of next.draft.director.boundaries) {
+                    if (!options.forceBoundaryTargets?.has(edge.from)) continue;
+                    const prior = current.draft.director?.boundaries.find(item => item.from === edge.from && item.to === edge.to);
+                    const from = targets.get(edge.from), to = targets.get(edge.to);
+                    if (from) {
+                        const patch = patches.get(edge.from) ?? {};
+                        Object.assign(patch, { tailFrameContinuation: edge.tailFrame === true,
+                            motionContextEnabled: edge.motionContext === true, videoContinuation: edge.videoContinuation === true });
+                        if (Object.entries(patch).some(([key, value]) => from.clip[key] !== value)) patches.set(edge.from, patch);
+                    }
+                    if (effectiveMode(prior) !== effectiveMode(edge) && to && (to.clip.resultStorageKey || to.clip.result)) {
+                        const patch = patches.get(edge.to) ?? {};
+                        patch.inputOutdated = true;
+                        patches.set(edge.to, patch);
+                    }
+                }
+                for (const [id, patch] of patches) {
+                    const target = targets.get(id)!;
+                    const projection = record(target.clip.productionClipProjection);
+                    // Keep projection baseline consistent with the explicit saved
+                    // flags so future unrelated projection cannot undo this edit.
+                    if (Object.keys(projection).length && Object.hasOwn(patch, "tailFrameContinuation")) {
+                        const flags = { tailFrameContinuation: patch.tailFrameContinuation, motionContextEnabled: patch.motionContextEnabled, videoContinuation: patch.videoContinuation };
+                        patch.productionClipProjection = { ...projection, nextValues: { ...record(projection.nextValues), ...flags },
+                            fieldHashes: { ...record(projection.fieldHashes), ...Object.fromEntries(Object.entries(flags).map(([key,value]) => [key, inputHash(value)])) },
+                            inputHash: clipInputHash({ ...target.clip, ...patch }) };
+                    }
+                    operations.push({ type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.segmentId, patch });
+                }
+                if (operations.length) this.db.applyCanvasProjectOperations(canvas.id, Number(canvas.revision || 0), operations, {
+                    operationId: projectionOperationId, runtimeWrite: true, withinTransaction: true, deferredCommits: scriptCommits,
+                    source: { kind: "system", clientId: "production:boundary", label: "同步接续边界" } });
+            } else if (canvas) {
                 if (next.draft.director) {
                     if (this.ownerKind === "episode" && current.draft.director) syncSharedEntityEdits(this.db, current.draft, next.draft, episodeId, canvas.id, operationId, scriptCommits);
                     const owner = { kind: this.ownerKind, id: episodeId };
