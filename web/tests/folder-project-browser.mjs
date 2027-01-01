@@ -187,6 +187,10 @@ try{
     assert.equal(await page.getByRole("dialog",{name:"核对与生成当前段"}).count(),0);
     assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,0);
     put(file,validScene);
+    // Restore through the normal external-file refresh path before recomputing
+    // the real-input preview; the fixture writes outside the editor event loop.
+    await page.getByRole("button",{name:"刷新",exact:true}).click();
+    await section.getByRole("button",{name:"核对实际输入",exact:true}).and(page.locator(":not([disabled])")).waitFor();
     await section.getByRole("button",{name:"核对实际输入",exact:true}).click();
     const modal=page.getByRole("dialog",{name:"核对与生成当前段"});await modal.waitFor();
     assert.match(await modal.innerText(),/刷新后恢复草稿/);
