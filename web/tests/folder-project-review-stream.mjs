@@ -101,8 +101,9 @@ const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().p
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     page.setDefaultTimeout(10000);
     page.on("pageerror", error => console.error("browser page error:", error.message));
-    const mediaResponses = [], refreshRevisions = [];
+    const mediaResponses = [], refreshRevisions = [], postRequests = [];
     let openedRevision = "";
+    page.on("request", request => { if (request.method() === "POST") postRequests.push(new URL(request.url()).pathname); });
     page.on("response", async response => {
         const request = response.request(), url = new URL(response.url());
         if (url.pathname.endsWith("/media")) mediaResponses.push({ status: response.status(), headers: response.headers(), range: (await request.allHeaders()).range || null, url: response.url() });
@@ -187,6 +188,8 @@ const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().p
     const serverRequests = await statsResponse.json();
     assert.ok(serverRequests.some(row => row.status === 206 && row.contentRange?.startsWith("bytes ") && row.etag), "server observed ranged 206 responses with stable validators");
     assert.equal(serverRequests.some(row => row.status === 200 && row.method === "GET" && row.contentLength > fs.statSync(firstPath).size * 2), false, "no oversized full-file response");
+    const generationRequests = postRequests.filter(route => /\/(?:run|batch-run|production-start|compose)$/.test(route));
+    assert.deepEqual(generationRequests, [], "review does not submit generation or composition");
     console.log(JSON.stringify({
         result: "PASS synthetic MP4 review stream",
         mp4Bytes: fs.statSync(secondPath).size,
@@ -197,7 +200,7 @@ const server=app.listen(0,"127.0.0.1",()=>console.log("PORT:"+server.address().p
         serverMediaRequests: serverRequests,
         backgroundPlaybackStable: afterUpdate.sameNode && afterUpdate.time > 0 && !afterUpdate.paused,
         staleUrlStatus: staleResponse.status,
-        generationRequests: 0,
+        generationRequests: generationRequests.length,
     }));
 } finally {
     await browser?.close();
