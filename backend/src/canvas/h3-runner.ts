@@ -263,10 +263,10 @@ export class CanvasH3Runner {
             throw workflowRevisionChanged("固定版本的 Clip 未进入运行计划");
         }
         // Ordinary batches also need a frozen per-Clip editing baseline. The
-        // planner may have canonicalized saved parameters (including the seed),
-        // so read the committed controls, not the pre-plan snapshot.
+        // planner has canonicalized the saved parameters and derived the formal
+        // storyboard; use that accepted snapshot rather than the raw canvas row.
         if (!preparedPlan && runPlan.plans.length) {
-            const current = this.stores.projects.get(normalized.projectId)!;
+            const current = { ...runPlan.project, id: normalized.projectId } as CanvasProject;
             for (const clip of runPlan.plans) {
                 clip.ordinaryH3ControlHash = ordinaryH3ControlHash(current, clip.nodeId, clip.segmentId, runPlan.defaults);
             }

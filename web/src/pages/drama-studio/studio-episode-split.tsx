@@ -96,7 +96,7 @@ export function StudioEpisodeSplit({episode,onClose,onChanged}:{episode:{id:stri
     const count=numbers?Object.keys(numbers).length:null;
     const activeReview=folder&&review?.orderKey!==orderKey?null:review;
     const labels=currentLabels();
-    return <Modal title={`拆分第 ${episode.no} 集 · ${episode.title}`} open onCancel={()=>{if(!inFlight.current)onClose();}} onOk={()=>void act()} confirmLoading={busy} okText={activeReview?"确认拆分":"预览拆分"} cancelText="取消" width={640} okButtonProps={{disabled:!numbers||!cuts.trim()||orderChanged||Boolean(activeReview?.plan.blockedIssues.length)}}>
+    return <Modal title={`拆分第 ${episode.no} 集 · ${episode.title}`} open onCancel={()=>{if(!inFlight.current)onClose();}} onOk={()=>void act()} confirmLoading={busy} okText={activeReview?"确认拆分":"预览拆分"} cancelText="取消" width={640} okButtonProps={{"aria-label":activeReview?"确认拆分":"预览拆分",disabled:!numbers||!cuts.trim()||orderChanged||Boolean(activeReview?.plan.blockedIssues.length)}}>
         <div className="space-y-3">
             <p>按正式剧情段切分，同一剧目的已有视频、引用、生成日志及历史版本将保留。不会重新生成视频。</p>
             {folder&&<p className="text-muted-foreground">文件工程须按完整场次切分，原文须有唯一可核对的锚点；绑定章节只能按完整章节拆分。已有选片和历史媒体保留，跨集旧任务只作为历史来源，不能冒充当前输入验证。</p>}

@@ -278,8 +278,9 @@ try{
  assert.equal(await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).isEnabled(),false);
  assert.match(await splitDialog.locator("[data-studio-episode-split-boundaries]").innerText(),/第 1 段（场1 · 乙离开。） 与 第 2 段（场2 · 甲进门。）/);
  await splitDialog.getByRole("button",{name:"使用当前段顺序",exact:true}).click();
+ const previewSplit=splitDialog.locator('button[aria-label="预览拆分"]:not(.ant-btn-loading):not([disabled])');
  const recheck=page.waitForResponse(r=>r.url().includes("/episodes/split-preview")&&r.request().method()==="POST");
- await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).click();
+ await previewSplit.click();
  const reviewResponse=await recheck;
  assert.equal(reviewResponse.status(),200);
  assert.deepEqual((await reviewResponse.json()).groups[0].targetIds,["clip2"]);
@@ -291,12 +292,17 @@ try{
  await splitDialog.getByText("正式剧情段顺序已变化，请核对当前切点",{exact:true}).waitFor({timeout:20000});
  assert.equal(await splitDialog.locator("[data-studio-episode-split-review]").count(),0);
  await splitDialog.getByRole("button",{name:"使用当前段顺序",exact:true}).click();
- await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).click();
+ const secondReview=page.waitForResponse(r=>r.url().includes("/episodes/split-preview")&&r.request().method()==="POST");
+ await previewSplit.click();
+ const secondResponse=await secondReview;
+ assert.equal(secondResponse.status(),200);
+ assert.deepEqual(secondResponse.request().postDataJSON().expectedTargetOrder,["clip1","clip2","clip3"]);
+ assert.deepEqual((await secondResponse.json()).groups[0].targetIds,["clip1"]);
  await splitDialog.locator("[data-studio-episode-split-review]").waitFor();
  assert.match(await splitDialog.locator("[data-studio-episode-split-boundary]").innerText(),/第 1 段（场1 · 甲进门。） 与 第 2 段（场2 · 乙离开。）/);
  // AntD renders the review before its loading button completes the
  // transition. A click during loading is deliberately ignored.
- const confirmSplit=splitDialog.locator("button:not(.ant-btn-loading):not([disabled])").filter({hasText:/确认拆分/});
+ const confirmSplit=splitDialog.locator('button[aria-label="确认拆分"]:not(.ant-btn-loading):not([disabled])');
  await confirmSplit.waitFor({state:"visible"});
  const responseSplit=page.waitForResponse(r=>r.url().includes("/episodes/split-apply")&&r.request().method()==="POST");
  await confirmSplit.click();

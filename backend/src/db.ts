@@ -13,6 +13,7 @@ import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/st
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
 import { resolveSharedAssetNode, type AssetNode } from "@basketikun/canvas-agent/shared-asset-reference";
 import { effectiveTargetInput, inputHash, ordinaryH3ControlHash } from "./drama/canvas-inputs.js";
+import { applyStoryboardTracks, derivedStoryboardTracks, productionDraftForCanvas, splitStoryboardTracks } from "./drama/storyboard-track.js";
 import { h3Defaults } from "./canvas/h3-run-input.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -1566,9 +1567,29 @@ export class BackendDatabase {
         const defaults = this.canvasEditorDefaults(binding.projectId);
         let inputOutdated = false;
         if ((frozenHash || ordinaryHash) && !historyOnly) {
-            try { inputOutdated = ordinaryHash
-                ? ordinaryHash !== ordinaryH3ControlHash(project, binding.nodeId, binding.segmentId, defaults)
-                : frozenHash !== inputHash(effectiveTargetInput(project, binding.nodeId, binding.segmentId, defaults)); }
+            try {
+                if (ordinaryHash) {
+                    // Match the planner's authoritative derived storyboard, not a
+                    // possibly unmaterialized canvas slot projection. Do not write
+                    // the derived view or accept an incompatible reference order.
+                    let current = project;
+                    const formal = productionDraftForCanvas(this, binding.projectId);
+                    if (formal) {
+                        const source = decodeStoredJson<Record<string, any>>(formal.snapshot);
+                        const ownerNode = (current.nodes as any[]).find(node => node.id === binding.nodeId);
+                        const currentClip = ownerNode?.metadata?.segments?.find((clip: any) => clip.id === binding.segmentId);
+                        if (currentClip?.productionClipProjection?.targetId) {
+                            const tracks = derivedStoryboardTracks(source, [currentClip]);
+                            const split = splitStoryboardTracks([currentClip], tracks);
+                            if (!tracks[binding.segmentId] || split.stale.length) throw new Error("Current storyboard no longer matches the accepted Clip");
+                            const copy = structuredClone(ownerNode);
+                            applyStoryboardTracks({ nodes: [copy] }, split.applicable);
+                            current = { ...project, nodes: (project.nodes as any[]).map((node: any) => node.id === binding.nodeId ? copy : node) };
+                        }
+                    }
+                    inputOutdated = ordinaryHash !== ordinaryH3ControlHash(current, binding.nodeId, binding.segmentId, defaults);
+                } else inputOutdated = frozenHash !== inputHash(effectiveTargetInput(project, binding.nodeId, binding.segmentId, defaults));
+            }
             catch { inputOutdated = true; }
         }
         const terminalStatus = historyOnly || task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";

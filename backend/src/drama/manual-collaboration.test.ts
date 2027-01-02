@@ -142,7 +142,7 @@ test('frozen H3 planning does not overwrite later canvas edits', t => {
     assert.equal((f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0].prompt, nextPrompt);
 });
 
-function queuedH3Fixture(t: test.TestContext) {
+function queuedH3Fixture(t: test.TestContext, beforeCompletion?: (f: ReturnType<typeof fixture>) => void) {
     const f = fixture(t);
     const dispatched: CanvasVideoGenerationInput[] = [];
     const dispatcher = {
@@ -153,6 +153,7 @@ function queuedH3Fixture(t: test.TestContext) {
             const child = f.stores.tasks.create(id, 'canvas-video', request, request.params!);
             bind(child);
             f.stores.media.store(Buffer.from('mock-video'), { name: id + '.mp4', storageKey: id, mimeType: 'video/mp4', category: 'output' });
+            beforeCompletion?.(f);
             f.stores.tasks.update(id, { status: 'succeeded', progress: 1, result: { media: [{ url: '/media/' + id, storageKey: id, mimeType: 'video/mp4' }] } });
             return { taskId: id };
         },
@@ -613,6 +614,26 @@ test('native production observer keeps identical Clip input reusable across new 
     const consumer = new H3ClipInputs(f.stores, {project:current,defaults:clips.defaults()})
         .cacheState({projectId:'canvas'}, {nodeId:'h3',segmentId:'clip',segmentIndex:1}, {}, new Map());
     assert.notEqual(consumer.matchingOutputFingerprint,activeSegment().cacheFingerprint,'incoming tail changes must not reuse the old consumer');
+});
+
+test('native production writeback archives a candidate when the formal shot timing changes during generation', async t => {
+    const f = queuedH3Fixture(t, ({ db, data }) => {
+        // Simulate an independent formal draft edit with no physical canvas slot update.
+        data.director!.source.shots[0].duration_frames = 144;
+        db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(withoutDirectorProjection(data)));
+    });
+    f.generation.observeProduction(f.observer);
+    const task = await f.generation.start({ mode: 'video', operation: 'h3-run', projectId: 'canvas', nodeId: 'h3',
+        segmentId: 'clip', idempotencyKey: 'native-timing-edit' });
+    for (let i = 0; i < 200 && !['succeeded','failed'].includes(f.stores.tasks.get(task.taskId)!.status); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(f.stores.tasks.get(task.taskId)!.status, 'succeeded');
+    assert.equal(f.dispatched.length, 1);
+    const segment = (f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    assert.equal(segment.resultStorageKey, 'previous', 'keep the prior selection');
+    assert.equal(segment.inputOutdated, true);
+    assert.ok(segment.results.some((result: any) => result.taskId === f.dispatched[0].clientTaskId), 'preserve the actual archived candidate');
 });
 
 test('production preflight distinguishes partial and blocked without running write-side preparation', async t => {
