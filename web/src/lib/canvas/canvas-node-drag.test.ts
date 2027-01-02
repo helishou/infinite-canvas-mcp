@@ -120,6 +120,8 @@ test("canvas scene reference drag payload only exists when a scene image URL is 
         mimeType: "image/jpeg",
         role: "scene",
     });
-    assert.equal(buildCanvasReferenceDragPayload(dragNode("empty-scene", CanvasNodeType.Scene, { sceneImage: { storageKey: "only-key" } })), undefined);
+    assert.deepEqual(buildCanvasReferenceDragPayload(dragNode("storage-scene", CanvasNodeType.Scene, { sceneImage: { storageKey: "only-key" } })), {
+        nodeId: "storage-scene", url: "", type: "image", name: "storage-scene", storageKey: "only-key", mimeType: undefined, role: "scene",
+    });
     assert.equal(buildCanvasReferenceDragPayload(dragNode("text", CanvasNodeType.Text)), undefined);
 });

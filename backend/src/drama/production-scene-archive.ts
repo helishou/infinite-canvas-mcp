@@ -23,6 +23,7 @@ type Snapshot = {
     nodes: Array<Record<string, any>>; connections: Array<Record<string, any>>;
 };
 const rows = (value: unknown): Record<string, any>[] => Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) : [];
+const idsOf = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : [];
 const record = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 const hasShot = (value: Record<string, any>, ids: Set<string>) => {
     const direct = value.shot_id ?? value.shotId;
@@ -258,6 +259,46 @@ export function restoreDirectorScene(input: { db: BackendDatabase; owner: Owner;
     return { archiveId, sceneId: snapshot.sceneId };
 }
 
+/** 从制作源稿移除一个 Clip 及其独占镜头和关联输入；供制作台删除与画布删段同步共用。 */
+export function cleanupDeletedClipFromDraft(
+    draft: EpisodeProductionData,
+    segmentId: string,
+    previousClips: string[],
+    shotIdsOverride?: Set<string>,
+) {
+    const director = draft.director;
+    if (!director) return null;
+    const source = director.source as Record<string, any>;
+    const segment = rows(source.segments).find(item => String(item.id) === segmentId);
+    if (!segment) return null;
+    const shotIds = shotIdsOverride ?? new Set(idsOf(segment.shot_ids));
+    if (isSubjectPromptAssembly(source)) removeShotContent(source, shotIds);
+    source.shots = rows(source.shots).filter(shot => !shotIds.has(String(shot.id || "")));
+    source.segments = rows(source.segments).filter(item => String(item.id) !== segmentId);
+    director.shotInputs = Object.fromEntries(Object.entries(director.shotInputs || {}).filter(([id]) => !shotIds.has(id))) as DirectorProduction["shotInputs"];
+    director.boundaries = (director.boundaries || []).filter(edge => edge.from !== segmentId && edge.to !== segmentId);
+    director.artifacts = (director.artifacts || []).filter(artifact => !(artifact.kind === "h3" && artifact.targetId === segmentId)).map(artifact => artifact.status === "ready" ? { ...artifact, status: "stale" as const } : artifact);
+    if (draft.keyframes) for (const id of shotIds) delete draft.keyframes[id];
+    if (draft.keyframeReviews) for (const id of shotIds) delete draft.keyframeReviews[id];
+    if (isSubjectPromptAssembly(source)) {
+        const counters = new Map<string, number>();
+        source.shots = rows(source.shots).map(shot => { const order = counters.get(shot.timeline_id) || 0; counters.set(shot.timeline_id, order + 1); return { ...shot, story_order: order }; });
+        reconcileShotClipBoundaries(director, previousClips);
+    } else {
+        const ledger = record(source.ledger);
+        for (const field of ["events", "requirements", "coverage"]) ledger[field] = rows(ledger[field]).filter(item => !hasShot(item, shotIds));
+        source.ledger = ledger;
+        const utterances = rows(source.utterances);
+        const deletedUtteranceIds = new Set(utterances.filter(item => hasShot(item, shotIds)).map(item => String(item.id)));
+        source.utterances = utterances.filter(item => !deletedUtteranceIds.has(String(item.id || "")));
+        source.shots = rows(source.shots).map(shot => ({ ...shot, ...(Array.isArray(shot.utterance_refs) ? { utterance_refs: shot.utterance_refs.filter((ref: Record<string, any>) => !deletedUtteranceIds.has(String(ref.utteranceId))) } : {}) }));
+    }
+    director.sourceHash = directorHash(source);
+    director.executionAuthorized = false;
+    projectDirector(draft);
+    return { segmentId, shotIds: [...shotIds] };
+}
+
 export function deleteDirectorClip(input: { db: BackendDatabase; owner: Owner; draft: EpisodeProductionData; segmentId: string; expectedCanvasRevision: number; canvasCommits: CanvasCommit[]; assertTargetsIdle: (targetIds: string[]) => void }) {
     const { db, owner, draft, segmentId, expectedCanvasRevision, canvasCommits } = input;
     const director = draft.director;
@@ -282,28 +323,5 @@ export function deleteDirectorClip(input: { db: BackendDatabase; owner: Owner; d
             source: { kind: "system", clientId: "production:clip-delete", label: "删除制作 Clip" },
         });
     }
-    if (isSubjectPromptAssembly(source)) removeShotContent(source, shotIds);
-    source.shots = rows(source.shots).filter(shot => !shotIds.has(String(shot.id || "")));
-    source.segments = rows(source.segments).filter(item => String(item.id) !== segmentId);
-    director.shotInputs = Object.fromEntries(Object.entries(director.shotInputs).filter(([id]) => !shotIds.has(id))) as DirectorProduction["shotInputs"];
-    director.boundaries = director.boundaries.filter(edge => edge.from !== segmentId && edge.to !== segmentId);
-    director.artifacts = director.artifacts.filter(artifact => !(artifact.kind === "h3" && artifact.targetId === segmentId)).map(artifact => artifact.status === "ready" ? { ...artifact, status: "stale" as const } : artifact);
-    for (const id of shotIds) { delete draft.keyframes[id]; delete draft.keyframeReviews[id]; }
-    if (isSubjectPromptAssembly(source)) {
-        const counters = new Map<string, number>();
-        source.shots = rows(source.shots).map(shot => { const order = counters.get(shot.timeline_id) || 0; counters.set(shot.timeline_id, order + 1); return { ...shot, story_order: order }; });
-        reconcileShotClipBoundaries(director, previousClips);
-    } else {
-        const ledger = record(source.ledger);
-        for (const field of ["events", "requirements", "coverage"]) ledger[field] = rows(ledger[field]).filter(item => !hasShot(item, shotIds));
-        source.ledger = ledger;
-        const utterances = rows(source.utterances);
-        const deletedUtteranceIds = new Set(utterances.filter(item => hasShot(item, shotIds)).map(item => String(item.id || "")));
-        source.utterances = utterances.filter(item => !deletedUtteranceIds.has(String(item.id || "")));
-        source.shots = rows(source.shots).map(shot => ({ ...shot, ...(Array.isArray(shot.utterance_refs) ? { utterance_refs: shot.utterance_refs.filter((ref: Record<string, any>) => !deletedUtteranceIds.has(String(ref.utteranceId))) } : {}) }));
-    }
-    director.sourceHash = directorHash(source);
-    director.executionAuthorized = false;
-    projectDirector(draft);
-    return { segmentId, shotIds: [...shotIds] };
+    return cleanupDeletedClipFromDraft(draft, segmentId, previousClips, shotIds);
 }

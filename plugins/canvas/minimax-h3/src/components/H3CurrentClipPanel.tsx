@@ -7,9 +7,9 @@ import { H3PromptSection } from "./H3PromptSection";
 import { QuickStoryboardPanel } from "./QuickStoryboardPanel";
 import { refsForSubmission } from "../services/h3-data";
 
-export function H3CurrentClipPanel({ ctx, selected, selectedIndex, imageRefs, videoRefs, audioRefs, patchSelected, fmt, onOpenStoryboard }: { ctx: CanvasNodeContext; selected?: H3Segment; selectedIndex: number; imageRefs: H3Ref[]; videoRefs: H3Ref[]; audioRefs: H3Ref[]; patchSelected: (patch: Partial<H3Segment>) => void; fmt: (value: number) => string; onOpenStoryboard: () => void }) {
+export function H3CurrentClipPanel({ ctx, selected, selectedIndex, displayReference, imageRefs, videoRefs, audioRefs, patchSelected, fmt, onOpenStoryboard }: { ctx: CanvasNodeContext; selected?: H3Segment; selectedIndex: number; displayReference: (segment: H3Segment, ref: H3Ref) => H3Ref; imageRefs: H3Ref[]; videoRefs: H3Ref[]; audioRefs: H3Ref[]; patchSelected: (patch: Partial<H3Segment>) => void; fmt: (value: number) => string; onOpenStoryboard: () => void }) {
     const mode = String(selected?.taskMode || selected?.mode || "ref2va");
-    const promptOrderedImages = selected ? refsForSubmission(selected).filter((ref) => ref.type === "image") : imageRefs;
+    const promptOrderedImages = selected ? refsForSubmission(selected).filter((ref) => ref.type === "image").map(ref => displayReference(selected, ref)) : imageRefs;
     const visibleImages = mode === "t2v" ? [] : mode === "i2v" ? promptOrderedImages.slice(0, 1) : mode === "fl2v" ? promptOrderedImages.slice(0, 2) : promptOrderedImages;
     const visibleVideos = mode === "ref2va" ? videoRefs : [];
     const visibleAudios = mode === "ref2va" ? audioRefs : [];

@@ -1,7 +1,18 @@
-import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
+import {FolderAuthoringTaskDialog,folderAuthoringTask,type FolderAuthoringScope} from "./folder-authoring-task";
+import { FolderAssets } from "./folder-assets";
+import { FolderExecutionPanel } from "../folder-project/execution-panel";
+import {StudioDirectingRules} from "./studio-directing-rules";
+import {FolderProductionSettings} from "./folder-production-settings";
+import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
+import {FolderProductionPanel} from "@/pages/folder-project/production-panel";
+import {folderInboxItems,folderEpisodeQueueStatuses,folderCurrentQueue} from "./folder-studio-queue";
+import {folderQueueCounts} from "@/pages/folder-project/queue-model";
+import {FolderRecoveryPanel} from "@/pages/folder-project/recovery-panel";
+import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
+import "./studio-queue-bar.css";
 import { useTranslation } from "react-i18next";
 import { useBackendStore } from "@/stores/use-backend-store";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import { App, Checkbox, Input } from "antd";
 import {
     ArrowLeft,
@@ -10,7 +21,6 @@ import {
     List,
     LayoutGrid,
     Package,
-    Palette,
     Pause,
     Play,
     RefreshCw,
@@ -31,8 +41,10 @@ import {
     Pencil,
     BookOpen,
     BookOpenText,
+    ListChecks,
     ScrollText,
     Film,
+    FolderOpen,
     Scissors,
     Sparkles,
     Wand2,
@@ -49,48 +61,65 @@ import { BackendApiError, backendMediaUrl } from "@/services/backend-api";
 import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/comfyui";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
+import { StudioEpisodeIssues } from "./studio-episode-issues";
+import { StudioEpisodeSplit } from "./studio-episode-split";
+import { useProjectStyleAnchor } from "./use-project-style-anchor";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
-import { deriveStudioBottomCounts } from "./studio-clip-task-state";
+import { currentStudioBlocker, episodeSchedulerLabel, episodeDisplayStatus, studioMediaAdmissionTargets } from "./studio-episode-scheduler";
+import { composeClipSeconds } from "./studio-final-preview";
+import { deriveStudioProgress, studioCanvasQueue, studioProgressCounts, type PipelineRequest } from "./studio-genesis-model";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { studioEpisodeCanvasQuery, studioProductionQuery } from "./studio-queries";
 import { requireStudioLiveClip, studioLiveClipIndex } from "./studio-live-clips";
-import { Dropdown, Modal, Tooltip, type MenuProps } from "antd";
-import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
+import { Dropdown, Modal, Popover, Tooltip, type MenuProps } from "antd";
+import { dramaWorkbenchPath, folderWorkbenchPath, isFolderWorkbench, migrateSeriesLocation } from "@/pages/drama/workbench-entry";
 import { WorkbenchCanvas } from "@/pages/drama/workbench-canvas";
 import { useWorkbenchCanvas } from "@/lib/canvas/canvas-host";
-import { loadStudioSettings, type StudioProductionSettings } from "./studio-settings-store";
+import { loadStudioSettings, saveStudioVoiceProfiles, type StudioVoiceProfile, type StudioProductionSettings } from "./studio-settings-store";
 import { skillInstruction } from "./studio-skill-picker";
 import { fetchSkillDetail } from "@/services/api/skill-market";
-import { launchPlanningDirector } from "@/pages/drama/planning-director-launch";
+import { launchPlanningDirector, takePlanningHandoff } from "@/pages/drama/planning-director-launch";
 import { planningPrompt } from "@/pages/drama/planning-director-prompt";
-import { fetchBackendDramaEpisodes, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionReadiness, previewJianyingDraft, exportJianyingDraft, editEpisodeProduction, fetchBackendGenerationLogs, fetchDramaPlanningState, episodeConfirmRequired, startCanvasGeneration, type BackendGenerationLog, type DramaJianyingDraftPreview, type DramaSourceFormat } from "@/services/backend-api";
+import { fetchBackendDramaEpisodes, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionReadiness, previewJianyingDraft, previewJianyingDelivery, exportJianyingDraft, importJianyingDraftLocal, editEpisodeProduction, fetchBackendGenerationLogs, fetchBackendGenerationLog, fetchDramaPlanningState, episodeConfirmRequired, startCanvasGeneration, type BackendGenerationLog, type JianyingLocalImportResult, type DramaJianyingDraftPreview, type DramaSourceFormat } from "@/services/backend-api";
 import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
+import { normalizeDraftRoot } from "@/lib/jianying-draft";
+import { StudioJianyingDelivery } from "./studio-jianying-delivery";
 import { buildPackFromProduction, importDirectorPackIntoEpisode } from "@/pages/drama/director-pack-bar";
+import { buildFolderDirectorPack, folderDirectorPackRequest } from "@/lib/folder-director-pack";
 import { packToZip, zipToPack } from "@/lib/director-pack-io";
 import type { DirectorPack } from "@/lib/director-pack";
 import { strFromU8, strToU8, zipSync } from "fflate";
 import { collectPackClips, buildPackGroupMedia } from "@/lib/director-pack-canvas";
-import { collectPackRefs, importPackRefs } from "@/lib/director-pack-assets";
 import { productionCanvasNodes } from "@/pages/drama/production-canvas-nodes";
 import {
     startDramaPipeline, updateDramaPipelineOptions, pauseDramaPipeline, resumeDramaPipeline, fetchDramaPipelineStatus,
-    fetchBackendTasks, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
+    fetchBackendTaskReceipt, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
 } from "@/services/backend-api";
 import { StudioDetailPanel, formatTruthOf, type DetailTab } from "./studio-detail-panel";
 import { studioFlowSignals } from "@/components/agent/agent-studio-flow";
 import { useStudioFlowStore } from "@/stores/use-studio-flow-store";
 import type { ProductionStageValue } from "@/pages/drama/production-progress";
 import { deriveReviewBanners, mediaHeld } from "./studio-review-banner";
-import type { DirectorWorkspace } from "@/pages/drama/director-panel";
+/** 新版制作台工作区标识；连续性页签由 StudioContinuityPanel 原生实现。 */
+type DirectorWorkspace = "series" | "overview" | "story" | "assets" | "shots" | "continuity" | "clips" | "production" | "advanced";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
+import { studioQueueWaitKind } from "./studio-queue-wait";
+import { resolveQueueClip, studioQueueTitle } from "./studio-queue-title";
 import { orderStudioQueue } from "./studio-queue-order";
+import { studioQueueProjection, studioQueueMatches, unlistedStudioFailures } from "./studio-queue-projection";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
+import { pendingScriptReviews, rescriptPollResult } from "./studio-script-review";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
+import { FolderCanvasView } from "./folder-canvas-view";
+import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
+import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, setFolderEpisodeArchived, folderPackPreview, importFolderPack, folderMedia, type FolderCatalogEntry } from "@/services/folder-project-api";
+import { defaultStudioSelection, studioWorkspaceSelection, useStudioQueryNavigation } from "./studio-query-navigation";
+
 import { StudioInboxTab } from "./studio-inbox-tab";
-import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
+import { describeStudioOriginalTask, isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
 import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
 
 /**
@@ -99,7 +128,7 @@ import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAdd
  */
 const StudioAssetsTab = lazy(() => import("./studio-assets-tab").then((m) => ({ default: m.StudioAssetsTab })));
 const StudioSettingsTab = lazy(() => import("./studio-settings-tab").then((m) => ({ default: m.StudioSettingsTab })));
-const StudioContinuityEditor = lazy(() => import("@/pages/drama/production").then((m) => ({ default: m.ProductionEditor })));
+const StudioContinuityPanel = lazy(() => import("./studio-continuity-panel").then((m) => ({ default: m.StudioContinuityPanel })));
 const StudioGenesis = lazy(() => import("./studio-genesis").then((m) => ({ default: m.StudioGenesis })));
 const AdaptStoryboardPanel = lazy(() => import("@/pages/drama/adapt-storyboard-panel").then((m) => ({ default: m.AdaptStoryboardPanel })));
 const StudioChapterPickerModal = lazy(() => import("./studio-chapter-picker").then((m) => ({ default: m.StudioChapterPickerModal })));
@@ -130,18 +159,18 @@ const TOP_TAB_ICONS: Record<TopTab, typeof Clapperboard> = {
     "待处理": Inbox,
     "设置": Settings2,
 };
-/** 影策详情区分页：剧本 / 分镜 / 成片（截图实测，只有这三个）。 */
-const WORKSPACE_TABS: Array<{ key: DetailTab; label: string }> = [
-    { key: "story", label: "剧本" },
-    { key: "shots", label: "分镜" },
-    { key: "clips", label: "成片" },
+/** 制作台直接打开本集账本；连续性页签由原生 StudioContinuityPanel 渲染。 */
+type StudioWorkspaceTab = DetailTab | "continuity";
+const WORKSPACE_TABS: Array<{ key: StudioWorkspaceTab; label: string; icon: typeof Clapperboard }> = [
+    { key: "story", label: "剧本", icon: ScrollText },
+    { key: "continuity", label: "连续性账本", icon: ListChecks },
+    { key: "shots", label: "分镜", icon: Clapperboard },
+    { key: "clips", label: "审片与交付", icon: Film },
 ];
-const DETAIL_WORKSPACES: DetailTab[] = ["story", "shots", "clips"];
-/** 本地辅助 workspace 归到影策哪一页高亮（工具菜单入口不额外占 tab）。 */
+/** 未单列为页签的辅助工作区沿用所属页签。 */
 const WORKSPACE_PARENT: Partial<Record<DirectorWorkspace, DirectorWorkspace>> = {
     overview: "story",
     assets: "story",
-    continuity: "shots",
     production: "shots",
     advanced: "clips",
 };
@@ -174,52 +203,8 @@ function isTypingTarget(target: EventTarget | null) {
 }
 
 /** 影策 detail.tsx:821 的分集规划门禁文案（planDone=false 时禁止追加/插入）。 */
-const PLAN_GATE_TIP_ADD = "前面的章节还在分集规划，完成后才能追加新的一集。";
-const PLAN_GATE_TIP_INSERT = "前面的章节还在分集规划，完成后才能插入新的一集。";
-
-/** 影策 drama-shared.tsx:117-131 的动态状态文案：只用 StudioEpisode 真实字段，缺少的计数不编造。
- *  videoReady / durationMs 由数据层按真值派生；任一字段缺失时沿用旧文案，
- *  不拿 publishedVersion / shotCount 冒充已就绪段数。 */
-type EpisodeVideoTruth = { videoReady?: number | null; promptReady?: number | null; durationMs?: number | null };
-/** 影策 drama-shared.tsx:162-166 formatDuration：完成态时长用中文分秒（1分30秒 / 90秒）。 */
-function formatEpisodeDurationMs(ms: number): string {
-    const seconds = Math.max(0, Math.round(ms / 1000));
-    const minutes = Math.floor(seconds / 60);
-    return minutes ? `${minutes}分${String(seconds % 60).padStart(2, "0")}秒` : `${seconds}秒`;
-}
-function episodeStatusText(ep: StudioEpisode): string {
-    const truth = ep as StudioEpisode & EpisodeVideoTruth;
-    // 手动归档：人为终态，直接按已完成显示，不再被失败条或视频未齐改判。
-    if (ep.archived) return "已归档 · 视为已完成";
-    // 只有当前未恢复的失败(ep.error=lastError)才算需要处理；累计历史失败(jobs.failed)
-    // 已被后续成功覆盖时不该永久挂红条——与影策 episodeTone 的 latest-failure-recovered 语义一致。
-    if (ep.error) return "需要处理";
-    // 影策 stage=done 才说「已完成」；publishedVersion 只是发布标记，视频未齐时仍按 video 阶段显示 N/M，
-    // 与 headStageLabel 的「视频 0/47 不算已完成」同一口径。
-    const allVideoReady = ep.segmentCount === 0 || (truth.videoReady ?? 0) >= ep.segmentCount;
-    if ((ep.status === "已完成" || ep.publishedVersion > 0) && allVideoReady) {
-        if (typeof truth.durationMs === "number" && Number.isFinite(truth.durationMs) && truth.durationMs >= 0)
-            return `已完成 · ${formatEpisodeDurationMs(truth.durationMs)}`;
-        return `已完成 · 发布 v${ep.publishedVersion}`;
-    }
-    // 影策 drama-shared.tsx:120：done + finalStale →「已修改 · 待重新合成」。
-    // 本地无独立 stage，用「已发布成片 + 成片时长 + finalStale」判定（与 status 已完成同一口径）。
-    if (ep.finalStale && (ep.status === "已完成" || ep.publishedVersion > 0) && (truth.durationMs ?? 0) > 0)
-        return "已修改 · 待重新合成";
-    if (ep.shotCount > 0 && ep.segmentCount === 0) return `剧本就绪 · ${ep.shotCount} 镜 · 待生成画面`;
-    if (ep.segmentCount > 0) {
-        // 影策 drama-shared.tsx:123-124：stage=prompts 显示「提示词 N/M」，stage=video 才显示「视频 N/M」。
-        // 本地无独立 stage：提示词未写齐（promptReady < 段数）即视为撰写阶段，写齐后才进入视频阶段。
-        if (typeof truth.promptReady === "number" && truth.promptReady >= 0 && truth.promptReady < ep.segmentCount)
-            return `提示词 ${truth.promptReady}/${ep.segmentCount}`;
-        // 分子分母都要有真值才显示 N/M，缺任一字段沿用旧文案。
-        if (typeof truth.videoReady === "number" && Number.isFinite(truth.videoReady) && truth.videoReady >= 0)
-            return `视频 ${truth.videoReady}/${ep.segmentCount}`;
-        return `视频 ${ep.segmentCount} 段 · ${ep.status === "制作中" ? "制作中" : "待生成"}`;
-    }
-    if (ep.shotCount > 0) return `分镜 ${ep.shotCount} 镜`;
-    return ep.status;
-}
+const PLAN_GATE_TIP_ADD = "分集规划尚未完成，完成后才能追加新的一集。";
+const PLAN_GATE_TIP_INSERT = "分集规划尚未完成，完成后才能插入新的一集。";
 
 /** 影策 drama-shared.tsx:106-115 的 episodeTone 六态：完成/制作中/待生成(条纹)/待审阅/失败 + idle。
  *  关键区别：awaitingMedia（已拆镜有镜头、成片未发布 = 本地 status「待生成」）在影策是 **ready 条纹**，
@@ -227,14 +212,6 @@ function episodeStatusText(ep: StudioEpisode): string {
  *  阶段，所以 review 不会被派生出来——宁可留空也不把「待生成」涂成待审阅。 */
 type EpisodeTone = "done" | "working" | "pending" | "review" | "failed" | "ready";
 const EPISODE_TONE_ORDER: EpisodeTone[] = ["done", "working", "ready", "review", "failed"];
-const EPISODE_TONE_LABEL: Record<EpisodeTone, string> = {
-    done: "完成",
-    working: "制作中",
-    ready: "剧本就绪 · 待生成画面",
-    pending: "待生成",
-    review: "待审阅",
-    failed: "失败",
-};
 /** 图例用短标签（影策 legend 写「待生成」）；格子 title 用 LABEL 里的完整口径。 */
 const EPISODE_TONE_LEGEND_LABEL: Record<EpisodeTone, string> = {
     done: "完成",
@@ -268,25 +245,21 @@ const EPISODE_TONE_CELL: Record<EpisodeTone, string> = {
     review: "bg-amber-500/90 text-amber-950 hover:bg-amber-500",
     failed: "bg-rose-500 text-white hover:bg-rose-500/90",
 };
-function episodeTone(ep: StudioEpisode, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>): EpisodeTone {
+function episodeTone(ep: StudioEpisode, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>, scheduler?: ReadonlyMap<string, ReturnType<typeof episodeSchedulerLabel>>): EpisodeTone {
     // 手动归档按「完成」落格：用户已经认定这集做完，不再受失败/等待信号影响。
     if (ep.archived) return "done";
-    if (ep.status === "需要处理" || ep.error || failedIds?.has(ep.id)) return "failed";
-    // 影策 dramaService.go:463 / drama_orchestrator.go:627：ready = 手动媒体模式未放行、
-    // 卡在资产闸门的集。只凭「有镜头但还没视频」会把排队中的集也算成待生成，
-    // 左栏就多出影策没有的「待生成」分页；这里只认真实的 awaitingMedia 信号。
+    const observed = scheduler?.get(ep.id);
+    if (observed) return observed.tone;
+    if (ep.error || failedIds?.has(ep.id)) return "failed";
     if (awaitingIds?.has(ep.id)) return "ready";
-    if (ep.status === "已完成") return "done";
-    if (ep.status === "制作中") return "working";
-    if (ep.shotCount > 0 && (ep.videoReady ?? 0) > 0) return "working";
-    return "pending";
+    return episodeDisplayStatus(ep).tone;
 }
 /** 影策 episode-rail.tsx:21-28 分页：待生成=ready、待处理=失败+待审阅、制作中=active、已完成=done。
  *  计数与过滤共用这一个判定，保证 tab 数字与实际格子数始终一致。 */
-function episodeMatchesFilter(ep: StudioEpisode, filter: EpisodeFilter, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>): boolean {
-    const tone = episodeTone(ep, awaitingIds, failedIds);
+function episodeMatchesFilter(ep: StudioEpisode, filter: EpisodeFilter, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>, scheduler?: ReadonlyMap<string, ReturnType<typeof episodeSchedulerLabel>>): boolean {
+    const tone = episodeTone(ep, awaitingIds, failedIds, scheduler);
     if (filter === "全部") return true;
-    if (filter === "待生成") return tone === "ready";
+    if (filter === "待生成") return tone === "ready" || tone === "pending";
     if (filter === "需要处理") return tone === "failed" || tone === "review";
     if (filter === "制作中") return tone === "working";
     if (filter === "已完成") return tone === "done";
@@ -297,7 +270,7 @@ function episodeMatchesFilter(ep: StudioEpisode, filter: EpisodeFilter, awaiting
 function JobStatusIcon({ status, className = "size-3.5 shrink-0" }: { status: string; className?: string }) {
     const s = String(status || "").toLowerCase();
     if (["running", "checking", "compiling", "applying"].includes(s))
-        return <LoaderCircle className={cn(className, "animate-spin text-rose-500")} />;
+        return <LoaderCircle className={cn(className, "animate-spin text-primary")} />;
     if (["queued", "waiting", "pending"].includes(s))
         return <Clock3 className={cn(className, "text-amber-500")} />;
     if (["succeeded", "success", "done", "completed"].includes(s))
@@ -367,6 +340,7 @@ const JOB_KIND_LABEL: Record<string, string> = {
 /** 流水线阶段作业的中文名（后端 pipeline.jobs[].stage），队列把这些真实操作一并展示。 */
 // 集级阶段标签：与段级「段 N · 视频提示词 / 视频」区分粒度，避免同名造成重复感观。
 const PIPELINE_STAGE_LABEL: Record<string, string> = {
+    bible: "作品圣经", plan: "分集规划",
     script: "改编拆镜", assets: "资产参考图", prompts: "整集提示词",
     video: "整集视频", render: "合成成片", review: "等待审阅",
 };
@@ -405,7 +379,7 @@ const JOB_STATUS_LABEL: Record<string, string> = {
     running: "生成中", queued: "排队中", waiting: "排队中", pending: "排队中",
     succeeded: "已完成", success: "已完成", done: "已完成", completed: "已完成",
     failed: "失败", error: "失败", retry: "重试中", rejected: "提交被拒绝",
-    cancelled: "已取消", canceled: "已取消", paused: "已暂停",
+    cancelled: "已取消", canceled: "已取消", paused: "已暂停", awaiting_review: "剧本待确认",
     // 暂停取消：后端把 running 退回 queued 并写 error=paused_by_user，展示层按中文状态呈现。
     paused_by_user: "已暂停取消", canceled_by_user: "已取消", cancelled_by_user: "已取消",
     checking: "检查中", compiling: "编译中", applying: "应用中", blocked: "等待上游",
@@ -420,11 +394,12 @@ function jobStatusText(status?: string): string {
 const JIANYING_ROOT_WIN = "C:\\Users\\你的用户名\\AppData\\Local\\JianyingPro\\User Data\\Projects\\com.lveditor.draft";
 const JIANYING_ROOT_MAC = "/Users/你的用户名/Movies/JianyingPro/User Data/Projects/com.lveditor.draft";
 function jianyingRootProblem(value: string): string {
-    const root = value.trim();
-    if (!root) return "请填写剪映草稿目录";
-    if (root.includes("你的用户名")) return "请把路径里的「你的用户名」换成电脑上的实际用户名";
-    if (!/^[A-Za-z]:[\\/]|^\/\//.test(root) && !root.startsWith("/")) return "需要绝对路径，例如 C:\\Users\\… 或 /Users/…";
-    return "";
+    try {
+        normalizeDraftRoot(value);
+        return "";
+    } catch (error) {
+        return (error as Error).message;
+    }
 }
 
 /** 影策 4 段阶段进度：剧本 / 段提示词 / 视频 / 成片，每段按真实产物填充 0..1。 */
@@ -434,31 +409,6 @@ const STAGE_PIPS = [
     { key: "video", label: "视频" },
     { key: "render", label: "成片" },
 ] as const;
-
-/**
- * 影策 detail.tsx:602-604 / drama-shared.tsx:18-26 的 STAGE_LABEL：
- * 排队中 / 改编剧本 / 撰写段提示词 / 等待审阅 / 生成视频 / 合成成片 / 已完成。
- * 本地 StudioStage 只有 draft/script/assets/shots/video；「等待审阅 / 合成成片」只在流水线
- * 真有 review/render 作业卡住时才显示，字段缺省一律不编造。
- */
-function headStageLabel(ep: StudioEpisode, hint?: { reviewing?: boolean; rendering?: boolean }): string {
-    if (ep.error) return "需要处理";
-    // 「已完成」必须同时满足：已发布成片 + 每段都有真实视频（视频 0/47 却显示已完成是被 publish 标记骗了）。
-    const allVideoReady = ep.segmentCount === 0 || (ep.videoReady ?? 0) >= ep.segmentCount;
-    if (ep.publishedVersion > 0 && allVideoReady) return "已完成";
-    if (ep.segmentCount > 0 && typeof ep.promptReady === "number" && ep.promptReady < ep.segmentCount)
-        return "撰写段提示词";
-    if (hint?.reviewing) return "等待审阅";
-    if (hint?.rendering) return "合成成片";
-    // 已拆镜未发布 = 影策 awaitingMedia：0 段视频时是「待生成画面」，已有视频产出并继续推进的是「生成视频」。
-    if (ep.status === "待生成" && ep.shotCount > 0) return (ep.videoReady ?? 0) > 0 ? "生成视频" : "待生成画面";
-    if (ep.status === "已完成") return "已完成";
-    if (ep.stage === "video") return "生成视频";
-    if (ep.stage === "shots") return "撰写段提示词";
-    // 影策无独立「资产」阶段；本地 assets 表示剧本已就绪、尚未拆镜，折到改编剧本。
-    if (ep.stage === "assets" || ep.stage === "script") return "改编剧本";
-    return "排队中"; // draft
-}
 
 /**
  * 对齐影策 drama-shared.tsx:134-144 的 stepProgress：每格按「这一步的真实产物」填充，
@@ -478,7 +428,7 @@ function stageFills(ep: StudioEpisode): number[] {
     // 与状态文案「提示词 0/15」自相矛盾（第 4 集实测）。
     const prompts = total > 0 ? ratio(promptReady) : script ? 0.08 : 0;
     const video = total > 0 ? ratio(videoReady) : 0;
-    const render = ep.status === "已完成" ? 1 : 0;
+    const render = ep.episodeFinalStorageKey && !ep.finalStale ? 1 : 0;
     return [script, prompts, video, render];
 }
 
@@ -544,17 +494,19 @@ function EmptyState({
 }
 
 export default function DramaStudioPage() {
-    return <WorkbenchCanvas storageKey="drama-studio"><DramaStudioInner /></WorkbenchCanvas>;
+    const location = useLocation();
+    const search = new URLSearchParams(location.search);
+    const folderSource = isFolderWorkbench(search);
+    const directory = folderSource ? search.get("dir") || "" : undefined;
+    // 直接进 /folder-project 或 ?source=folder 时自动恢复最近打开的文件工程，免手输路径。
+    const recent = folderSource && !directory ? recentFolderProjects()[0] : undefined;
+    if (recent) return <Navigate replace to={{ pathname: location.pathname, search: `?source=folder&dir=${encodeURIComponent(recent.directory)}` }} />;
+    const migrated = migrateSeriesLocation(search);
+    if (migrated && !folderSource) return <Navigate replace to={{ pathname: location.pathname, search: migrated.toString(), hash: location.hash }} />;
+    return <StudioProjectProvider kind={folderSource ? "folder" : "database"} directory={directory}>
+        <WorkbenchCanvas key={folderSource ? "folder:" + directory : "drama-studio"} studio storageKey={folderSource ? undefined : "drama-studio"}><DramaStudioInner /></WorkbenchCanvas>
+    </StudioProjectProvider>;
 }
-
-/** 后端 /pipeline/status 的暂停真值（backend pipeline.status().pause）：前端类型尚未同步该字段，读侧容忍。 */
-type PipelinePauseLite = {
-    paused?: boolean;
-    reason?: string | null;
-    lastResult?: { canceledTasks?: number; canceledQueuedTasks?: number; failedTasks?: number; pausedJobs?: number } | null;
-};
-const pipelinePauseOf = (status: DramaPipelineStatus | null | undefined): PipelinePauseLite | undefined =>
-    (status as { pause?: PipelinePauseLite } | null | undefined)?.pause;
 
 /**
  * 流水线轮询签名：3s 回包每次都是新对象，只有界面真正消费的字段变化才更新 state。
@@ -562,46 +514,125 @@ const pipelinePauseOf = (status: DramaPipelineStatus | null | undefined): Pipeli
  */
 function pipelineStateSignature(status: DramaPipelineStatus | null | undefined): string {
     if (!status) return "";
-    const pause = (status as DramaPipelineStatus & { pause?: { paused?: boolean; reason?: string | null } }).pause;
+    const pause = status.pause;
     const jobs = (status.jobs || []).map((job) => [
         job.id, job.stage, job.kind, job.status, job.attempt, job.episodeId, job.error,
         job.retryExhausted, job.retryBlockReason, job.retryVersion, job.createdAt, job.startedAt, job.finishedAt, job.durationMs,
-        job.runtimeTaskId, job.waitReason, Array.isArray(job.attempts) ? job.attempts.length : 0,
+        job.runtimeTaskId, job.waitKind, job.waitReason, job.manualRescriptId, (job.scriptProposalReview as { operationId?: string } | undefined)?.operationId, Array.isArray(job.attempts) ? job.attempts.length : 0,
     ].join("\u0001")).join("\u0002");
     // segmentJobs 必须进签名：段提示词/段视频是独立通道（后端 status 的 jobs 已剔除 segment_*，
     // 它们只出现在 segmentJobs），签名只看 jobs+jobCounts 时，段行状态变化（queued→running→succeeded）
     // 会被旧快照盖住——页脚 jobCounts 已更新、列表却停在上一帧。只取列表真正消费的字段拼签名，
     // 避免把每段 prompt/model 等大字段塞进签名导致每次轮询都视为变化。
     const segmentJobs = ((status as DramaPipelineStatus & { segmentJobs?: Array<Record<string, unknown>> }).segmentJobs || []).map((job) => [
-        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
+        job.id, job.jobId, job.stopVersion, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitKind, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
         job.createdAt, job.startedAt, job.finishedAt, job.durationMs, job.runtimeTaskId, job.segmentId,
+        job.canvasProjectId, job.canvasNodeId, job.canvasSegmentId,
     ].join("\u0001")).join("\u0002");
     const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
-        job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.retryVersion, job.detail,
+        job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.retryVersion, job.detail, job.operationId,
     ].join("\u0001")).join("\u0002");
     return [
-        status.pipeline?.status, status.pipeline?.review_mode, status.pipeline?.media_mode,
-        status.pipeline?.pause_reason, status.pipeline?.revision,
+        status.pipelineState, status.pipeline?.status, status.pipeline?.review_mode, status.pipeline?.media_mode,
+        status.pipeline?.pause_reason, status.pipeline?.revision, status.pipeline?.last_tick_at,
         (status.approvals || []).join(","), (status.releasedMedia || []).join(","), status.sampleMode,
-        status.budget?.limitMicrocredits, status.budget?.spentMicrocredits, status.budget?.exceeded,
+        status.budget?.limitMicrocredits, status.budget?.spentMicrocredits, status.budget?.heldMicrocredits, status.budget?.exceeded,
         pause?.paused, pause?.reason, jobs, (status as any).jobCounts ? JSON.stringify((status as any).jobCounts) : "",
+        JSON.stringify(status.episodeReadiness || {}), JSON.stringify(status.executionSummary || {}), JSON.stringify(status.episodeExecution || {}), JSON.stringify(status.activeScope || {}), status.lastProgressAt,
         segmentJobs, inbox,
     ].join("\u0003");
 }
 
+// A keyboard can reduce the visual viewport without resizing the layout viewport.
+// Only switch queue layout when the short-height threshold is crossed.
+function shortStudioViewport() {
+    const view = window.visualViewport;
+    return Math.min(window.innerHeight, view?.scale === 1 ? view.height : Infinity) <= 384;
+}
+function subscribeStudioViewport(read: () => void) {
+    window.addEventListener("resize", read);
+    window.visualViewport?.addEventListener("resize", read);
+    return () => { window.removeEventListener("resize", read); window.visualViewport?.removeEventListener("resize", read); };
+}
 function DramaStudioInner() {
+    const source = useStudioProjectSource();
+    const [folderCanvas, setFolderCanvas] = useState<{ episodeId: string; focus?: string } | null>(null);
+    const [folderCanvasCloseRequest, setFolderCanvasCloseRequest] = useState(0);
+    const [folderOpenModal, setFolderOpenModal] = useState(false);
+    const [recentFolders, setRecentFolders] = useState<RecentFolderProject[]>(() => recentFolderProjects());
+    const [catalog, setCatalog] = useState<{ root: string; dataDir: string; projects: FolderCatalogEntry[] }>({ root: "", dataDir: "", projects: [] });
+    const [newFolderTitle, setNewFolderTitle] = useState("");
+    const loadCatalog = useCallback(async () => {
+        try {
+            const next = await fetchFolderCatalog();
+            setCatalog({ root: next.root, dataDir: next.dataDir, projects: next.projects });
+        } catch { /* local-only folder routes unavailable: keep database drama list */ }
+    }, []);
+    useEffect(() => { void loadCatalog(); }, [loadCatalog, source.folder.snapshot]);
+    const openFolderDirectory = (dir: string) => {
+        if (folderCanvas) { message.warning(t("folderProject.saveBeforeEdit")); return; }
+        const clean = dir.trim();
+        if (!clean) return;
+        setFolderOpenModal(false);
+        navigate(`/drama-studio?source=folder&dir=${encodeURIComponent(clean)}`);
+    };
+    const createFolderProject = async () => {
+        const title = newFolderTitle.trim();
+        if (!title || !catalog.root) return;
+        const safeName = title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "").trim().slice(0, 64);
+        if (!safeName) return;
+        const dir = catalog.root + (catalog.root.includes("\\") ? "\\" : "/") + safeName;
+        try {
+            await openFolderApi(dir, title);
+            setNewFolderTitle("");
+            await loadCatalog();
+            openFolderDirectory(dir);
+        } catch (e) { message.error(e instanceof Error ? e.message : String(e)); }
+    };
+    const folderBlock = () => { if (source.kind === "folder") { message.warning("当前为文件工程：此操作仍属数据库制作台能力，请通过正式文件工程入口或命令行执行，不会写入数据库"); return true; } return false; };
     const queryClient = useQueryClient();
     const navigate = useNavigate();
     const canvasHost = useWorkbenchCanvas();
     const { message, modal } = App.useApp();
-    const [query, setQuery] = useSearchParams();
+    const [query, updateQuery] = useStudioQueryNavigation();
     const folders = useCanvasStore((state) => state.folders);
     const hydrated = useCanvasStore((state) => state.hydrated);
+    const backendUrl = useBackendStore((state) => state.url);
+    const folderSnapshot = source.kind === "folder" ? source.folder.snapshot : null;
+    const [folderAuthoring,setFolderAuthoring]=useState<{sessionId:string;task:ReturnType<typeof folderAuthoringTask>}|null>(null);
+    const openFolderAuthoring=(scope:FolderAuthoringScope)=>{
+        if(!folderSnapshot||source.folder.loading||source.folder.error||source.folder.conflict)return void message.warning("请先恢复并核对当前文件工程");
+        try{setFolderAuthoring({sessionId:folderSnapshot.sessionId,task:folderAuthoringTask(folderSnapshot,scope)});}
+        catch(error){message.error(error instanceof Error?error.message:String(error));}
+    };
 
-    const dramaFolders = useMemo(
+    const folderQueueRead=useQuery({queryKey:["folder-studio-queue",backendUrl,folderSnapshot?.sessionId],enabled:!!folderSnapshot,
+        queryFn:({signal})=>folderQueue(folderSnapshot!.sessionId,signal),refetchInterval:query=>query.state.data?.runs.some(r=>r.state==="running")||query.state.data?.tasks.some(t=>["running","queued","capturing"].includes(t.state))?2500:6000,refetchIntervalInBackground:false,retry:false});
+    const folderQueueData=folderQueueRead.data??null;
+    const folderQueueError=folderQueueRead.isError?String(folderQueueRead.error instanceof Error?folderQueueRead.error.message:folderQueueRead.error):"";
+    const folderInbox=useMemo(()=>folderSnapshot&&folderQueueData?folderInboxItems(folderSnapshot,folderQueueData):[],[folderSnapshot,folderQueueData]);
+    const folderCurrent=useMemo(()=>folderSnapshot&&folderQueueData?folderCurrentQueue(folderSnapshot,folderQueueData).rows:[],[folderSnapshot,folderQueueData]);
+    const folderCounts=useMemo(()=>folderQueueCounts(folderCurrent),[folderCurrent]);
+    const [folderProductionOpen,setFolderProductionOpen]=useState<{id:number;sessionId:string;episodes:string[]}|null>(null);
+    const requestFolderProduction=(episodes:string[])=>{if(folderSnapshot)setFolderProductionOpen(previous=>({id:(previous?.id??0)+1,sessionId:folderSnapshot.sessionId,episodes}));};
+
+    const dbDramaFolders = useMemo(
         () => folders.filter((folder) => folder.isDrama).slice().sort((a, b) => (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0)),
         [folders],
     );
+    const dramaFolders = useMemo(
+        () => source.kind === "folder"
+            ? (folderSnapshot ? [{ id: folderSnapshot.project.id, name: folderSnapshot.project.title, isDrama: true, updatedAt: new Date().toISOString(), createdAt: new Date().toISOString() }] as typeof folders : [])
+            : dbDramaFolders,
+        [source.kind, folderSnapshot, dbDramaFolders],
+    );
+    const projectOptions = useMemo(() => {
+        // 数据库剧目与文件工程始终同列：切到文件工程后不能把数据库剧目藏掉，否则无法一键切回。
+        const db = dbDramaFolders.map(folder => ({ value: folder.id, label: folder.name }));
+        const catalogOptions = catalog.projects.map(row => ({ value: `folder:${row.directory}`, label: `${row.title}（文件工程）` }));
+        const recentOnly = recentFolders.filter(row => !catalog.projects.some(p => p.directory === row.directory));
+        return [...db, ...catalogOptions, ...recentOnly.map(row => ({ value: `folder:${row.directory}`, label: `${row.title}（文件工程 · 外部目录）` }))];
+    }, [dbDramaFolders, recentFolders, catalog.projects, source.kind, source.folder.directory, source.folder.snapshot]);
 
     // dramaId 来自 URL；没有则默认取最近更新的剧目并写回 URL。
     const urlDramaId = query.get("dramaId");
@@ -609,21 +640,39 @@ function DramaStudioInner() {
         ? urlDramaId
         : dramaFolders[0]?.id || null;
     const currentFolder = dramaFolders.find((f) => f.id === dramaId);
+    useProjectStyleAnchor(currentFolder, message.error);
+    useEffect(() => {
+        if (!dramaId || dramaId !== urlDramaId) return;
+        const handoff = takePlanningHandoff(dramaId);
+        if (!handoff) return;
+        const result = launchPlanningDirector(handoff);
+        if (result === "offline") message.warning("导演未连接，可在连接后从本集工具打开导演讨论");
+        if (result === "busy") message.info("导演正在处理上一件事，请稍后从本集工具打开导演讨论");
+    }, [dramaId, urlDramaId, message]);
 
     // 全自动流水线状态（影策服务端自动编排的本地等价物），运行时每 3s 轮询。
     // 提前到 useStudioData 之前声明：数据 hook 需要「流水线是否在跑」来决定是否轮询制作稿/成片。
-    const backendUrl = useBackendStore((state) => state.url);
     const pipelineOwner = JSON.stringify([backendUrl, dramaId]);
     const retryOwnerRef = useRef(pipelineOwner);
     retryOwnerRef.current = pipelineOwner;
     const activePipelineOwner = useRef(pipelineOwner);
     activePipelineOwner.current = pipelineOwner;
     const [pipelineSnapshot, setPipelineSnapshot] = useState<{ owner: string; value: DramaPipelineStatus | null } | null>(null);
-    const pipeline = pipelineSnapshot?.owner === pipelineOwner ? pipelineSnapshot.value : null;
     const [pipelineReadErrorOwner, setPipelineReadErrorOwner] = useState<string | null>(null);
-    const pipelineReadFailed = !pipeline && pipelineReadErrorOwner === pipelineOwner;
+    const pipelineReadFailed = pipelineReadErrorOwner === pipelineOwner;
+    const pipeline = !pipelineReadFailed && pipelineSnapshot?.owner === pipelineOwner ? pipelineSnapshot.value : null;
+    const pipelineState = pipeline?.pipelineState ?? pipeline?.pipeline?.status;
+    const paused = pipelineState === "paused" || pipeline?.pause?.paused === true;
+    const [lastRequest, setRequest] = useState<(PipelineRequest & { owner: string }) | null>(null);
+    const pipelineRequest = lastRequest?.owner === pipelineOwner ? lastRequest : undefined;
+    const pipelineBusy = pipelineRequest?.state === "submitting";
+    useEffect(() => { setRequest(null); }, [pipelineOwner]);
+    const pipelineReadVersion = useRef(0);
+    const pipelineSubmitInFlight = useRef<string | null>(null);
     // 各操作的异步回读都使用本次发起时的 owner，旧剧目的迟到响应不能覆盖当前快照。
     const setPipeline = useCallback((update: SetStateAction<DramaPipelineStatus | null>) => {
+        if (activePipelineOwner.current !== pipelineOwner) return;
+        setPipelineReadErrorOwner(null);
         setPipelineSnapshot((previous) => {
             if (activePipelineOwner.current !== pipelineOwner) return previous;
             const priorValue = previous?.owner === pipelineOwner ? previous.value : null;
@@ -632,11 +681,11 @@ function DramaStudioInner() {
         });
     }, [pipelineOwner]);
     /** 运行期轮询信号：流水线运行中，或确有 running 作业（暂停残留的 queued 不计，避免空闲空转）。 */
-    const pipelinePollActive = pipeline?.pipeline?.status === "running"
+    const pipelinePollActive = pipelineState === "running"
         || (pipeline?.jobs || []).some((job) => String(job.status).toLowerCase() === "running")
         || ((pipeline as unknown as { segmentJobs?: Array<Record<string, unknown>> })?.segmentJobs || []).some((job) => String(job.status).toLowerCase() === "running");
     /** 流水线自身轮询的忙判据（含 queued）：有活动才 3s 快轮询，空闲退到 15s，避免空闲时每 3s 打满后端。 */
-    const pipelinePollBusy = pipeline?.pipeline?.status === "running"
+    const pipelinePollBusy = pipelineState === "running"
         || (pipeline?.jobs || []).some((job) => {
             const s = String(job.status || "").toLowerCase();
             return s === "running" || s === "queued";
@@ -648,7 +697,7 @@ function DramaStudioInner() {
             return s === "running" || s === "queued";
         });
 
-    const data = useStudioData(dramaId, query.get("episodeId"), { pollActive: pipelinePollActive });
+    const data = useStudioData(dramaId, query.get("episodeId"), { pollActive: pipelinePollActive, segmentJobs: pipeline?.segmentJobs });
     // 参考图绑定里常有空的 name（历史数据只存 <Picture N>）：把资产真名整理成表，传给段弹窗做兜底。
     const detailAssetNames = useMemo(() => {
         const out: Record<string, string> = {};
@@ -665,42 +714,49 @@ function DramaStudioInner() {
     }, [data.assets]);
     const {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
-        jobCounts, inbox: hookInbox, productionState, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex,
-        sourceChapterTruth, bibleReady, firstSampleReady,
-        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
+        inbox: databaseInbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex, currentSegmentJobs, prodByEpisodeId,
+        sourceChapterTruth, firstSampleReady,
+        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, renameEpisode,
     } = data;
+
+    const hookInbox=source.kind==="folder"?folderInbox:databaseInbox;
 
     // 强一致分集游标：plan_done=true 后设置页的分集方式/结果一律锁写。
     const [planningState, setPlanningState] = useState<{ planDone: boolean; planCursor: number; lastChapterIndex: number }>({ planDone: false, planCursor: 0, lastChapterIndex: 0 });
-    // 区分「规划信号还没拉回来」与「确实正在分集」，避免默认 planDone=false 造成误报。
-    const [planningLoaded, setPlanningLoaded] = useState(false);
+    // 分集游标只控制编辑门禁，不代表调度中。
+    useEffect(() => { setPlanningState({ planDone: false, planCursor: 0, lastChapterIndex: 0 }); }, [pipelineOwner]);
     useEffect(() => {
-        if (!dramaId) { setPlanningState({ planDone: false, planCursor: 0, lastChapterIndex: 0 }); setPlanningLoaded(false); return; }
+        if (!dramaId || source.kind === "folder") return;
         let cancelled = false;
-        setPlanningLoaded(false);
         void fetchDramaPlanningState(dramaId).then((res) => {
             if (!cancelled) {
                 setPlanningState({
                     planDone: Boolean(res.planDone), planCursor: Number(res.planCursor || 0), lastChapterIndex: Number(res.lastChapterIndex || 0),
                 });
-                setPlanningLoaded(true);
             }
-        }).catch(() => { if (!cancelled) setPlanningLoaded(true); });
+        }).catch(() => { /* 规划失败不能当作作业执行中 */ });
         return () => { cancelled = true; };
-    }, [dramaId, episodes.length]);
+    }, [pipelineOwner, dramaId, episodes.length, source.kind]);
 
     const { t } = useTranslation();
     const [controlsOpen, setControlsOpen] = useState(false);
+    const [progressDetailsOpen, setProgressDetailsOpen] = useState(false);
     // 窄屏选集只切换视图，详情仍挂载；不改路由、剧本草稿或浏览器返回栈。
     const [episodeRailOpen, setEpisodeRailOpen] = useState(false);
-    const [manualTab, setManualTab] = useState<TopTab>("制作");
     const sharedAssetCanvasId = currentFolder?.sharedAssetCanvasId || null;
     const directorAsset = useMemo(() => studioDirectorAsset(query, dramaId, rawEpisodes, production, sharedAssetCanvasId),
         [query, dramaId, rawEpisodes, production, sharedAssetCanvasId]);
-    const topTab: TopTab = directorAsset ? "项目资产" : query.has("target") ? "制作" : manualTab;
-    const setTopTab = (tab: TopTab) => {
-        if (query.has("target")) setQuery(studioNavigationParams(query));
-        setManualTab(tab);
+    const requestedTab = query.get("studioTab");
+    const topTab: TopTab = directorAsset ? "项目资产" : query.has("target") ? "制作"
+        : requestedTab === "assets" ? "项目资产" : requestedTab === "settings" ? "设置" : requestedTab === "inbox" ? "待处理" : "制作";
+    const setTopTab = (tab: TopTab, section?: string) => {
+        updateQuery(latest => {
+            const params = studioNavigationParams(latest);
+            if (tab === "制作") params.delete("studioTab");
+            else params.set("studioTab", tab === "设置" ? "settings" : tab === "项目资产" ? "assets" : "inbox");
+            if (section) params.set("studioSection", section); else params.delete("studioSection");
+            return params;
+        });
     };
     const [inboxSegmentFocus, setInboxSegmentFocus] = useState<InboxSegmentFocus | null>(null);
     const inboxNavigationRef = useRef(0);
@@ -711,22 +767,23 @@ function DramaStudioInner() {
     const inspectInboxTask = async (item: StudioInboxItem) => {
         if (!dramaId || !item.runtimeTaskId) return;
         try {
-            const { tasks } = await fetchBackendTasks({ taskId: item.runtimeTaskId });
-            const task = tasks?.length === 1 ? tasks[0] : undefined;
+            const { task } = await fetchBackendTaskReceipt(item.runtimeTaskId);
             if (retryOwnerRef.current !== pipelineOwner) return;
             if (!task || !matchesStudioOriginalTask(task, item, dramaId)) {
                 return void message.warning("未能核对原任务的归属或状态，没有重新提交");
             }
-            const reason = String(task.params?.waitReason || task.error || "");
-            const unknown = Boolean(task.params?.engineObservationBlocked) || (item.observationOnly && task.status !== "succeeded" && task.status !== "cancelled"
-                && (task.status !== "failed" || !reason || isVideoObservationFailure(reason)));
+            const { state, reason } = describeStudioOriginalTask(task, item);
+            const statusMessage = {
+                unknown: "原任务状态尚不能确认，未重新提交。连接恢复后请再次检查。",
+                succeeded: "原任务已完成，请先核对本段已有结果。",
+                recover_media: "原任务已有媒体待保存。请在本段任务里恢复结果，不要再生成。",
+                ended: "原任务已结束。请先核对本段的当前提示词、参考图和已有结果，再决定是否发起新任务。",
+                active: "原任务仍在队列中或未结束，不能重复提交。",
+            }[state];
             modal.info({
                 title: "原任务状态",
                 content: <div className="space-y-1">
-                    <p>{unknown ? "原任务状态尚不能确认，未重新提交。连接恢复后请再次检查。" :
-                        task.status === "succeeded" ? "原任务已完成，请先核对本段已有结果。" :
-                        task.status === "failed" || task.status === "cancelled" ? "原任务已结束。请先核对本段的当前提示词、参考图和已有结果，再决定是否发起新任务。" :
-                        "原任务仍在队列中或未结束，不能重复提交。"}</p>
+                    <p>{statusMessage}</p>
                     {reason ? <p className="break-words text-muted-foreground">{reason}</p> : null}
                 </div>,
             });
@@ -737,7 +794,6 @@ function DramaStudioInner() {
 
     /** 按集核查「打开资产设定」：资产库要选中的真实资产记录（ID+名称+分类）。 */
     const [assetsFocus, setAssetsFocus] = useState<{ assetId: string; name: string; kind: string } | null>(null);
-    const [pipelineBusy, setPipelineBusy] = useState(false);
     const [bannerBusy, setBannerBusy] = useState<"release" | "approve" | null>(null);
     const [splitOpen, setSplitOpen] = useState(false);
     /** 版本记录与对比弹窗：真版本对比，入口在工具菜单；数据全部来自 version-compare API。 */
@@ -745,11 +801,18 @@ function DramaStudioInner() {
     const [filter, setFilter] = useState<EpisodeFilter>("全部");
     const [chapterPickerOpen, setChapterPickerOpen] = useState(false);
     const urlWorkspace = query.get("workspace");
-    // 影策详情区只有 剧本/分镜/成片 三页；工具菜单里的辅助 workspace 也合法，不回退。
+    // 主导航和工具菜单共用同一组可深链的工作区。
     const ALL_WORKSPACES: DirectorWorkspace[] = ["story", "shots", "clips", "overview", "assets", "continuity", "production", "advanced"];
     const workspace = (ALL_WORKSPACES.includes(urlWorkspace as DirectorWorkspace) ? urlWorkspace : "story") as DirectorWorkspace;
-    const activeStudioTab = ((DETAIL_WORKSPACES.includes(workspace as DetailTab) ? workspace : WORKSPACE_PARENT[workspace]) || "story") as DetailTab;
-    const detailTab = activeStudioTab;
+    const activeStudioTab = WORKSPACE_TABS.find(tab => tab.key === workspace || tab.key === WORKSPACE_PARENT[workspace])?.key ?? "story";
+    const detailTab: DetailTab = activeStudioTab === "continuity" ? "shots" : activeStudioTab;
+    const segmentFilter = workspace === "shots" && query.get("studioFilter") === "outdated" ? "outdated" : "all";
+    const setSegmentFilter = (next: "outdated" | "all") => updateQuery(latest => {
+        const params = new URLSearchParams(latest);
+        if (next === "outdated") params.set("studioFilter", next);
+        else params.delete("studioFilter");
+        return params;
+    });
     const [search, setSearch] = useState("");
     // 影策 episode-rail.tsx:78：搜索防抖，输入时列表不卡顿（React 内置 useDeferredValue，纯 UI）。
     const deferredSearch = useDeferredValue(search);
@@ -764,51 +827,48 @@ function DramaStudioInner() {
         setView(next);
         try { localStorage.setItem(episodeViewKey, next); } catch { /* 隐私模式忽略 */ }
     };
-    // 暂停态按剧目持久化（本地后端没有全局 production 记录）
-    const pauseKey = `drama-studio:paused:${dramaId || ""}`;
-    const [paused, setPaused] = useState(() => {
-        try { return localStorage.getItem(pauseKey) === "1"; } catch { return false; }
-    });
-    useEffect(() => {
-        try { setPaused(localStorage.getItem(pauseKey) === "1"); } catch { setPaused(false); }
-    }, [pauseKey]);
-    const setPausedPersist = (value: boolean | ((p: boolean) => boolean)) => {
-        setPaused((current) => {
-            const next = typeof value === "function" ? value(current) : value;
-            try { localStorage.setItem(pauseKey, next ? "1" : "0"); } catch { /* 隐私模式忽略 */ }
-            return next;
-        });
-    };
     /** 自动暂停的真实原因来自后端 status.pause.reason；缺省才用横幅默认文案。 */
-    const backendPauseReason = String(pipelinePauseOf(pipeline)?.reason || pipeline?.pipeline?.pause_reason || "");
+    const backendPauseReason = String(pipeline?.pause?.reason || pipeline?.pipeline?.pause_reason || "");
     /** 后端 pause_reason 是稳定码（manual / budget_exceeded:spent/limit），界面显示为可操作文案。 */
     const pauseReasonLabel = (reason: string) => reason === "manual" || reason === ""
         ? ""
         : reason.startsWith("budget_exceeded:")
             ? `预算已耗尽（${reason.slice("budget_exceeded:".length).replace("/", " / ")} 微积分）；请在设置中提高预算后继续制作。`
             : reason;
+    const pauseExplanation = pauseReasonLabel(backendPauseReason) || t("studioLayout.pauseExplanation");
     const [queueOpen, setQueueOpen] = useState(false);
+    const shortQueue = useSyncExternalStore(subscribeStudioViewport, shortStudioViewport, () => false);
     const [queueFocusEpisode, setQueueFocusEpisode] = useState<string | null>(null);
     const [queueFilter, setQueueFilter] = useState<"all" | "active" | "failed">("all");
     type QueueJob = {
         id: string; title: string; error: string; prompt?: string; status: string; episodeId?: string; kind?: string;
         createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number;
-        runtimeTaskId?: string; waitReason?: string; stage?: string; attempt?: number;
+        runtimeTaskId?: string; waitKind?: string; waitReason?: string; stage?: string; attempt?: number;
+        jobId?: string; stopVersion?: string;
+        logOnly?: boolean; aggregateFailure?: boolean; historicalSegmentJob?: boolean;
+        batchTargetIds?: readonly string[];
+        batchSubmitted?: readonly { id: string; taskId: string; status?: string }[];
+        rawAttempts?: unknown;
         /** 段级行：来自该段最近一条 generation_logs，详情弹窗按影策样式展示模型与提示词。 */
         model?: string;
         workflow?: string;
         segmentId?: string;
+        titleTargetId?: string;
+        isSegment?: boolean;
+        segmentTitle?: string;
         attempts?: QueueAttemptRecord[];
         inputs?: Array<Record<string, unknown>> | null;
         outputs?: Array<Record<string, unknown>> | null;
         inputCounts?: Record<string, unknown> | null;
         generationLogId?: string | null;
+        scriptExecution?: { phase: string; operationId?: string; model?: string; modelConfirmed?: boolean; taskId?: string };
     };
     const [queueDetail, setQueueDetail] = useState<(QueueJob & { segmentUnavailable?: boolean }) | null>(null);
     useEffect(() => { setQueueDetail(null); }, [pipelineOwner]);
-    const [queueAttempts, setQueueAttempts] = useState<BackendGenerationLog[] | null>(null);
-    /** 详情日志与选中作业的关联口径：job=按 runtimeTaskId 命中本作业；episode=仅本集上下文（非本作业）。 */
-    const [queueLogScope, setQueueLogScope] = useState<"job" | "episode" | "none">("none");
+    const [queueLogResult, setQueueLogResult] = useState<{ key: string; logs: BackendGenerationLog[]; error?: string } | null>(null);
+    const queueLogKey = queueDetail ? JSON.stringify([queueDetail.id, queueDetail.generationLogId, queueDetail.scriptExecution?.taskId || queueDetail.runtimeTaskId]) : "";
+    const queueAttempts = queueLogResult?.key === queueLogKey ? queueLogResult.logs : null;
+    const queueLogError = queueLogResult?.key === queueLogKey ? queueLogResult.error : undefined;
     // 队列行只来自流水线作业（影策 DramaJob）：generation_logs 是单次模型请求，
     // 在作业详情里按 runtimeTaskId 查看，不单独占一行（影策队列没有这种行）。
     /** 影策 job-detail.tsx:105-128 的 facts：只取该作业自己的真实字段，缺失显示「—」。 */
@@ -825,11 +885,9 @@ function DramaStudioInner() {
         // 属于各自那一轮，不能拿来当本轮尝试数；详情下方会说明两套计数的关系。
         const attempts = typeof queueDetail?.attempt === "number"
             ? queueDetail.attempt
-            : queueLogScope === "job" && queueAttempts
-                ? queueAttempts.length
-                : null;
+            : null;
         return { joined, started, ended, elapsed, attempts };
-    }, [queueDetail?.startedAt, queueDetail?.finishedAt, queueDetail?.createdAt, queueDetail?.durationMs, queueDetail?.attempt, queueLogScope, queueAttempts]);
+    }, [queueDetail?.startedAt, queueDetail?.finishedAt, queueDetail?.createdAt, queueDetail?.durationMs, queueDetail?.attempt]);
     /** 「尝试记录」展示顺序：后端数组最旧在前（slice(-20) 保留最近 20 条），这里按时间倒序。 */
     const queueDetailAttempts = useMemo(() => (queueDetail?.attempts || []).slice().reverse(), [queueDetail]);
     // 影策 AttemptCard 的参数与结果都取「这一次提交的 task」：本地对应按 runtimeTaskId 命中的生成日志。
@@ -837,22 +895,35 @@ function DramaStudioInner() {
     // 不是父任务 id，按父 id 过滤会整段落空、输入/产物全消失）。
     const queueDetailLog = useMemo(() => {
         if (!queueAttempts?.length) return undefined;
-        const byLogId = queueDetail?.generationLogId
-            ? queueAttempts.find((l) => String(l.id || "") === String(queueDetail.generationLogId))
-            : undefined;
-        if (byLogId) return byLogId;
+        if (queueDetail?.scriptExecution && !queueDetail.scriptExecution.taskId) return undefined;
         return pickQueueDetailLog(queueAttempts, {
-            runtimeTaskId: String(queueDetail?.runtimeTaskId || ""),
-            segmentId: String(queueDetail?.segmentId || ""),
+            runtimeTaskId: queueDetail?.scriptExecution ? String(queueDetail.scriptExecution.taskId || "") : String(queueDetail?.runtimeTaskId || ""),
+            logId: queueDetail?.generationLogId || undefined,
             jobStatus: String(queueDetail?.status || ""),
         });
-    }, [queueAttempts, queueDetail?.generationLogId, queueDetail?.segmentId, queueDetail?.status, queueDetail?.runtimeTaskId]);
-    /** 弹窗实际展示的模型：段行自带 model 优先；没有时回退到认领日志的 model/workflow（同一次生成的真值）。 */
-    const queueDetailModel = String(queueDetail?.model || queueDetailLog?.model || queueDetailLog?.workflow || "");
+    }, [queueAttempts, queueDetail?.generationLogId, queueDetail?.segmentId, queueDetail?.status, queueDetail?.runtimeTaskId, queueDetail?.scriptExecution]);
+    const scriptExecution = queueDetail?.scriptExecution;
+    const detailRuntimeId = scriptExecution ? String(scriptExecution.taskId || "") : String(queueDetail?.runtimeTaskId || "");
+    const [detailReceipt, setDetailReceipt] = useState<{ id: string; model: string; prompt: string; status: string; error?: string | null } | null>(null);
+    useEffect(() => {
+        setDetailReceipt(null);
+        if (!detailRuntimeId) return;
+        const controller = new AbortController();
+        void fetchBackendTaskReceipt(detailRuntimeId, controller.signal).then(({ task }) => {
+            if (controller.signal.aborted || task?.id !== detailRuntimeId) return;
+            setDetailReceipt({ id: task.id, status: task.status, error: task.error, model: String(task.model || task.input?.model || ""), prompt: typeof task.input?.prompt === "string" ? task.input.prompt : "" });
+        }).catch(() => {});
+        return () => controller.abort();
+    }, [detailRuntimeId, queueDetail?.isSegment, queueDetail?.status]);
+    const exactReceipt = detailReceipt?.id === detailRuntimeId ? detailReceipt : null;
+    const queueDetailModel = scriptExecution
+        ? String(exactReceipt?.model || scriptExecution.model || (scriptExecution.phase === "authored" ? "人工分镜（无需模型）" : ["running", "queued"].includes(queueDetail?.status || "") ? "正在解析模型" : "未记录"))
+        : String(queueDetail?.model || queueDetailLog?.model || exactReceipt?.model || queueDetailLog?.workflow || "");
     /** 弹窗实际展示的提示词：段行自带 prompt 优先；没有时回退到认领日志的 prompt。 */
-    const queueDetailPrompt = String(queueDetail?.prompt || queueDetailLog?.prompt || "");
+    const queueDetailPrompt = String(queueDetail?.prompt || (scriptExecution && !detailRuntimeId ? "" : queueDetailLog?.prompt || exactReceipt?.prompt || ""));
     /** 任务标识：作业自身的 runtimeTaskId；段行没有时回退到认领日志的 runtimeTaskId（可复制核查）。 */
-    const queueDetailTaskId = String(queueDetail?.runtimeTaskId || queueDetailLog?.runtimeTaskId || "");
+    const queueDetailTaskId = String(detailRuntimeId || scriptExecution?.operationId || (!scriptExecution ? queueDetailLog?.runtimeTaskId : "") || queueDetail?.jobId || "");
+    const queueDetailIdLabel = detailRuntimeId || (!scriptExecution && queueDetailLog?.runtimeTaskId) ? "任务标识" : scriptExecution?.operationId ? "分场请求标识" : "作业标识";
     /** 工作流：段行自带 workflow 优先；没有时回退到认领日志的 workflow（与模型同为日志真值）。 */
     const queueDetailWorkflow = String(queueDetail?.workflow || queueDetailLog?.workflow || "");
     const queueDetailParams = useMemo<Array<[string, string]>>(() => {
@@ -885,6 +956,9 @@ function DramaStudioInner() {
             pick("张数", "count", "n"),
             pick("同步声音", "videoGenerateAudio"),
         ]) if (item) rows.push(item);
+        const firstPass = params.firstPassVideoSizeEstimate as { width?: unknown; height?: unknown } | undefined;
+        if (typeof firstPass?.width === "number" && typeof firstPass.height === "number" && firstPass.width > 0 && firstPass.height > 0)
+            rows.push(["首轮尺寸估算", `${firstPass.width} × ${firstPass.height}`]);
         const refs = Number(counts.references ?? counts.images ?? 0);
         if (refs > 0) rows.push(["参考图", `${refs} 张`]);
         const mode = String(flat.mode || flat.taskMode || "");
@@ -918,18 +992,29 @@ function DramaStudioInner() {
         const source = fromRow && fromRow.length ? fromRow : (Array.isArray(queueDetailLog?.references) ? (queueDetailLog!.references as Array<Record<string, unknown>>) : []);
         return normalizeQueueDetailInputs(source, backendMediaUrl);
     }, [queueDetail?.inputs, queueDetailLog]);
-    const queueDetailError = queueDetailCurrentError({ status: queueDetail?.status, error: queueDetail?.error });
+    const exactEngineError = queueDetailLog?.status === "failed" ? queueDetailLog.error : exactReceipt?.status === "failed" ? exactReceipt.error : undefined;
+    const queueDetailError = studioQueueWaitKind(queueDetail || {}) ? "" : queueDetailCurrentError({
+        status: queueDetail?.status, error: queueDetail?.error, exactLogError: exactEngineError,
+    });
+    // A scheduler's summary may be truncated or generic; show the original
+    // exact receipt too, but never duplicate identical error text.
+    const engineErrorDetail = queueDetailError && exactEngineError && !queueDetailError.includes(exactEngineError) ? exactEngineError : "";
     // #2 剪映草稿预检弹窗：真预检 API 的三分类清单（可用 / 缺失 / 旧版本是可用子集）。
     const [jianyingOpen, setJianyingOpen] = useState(false);
     const [jianyingRoot, setJianyingRoot] = useState(() => {
         try { return localStorage.getItem("drama-studio:jianying-root") || JIANYING_ROOT_WIN; } catch { return JIANYING_ROOT_WIN; }
     });
     const [jianyingCaptions, setJianyingCaptions] = useState(true);
+    const [jianyingExtras,setJianyingExtras]=useState({includeStoryboard:false,includeReviewReport:false,includeFinalPreview:false});
+    const [jianyingHistoryVersion,setJianyingHistoryVersion]=useState(0);
     const [jianyingPreview, setJianyingPreview] = useState<DramaJianyingDraftPreview | null>(null);
     const [jianyingLoading, setJianyingLoading] = useState(false);
+    const jianyingRequestId = useRef(0);
     // 影策 asset-transfer.tsx:446：预检失败内联持久错误（role=alert），关掉 toast 也不丢。
     const [jianyingError, setJianyingError] = useState("");
     const [jianyingRequested, setJianyingRequested] = useState(false);
+    // 一键导入（服务端直写本机剪映草稿目录 + 登记草稿列表）的结果；null 表示本轮预检后还没导入成功。
+    const [jianyingImported, setJianyingImported] = useState<JianyingLocalImportResult | null>(null);
     const [jianyingSkipMissing, setJianyingSkipMissing] = useState(false);
     const [jianyingSkipStale, setJianyingSkipStale] = useState(false);
     // #5 一键打包全部资产：多选剧集 + 媒体/提示词选项。
@@ -940,67 +1025,58 @@ function DramaStudioInner() {
     // #6 导入资产包：先预览 plan 再确认写入。
     const [importModalOpen, setImportModalOpen] = useState(false);
     const [importPack, setImportPack] = useState<DirectorPack | null>(null);
+    const folderImportTarget = useRef<{ sessionId:string; episodeId:string; expectedHash:string } | null>(null);
     const [importFileName, setImportFileName] = useState("");
     const [importRefs, setImportRefs] = useState(true);
     const [importPrompts, setImportPrompts] = useState(true);
     // 详情弹窗的任务是否活跃收敛成基础类型，避免 episodes 数组身份变化重启轮询。
     // 影策 job-detail.tsx:72 refetchInterval: running/queued ? 3000 : false。
-    const queueDetailRuntimeTaskId = String(queueDetail?.runtimeTaskId || "");
-    const queueDetailSegmentId = String(queueDetail?.segmentId || "");
+    const queueDetailRuntimeTaskId = detailRuntimeId;
     const queueDetailActive = ["running", "queued", "waiting", "pending", "checking", "compiling", "applying"]
         .includes(String(queueDetail?.status || "").toLowerCase());
     useEffect(() => {
-        if (!queueDetail) { setQueueAttempts(null); setQueueLogScope("none"); return; }
+        if (!queueDetail) { setQueueLogResult(null); return; }
         // 影策作业详情只列「这个任务自己的重试历史」。本地流水线阶段作业没有 runtimeTaskId，
         // 拿不到作业级日志时宁可不列，也不把本集其它任务的历史日志混进来当成本作业的重试记录。
-        // 例外：段行 segmentId 是制作稿段 id，日志里是画布段 id（桥在 params.submission.numbering）；
-        // 没有 runtimeTaskId 时按本集画布拉日志、按 numbering.segmentId 认领本段最新一条补模型/参数/产物。
-        if (!queueDetailRuntimeTaskId && !queueDetailSegmentId) {
-            setQueueAttempts([]); setQueueLogScope("none");
+        // 无精确任务或日志 ID 时不认领本段其他尝试的日志。
+        if (!queueDetailRuntimeTaskId && !queueDetail.generationLogId) {
+            setQueueLogResult(null);
             return;
         }
         let alive = true;
         let timer: ReturnType<typeof setTimeout> | null = null;
         let active = queueDetailActive;
-        setQueueLogScope("job");
-        const episodeCanvasId = queueDetail?.episodeId
-            ? String(episodes.find((ep) => ep.id === queueDetail.episodeId)?.canvasId || "")
-            : "";
+        const controller = new AbortController();
         // 弹窗开着且任务含 running/queued 时每 3 秒真拉一次 generation logs，全部终态即停。
         const load = () => {
             // 详情弹窗必须读全量日志：summary=true 会把 params 清成 {}（server.ts:1949-1953），
             // 「请求参数」表取自这里真实返回的 params，不用 summary 的假空值充数。
-            // 父任务精确日志（generationLogId）是子任务日志，按父 runtimeTaskId 查必空；此时按本集画布拉并按 id 认领。
+            // 父任务精确日志（generationLogId）是子任务日志，按精确 ID 单条读取。
             const exactLogId = String(queueDetail?.generationLogId || "");
-            const request = queueDetailRuntimeTaskId && !exactLogId
-                ? fetchBackendGenerationLogs({ runtimeTaskId: queueDetailRuntimeTaskId, limit: 50 })
-                : fetchBackendGenerationLogs({ projectId: episodeCanvasId || undefined, limit: 200 });
+            const request = exactLogId
+                ? fetchBackendGenerationLog(exactLogId, controller.signal).then(r => ({ logs: r.log ? [r.log] : [] }))
+                : fetchBackendGenerationLogs({ runtimeTaskId: queueDetailRuntimeTaskId, limit: 50 }, controller.signal);
             void request
                 .then((r) => {
                     if (!alive) return;
                     // 后端过滤之外再精确过滤一次：有 taskId 先认领精确日志（父任务下发的 generationLogId），
-                    // 否则只留 runtimeTaskId 精确命中；无 taskId 时按段认领并排除与终态矛盾的日志。
-                    const scopedLogs = exactLogId
-                        ? (r.logs || []).filter((l) => String(l.id || "") === exactLogId)
-                        : queueDetailRuntimeTaskId
-                            ? (r.logs || []).filter((l) => String(l.runtimeTaskId || "") === queueDetailRuntimeTaskId)
-                            : (() => { const one = pickQueueDetailLog(r.logs || [], { segmentId: queueDetailSegmentId, jobStatus: String(queueDetail.status || "") }); return one ? [one] : []; })();
-                    setQueueAttempts(scopedLogs);
-                    // 已有日志以日志真实状态为准；尚未拉到日志时沿用任务状态等待日志出现。
-                    active = scopedLogs.length
-                        ? scopedLogs.some((l) => l.status === "running" || l.status === "queued")
-                        : active;
+                    // 否则只留 runtimeTaskId 精确命中，不按段号猜测。
+                    const scopedLogs = (r.logs || []).filter(l => exactLogId
+                        ? l.id === exactLogId : l.runtimeTaskId === queueDetailRuntimeTaskId);
+                    setQueueLogResult({ key: queueLogKey, logs: scopedLogs });
+                    // 父作业未终态时，即使子日志已结束也继续等待归档/回写。
+                    active = queueDetailActive || scopedLogs.some(l => l.status === "running" || l.status === "queued");
                     if (active) timer = setTimeout(load, 3000);
                 })
-                .catch(() => {
+                .catch(error => {
                     if (!alive) return;
-                    setQueueAttempts([]);
+                    setQueueLogResult({ key: queueLogKey, logs: [], error: error instanceof Error ? error.message : String(error) });
                     if (active) timer = setTimeout(load, 3000);
                 });
         };
         load();
-        return () => { alive = false; if (timer) clearTimeout(timer); };
-    }, [queueDetail?.id, queueDetailRuntimeTaskId, queueDetailSegmentId, queueDetailActive]);
+        return () => { alive = false; controller.abort(); if (timer) clearTimeout(timer); };
+    }, [queueLogKey, queueDetailRuntimeTaskId, queueDetailActive]);
     /** #6 真实导入计划：全部数量从已解包的 DirectorPack 内容算出，不编造接口或数字。 */
     const importPlan = useMemo(() => {
         if (!importPack) return null;
@@ -1033,9 +1109,16 @@ function DramaStudioInner() {
     const jianyingMissing = jianyingPreview?.missingSegments ?? 0;
     const jianyingStale = jianyingPreview?.staleSegments ?? 0;
     const [studioSettings, setStudioSettings] = useState<StudioProductionSettings>(() => loadStudioSettings(dramaId));
+    const updateVoiceProfiles = (update: (profiles: StudioVoiceProfile[]) => StudioVoiceProfile[]) => {
+        if (!dramaId) throw new Error("Missing drama");
+        const voiceProfiles = saveStudioVoiceProfiles(dramaId, update);
+        setStudioSettings(previous => ({ ...previous, voiceProfiles }));
+    };
     const globalVideoModel = useConfigStore((state) => state.config.videoModel);
     const [savingSettings, setSavingSettings] = useState(false);
     const [busy, setBusy] = useState<string | null>(null);
+    /** 剪映 ZIP 导出（"export"）与一键导入（"import"）共用的忙碌闸门：任一进行中都不允许重复点击。 */
+    const jianyingBusy = busy === "export" || busy === "import";
     const bulkRetryInFlight = useRef(false);
     const retryConfirmOpen = useRef(false);
     // 段卡「生成」防重入：segments/generate 串行 resolve+预检要数秒到十余秒，按钮原先无忙碌态，
@@ -1046,6 +1129,7 @@ function DramaStudioInner() {
     // 重新改编按集独立（影策每集一个 rescript.isPending）：改编 A 集不占住 B 集的改编按钮，
     // 也不把全局 busy 置真影响其它页签操作。按钮各自显示「改编中…」loading。
     const [rescriptingIds, setRescriptingIds] = useState<ReadonlySet<string>>(() => new Set<string>());
+    const rescriptInFlight = useRef(new Set<string>());
     const markRescripting = (id: string, on: boolean) => setRescriptingIds((prev) => updateRescriptingIds(prev, id, on));
     // 成片合成同样按集独立（影策 composeFinal.isPending）：合成 A 集不把 B 集的合成按钮改成「合成中…」，
     // 也不占住改编/段生成等其它操作。
@@ -1064,33 +1148,45 @@ function DramaStudioInner() {
 
     // 删集确认弹窗：客户端初判可先给快速确认，最终以服务端 409 为准动态切换成输入确认。
     const [episodeDeleteDraft, setEpisodeDeleteDraft] = useState<EpisodeDeleteDraft | null>(null);
+    const [episodeSplitDraft, setEpisodeSplitDraft] = useState<StudioEpisode | null>(null);
     const [episodeDeleteTyped, setEpisodeDeleteTyped] = useState("");
 
     // 剧目切换时重载该剧目的制作设置
     useEffect(() => { setStudioSettings(loadStudioSettings(dramaId)); }, [dramaId]);
 
-    // 全自动流水线状态轮询：有活动作业时 3s（对齐影策调度器 tick），空闲时退到 15s。
-    // status.jobs 已含终态历史。history=1 只是同一组作业的末 120 条，不能把旧轮次并回本次快照。
+    // 轮询、手动刷新与操作后的回读共用同一条路径，提交前发出的慢响应不能覆盖新回执。
+    const readPipeline = useCallback(async () => {
+        if (!dramaId || source.kind === "folder" || activePipelineOwner.current !== pipelineOwner) return;
+        if (!connected) return useBackendStore.getState().checkConnection();
+        const version = ++pipelineReadVersion.current;
+        const status = await fetchDramaPipelineStatus(dramaId).catch(() => null);
+        if (pipelineReadVersion.current !== version || activePipelineOwner.current !== pipelineOwner) return;
+        if (!status?.ok || (status.pipeline?.drama_id && status.pipeline.drama_id !== dramaId)) {
+            setPipelineReadErrorOwner(pipelineOwner);
+            return;
+        }
+        setPipeline(prev => pipelineStateSignature(prev) === pipelineStateSignature(status) ? prev : status);
+        setRequest(prev => prev?.owner === pipelineOwner && prev.state !== "submitting"
+            && (prev.state !== "rejected" || (status.pipelineState ?? status.pipeline?.status) !== "draft") ? null : prev);
+    }, [connected, dramaId, pipelineOwner, setPipeline]);
+
     useEffect(() => {
         if (!dramaId || !connected) { setPipeline(null); return; }
-        let alive = true;
-        const poll = () => {
-            // 不因 document.hidden 跳过流水线轮询：隐藏标签（含自动化验收页）底部计数须与后端一致；空闲间隔 15s 成本可接受。
-            void fetchDramaPipelineStatus(dramaId).then(s => {
-                if (!alive) return;
-                if (!s?.ok) { setPipelineReadErrorOwner(pipelineOwner); return; }
-                setPipelineReadErrorOwner(null);
-                setPipeline(prev => pipelineStateSignature(prev) === pipelineStateSignature(s) ? prev : s);
-                // 影策单一真值：状态字段就是 running/paused。每次轮询用后端 pause 校正 UI，
-                // 不让 localStorage 的本地态长期盖住后端（重新改编等动作在后端清 pause 后横幅必须消失）。
-                const pause = pipelinePauseOf(s);
-                if (pause && pause.paused !== undefined) setPaused(Boolean(pause.paused));
-            }).catch(() => { if (alive) setPipelineReadErrorOwner(pipelineOwner); });
+        void readPipeline();
+        return () => { pipelineReadVersion.current++; };
+    }, [dramaId, connected, readPipeline, setPipeline]);
+    useEffect(() => {
+        if (!dramaId || !connected) return;
+        let polling = false;
+        const poll = async () => {
+            if (polling) return;
+            polling = true;
+            try { await readPipeline(); }
+            finally { polling = false; }
         };
-        poll();
         const timer = window.setInterval(poll, pipelinePollBusy ? 3000 : 15000);
-        return () => { alive = false; window.clearInterval(timer); };
-    }, [dramaId, connected, pipelinePollBusy, pipelineOwner, setPipeline]);
+        return () => window.clearInterval(timer);
+    }, [dramaId, connected, pipelinePollBusy, readPipeline]);
 
     /** 制作设置真实驱动流水线：审阅方式/生成节奏 + 全部制作设置作为 options 下发到后端运行期。
      *  后端 startSchema 接受 options（模型/思考等级/视频模型/参考图上限/并发/分镜规则），各 job 消费点真实读取。 */
@@ -1125,7 +1221,7 @@ function DramaStudioInner() {
             },
             // 剧目没单独选视频模型时跟随全局默认；否则改全局默认对已开工的剧目永远不生效。
             videoModel: studioSettings.videoModel.trim() || String(globalVideoModel || "").trim() || undefined,
-            referenceLimit: studioSettings.referenceLimit || undefined,
+            referenceLimit: studioSettings.referenceLimit,
             independent: studioSettings.continuationMode === "parallel",
             imageModelsByKind: {
                 ...(studioSettings.characterImageModel ? { character: studioSettings.characterImageModel } : {}),
@@ -1159,10 +1255,10 @@ function DramaStudioInner() {
     const segmentJobsForDone = Array.isArray((pipeline as unknown as { segmentJobs?: unknown[] })?.segmentJobs)
         ? (pipeline as unknown as { segmentJobs: Array<Record<string, unknown>> }).segmentJobs : [];
     const allJobs = [...(pipeline?.jobs || []), ...segmentJobsForDone];
-    const pipelineAllDone = Boolean(pipeline?.jobs?.length) && allJobs.every((j) => String(j.status || "").toLowerCase() === "succeeded");
-    // 影策暂停按钮看后端 production.status，不是「每集都完成」的本地派生：重新改编会把后端流水线
-    // 重新置 running，此时即使集状态还停在已完成，也必须继续显示暂停/继续入口。
-    const showProductionControls = !pipelineAllDone || productionState.stage !== "done";
+    const pipelineAllDone = episodes.length > 0 && counts["已完成"] === episodes.length && Boolean(pipeline?.jobs?.length) && allJobs.every((j) => String(j.status || "").toLowerCase() === "succeeded");
+    // 在制集只有完成且作业全成功时才收起控制；建档刚完成不能被误报为全剧完成。
+    const showProductionControls = !pipelineAllDone || paused;
+    const scriptReviews = useMemo(() => pendingScriptReviews(pipeline).filter(review => episodes.some(ep => ep.id === review.episodeId && !ep.archived)), [pipeline, episodes]);
     const formalRecoveryItems = useMemo(() => pipelineRecoveryItems(pipeline, episodes), [pipeline, episodes]);
     const batchRecoveryJobs = useMemo(() => studioBulkRetryTargets(formalRecoveryItems), [formalRecoveryItems]);
     const pipelineFailedCount = formalRecoveryItems.length;
@@ -1171,47 +1267,35 @@ function DramaStudioInner() {
         - formalRecoveryItems.filter(item => item.observationOnly && !item.retryExhausted).length);
     const pipelineModeLabel = `${studioSettings.reviewMode === "auto" ? "全自动" : studioSettings.reviewMode === "sample" ? "样片确认" : "每集审阅"} · ${studioSettings.mediaMode === "auto" ? "自动出片" : "手动放行"}`;
 
-    const handlePipelineStart = () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        setPipelineBusy(true);
-        void (async () => {
-            try {
-                const running = pipeline?.pipeline?.status === "running";
-                if (running) { await pauseDramaPipeline(dramaId); message.success("已暂停全自动流水线"); }
-                else { await startDramaPipeline(dramaId, pipelineOpts); message.success(`流水线已启动（${pipelineModeLabel}）：脚本→拆镜→资产→提示词→视频→成片按设置推进`); }
-                setPipeline(await fetchDramaPipelineStatus(dramaId));
-            } catch (error) { message.error(`操作失败：${(error as Error).message}`); }
-            finally { setPipelineBusy(false); }
-        })();
-    };
-
     /**
      * 按章编辑原文 →「确定(保存并重新改编)」：走服务端 rescript 真链（清旧分镜→按新稿重拆→同步画布），
      * 轮询本集 script 作业到终态后刷新真值；instruction（写作技能/钩子悬念/分镜规则/思考深度）原样透传。
      */
     const runRescript = async (episodeId: string, instruction?: string, model?: string, options?: Record<string, unknown>) => {
         if (!dramaId) throw new Error("尚未选择剧目");
-        // 影策 RescriptDramaEpisode → requestDramaWork：显式改编先恢复制作，再提交重拆镜。
-        // 恢复失败（预算/模型）会抛错，由调用方就地提示，不把作业排进永远不派发的队列。
-        await resumeIfPaused();
+        // 重编由后端原子接纳，仅临时恢复该集的 script。先调用全剧 resume 会放行旧段或其他集。
         const res = await rewriteDramaEpisodeScript(episodeId, { instruction, model, options });
         if (!res?.ok) throw new Error("重新改编提交失败");
+        if (activePipelineOwner.current !== pipelineOwner) return "ended" as const;
         // 新作业排在队列尾部（排队桶按加入时间升序），面板只露出前几行时用户会以为没提交。
         // 展开队列并在该集作业到达后滚到可见位置。
         setQueueOpen(true);
         setQueueFocusEpisode(episodeId);
         const deadline = Date.now() + 6 * 60 * 1000;
         let failed = "";
-        let done = false;
+        let outcome: "done" | "review" | "submitted" | "ended" = "submitted";
         let failedStreak = 0;
         while (Date.now() < deadline) {
-            const status = await fetchDramaPipelineStatus(dramaId);
+            if (activePipelineOwner.current !== pipelineOwner) return "ended" as const;
+            const status = await fetchDramaPipelineStatus(dramaId).catch(() => null);
             // 改编脚本作业是真 pipeline job；本循环独占等待时若不同步队列共用的 pipeline state，
             // 队列/状态栏会一直读改编提交前的旧快照（0 运行中），看起来像「改编没进队列」。
             // 用同一份 signature 去重，避免无变化也触发整页重渲染。
             if (status?.ok) setPipeline(prev => pipelineStateSignature(prev) === pipelineStateSignature(status) ? prev : status);
-            const job = (status?.jobs || []).find((j) => String(j.episodeId) === episodeId && String(j.stage) === "script");
-            if (job && String(job.status) === "succeeded") { done = true; break; }
+            const candidates = (status?.jobs || []).filter((j) => String(j.episodeId) === episodeId && String(j.stage) === "script" && (!res.jobId || j.id === res.jobId));
+            const job = (res.manualRescriptId ? candidates.find(j => j.manualRescriptId === res.manualRescriptId) : undefined) || candidates[0];
+            const terminal = status?.ok ? rescriptPollResult(job, res.manualRescriptId) : undefined;
+            if (terminal) { outcome = terminal; break; }
             // 后端失败会带退避自动 requeue，单次 failed 是重试中间态；连续多次仍 failed 才判终态。
             if (job && String(job.status) === "failed") {
                 failedStreak += 1;
@@ -1219,37 +1303,28 @@ function DramaStudioInner() {
             } else failedStreak = 0;
             await new Promise((resolve) => setTimeout(resolve, 2000));
         }
-        setPipeline(await fetchDramaPipelineStatus(dramaId));
-        await refreshAll();
+        await Promise.allSettled([readPipeline(), refreshAll()]);
         if (failed) throw new Error(failed);
-        return done;
+        return outcome;
     };
 
-    /** 影策「全部生成视频·N集」确认弹窗（对齐 detail.tsx:320-328），确认后启动全自动流水线。 */
+    /** Show and freeze the exact admission list. This API starts the drama pipeline, not an exclusive per-episode run. */
     const confirmReleaseAll = () => {
+        if(source.kind==="folder"){requestFolderProduction(studioMediaAdmissionTargets(episodes).map(ep=>ep.id));return;}
+        if (folderBlock() || cannotToggle) return;
+        const targets = studioMediaAdmissionTargets(episodes);
+        if (!targets.length) return void message.info("当前没有可加入制作的分集");
         modal.confirm({
-            title: `为 ${awaitingCount} 集开始生成视频？`,
-            content: "会生成角色、道具与场景参考图，并按剧情段为这些集生成带对白与音效的视频。建议先挑一集生成，确认画风与角色形象后再全部开始。",
-            okText: "全部开始",
+            title: `为 ${targets.length} 集开始生成视频？`,
+            content: <div className="space-y-2">
+                <p>本次将以下分集加入全剧制作流水线，按当前制作设置补齐素材、提示词并生成视频。</p>
+                <ul className="max-h-40 overflow-auto pl-4 list-disc">{targets.map(ep => <li key={ep.id}>第 {ep.no} 集 · {ep.title}</li>)}</ul>
+                <p>本操作启动全剧流水线。其他已获授权的作业也可继续执行；如只希望制作某一段，请使用该段的生成入口。</p>
+            </div>,
+            okText: "确认启动本剧",
             cancelText: "再看看",
             centered: true,
-            onOk: () => {
-                if (!dramaId) return;
-                void (async () => {
-                    try {
-                        // 影策 ReleaseDramaMedia → requestDramaWork：暂停时显式产出先恢复。
-                        await resumeIfPaused();
-                        // 「全部开始」是用户亲手点名：把等待中的集（有分镜、未成片、未归档）显式传给后端，
-                        // plan 才会对这批老集放宽「已有分镜不再自动编排」的闸门，否则点了也推不动。
-                        const startTargets = episodes
-                            .filter((ep) => !ep.archived && Number(ep.publishedVersion || 0) === 0 && Number(ep.segmentCount || 0) > 0)
-                            .map((ep) => ep.id);
-                        await startDramaPipeline(dramaId, startTargets.length ? { ...pipelineOpts, episodes: startTargets } : pipelineOpts);
-                        message.success(`已为 ${awaitingCount} 集启动生成（${pipelineModeLabel}）`);
-                        setPipeline(await fetchDramaPipelineStatus(dramaId));
-                    } catch (error) { message.error(`操作失败：${(error as Error).message}`); }
-                })();
-            },
+            onOk: () => changePipeline("开始制作", false, false, targets.map(ep => ep.id)),
         });
     };
 
@@ -1261,7 +1336,7 @@ function DramaStudioInner() {
                 // 视频模型等运行选项热更新到 Backend：不必等下一次「开始制作」，
                 // 同时把视频模型写进各分集 H3 Clip，避免段卡「重新生成」仍索引到旧模型。
                 await updateDramaPipelineOptions(dramaId, pipelineOpts.options as Record<string, unknown>);
-                localStorage.setItem(`drama-studio:settings:${dramaId}`, JSON.stringify(studioSettings));
+                localStorage.setItem(`drama-studio:settings:${dramaId}`, JSON.stringify({ ...studioSettings, voiceProfiles: loadStudioSettings(dramaId).voiceProfiles }));
                 // 参考图模型真实落点：写进当前集制作稿的 settings.imageModelsByKind。
                 // backend/drama/canvas-inputs.ts:143 生成参考图时按 character/scene/prop 读该字段，真实生效。
                 const imageModelsByKind: Record<string, string> = {};
@@ -1291,25 +1366,13 @@ function DramaStudioInner() {
         })();
     };
 
-    // 剧目切换：写回 URL，episodeId 清空让详情落到最新一集。
-    useEffect(() => {
-        if (!dramaId) return;
-        if (urlDramaId !== dramaId) {
-            const next = studioNavigationParams(query);
-            next.set("dramaId", dramaId);
-            next.delete("episodeId");
-            setQuery(next, { replace: true });
-        }
-    }, [dramaId, urlDramaId, query, setQuery]);
-
-    // 没有指定 episodeId 时，选中进度最靠前的一集（便于继续制作）。
-    useEffect(() => {
-        if (loading || episodes.length === 0 || query.get("episodeId")) return;
-        const focus = episodes.find((ep) => ep.status === "制作中") || episodes[episodes.length - 1];
-        const next = studioNavigationParams(query);
-        next.set("episodeId", focus.id);
-        setQuery(next, { replace: true });
-    }, [loading, episodes, query, setQuery]);
+    // Normalize initial defaults before input is painted, preserving newer tab/episode
+    // intents and using one owner-scoped replacement rather than two competing effects.
+    const focusEpisodeId = !loading && episodes.length
+        ? (source.kind === "folder" ? episodes[0] : (episodes.find(ep => ep.status === "制作中") || episodes[episodes.length - 1])).id : undefined;
+    useLayoutEffect(() => {
+        updateQuery(current => defaultStudioSelection(current, urlDramaId, dramaId, focusEpisodeId), { replace: true });
+    }, [urlDramaId, dramaId, focusEpisodeId, query, updateQuery]);
 
     // 影策 awaitingMedia 的真实信号：手动放行模式未放行、script 已成功且 assets 仍 queued。
     // 只用它判「待生成」，避免把排队中/已拆镜未出片的集误计成待生成（左栏多一个分页）。
@@ -1342,17 +1405,30 @@ function DramaStudioInner() {
         return ids;
     }, [hookInbox, pipeline?.jobs]);
 
+    const episodeScheduler = useMemo(() => {
+        if(folderSnapshot&&folderQueueData)return folderEpisodeQueueStatuses(folderSnapshot,folderQueueData);
+        const rowsByEpisode = new Map<string, Array<Record<string, unknown>>>();
+        for (const row of [...(pipeline?.jobs || []), ...(pipeline?.segmentJobs || [])]) {
+            const id = String(row.episodeId || "");
+            if (!id) continue;
+            const group = rowsByEpisode.get(id) || [];
+            group.push(row);
+            rowsByEpisode.set(id, group);
+        }
+        return new Map(episodes.map(ep => [ep.id, episodeSchedulerLabel(ep, pipeline?.episodeExecution?.[ep.id], rowsByEpisode.get(ep.id))]));
+    }, [episodes, pipeline?.episodeExecution, pipeline?.jobs, pipeline?.segmentJobs,folderSnapshot,folderQueueData]);
+    const studioBlocker = useMemo(() => currentStudioBlocker(episodes, episodeScheduler, pipeline), [episodes, episodeScheduler, pipeline]);
     const visibleEpisodes = useMemo(() => {
         const q = deferredSearch.trim();
         // 影策 episode-rail.tsx:81-89：集号支持「第N集」归一化，标题与简介都参与匹配。
         const noQuery = q.replace(/^第|集$/g, "").trim();
         return episodes.filter((ep) => {
-            if (!episodeMatchesFilter(ep, filter, awaitingMediaIds, failedEpisodeIds)) return false;
+            if (!episodeMatchesFilter(ep, filter, awaitingMediaIds, failedEpisodeIds, episodeScheduler)) return false;
             if (!q) return true;
             const no = String(ep.no);
             return no === noQuery || `第${no}集`.includes(q.replace(/\s+/g, "")) || ep.title.includes(q) || ep.synopsis.includes(q);
         });
-    }, [episodes, filter, deferredSearch, awaitingMediaIds, failedEpisodeIds]);
+    }, [episodes, filter, deferredSearch, awaitingMediaIds, failedEpisodeIds, episodeScheduler]);
     // 固定行高 60px + 间距 2px。选集关闭时容器高度为 0，不实测隐藏的卡片以免污染列表偏移。
     const episodeVirtualizer = useVirtualizer({ count: visibleEpisodes.length, getScrollElement: () => episodeListRef.current, estimateSize: () => 62, overscan: 8 });
 
@@ -1361,13 +1437,13 @@ function DramaStudioInner() {
     const statusTabCounts = useMemo(() => {
         const countsByFilter: Record<"全部" | "待生成" | "需要处理" | "制作中" | "已完成", number> = { 全部: episodes.length, 待生成: 0, 需要处理: 0, 制作中: 0, 已完成: 0 };
         for (const ep of episodes) {
-            if (episodeMatchesFilter(ep, "待生成", awaitingMediaIds, failedEpisodeIds)) countsByFilter.待生成 += 1;
-            else if (episodeMatchesFilter(ep, "需要处理", awaitingMediaIds, failedEpisodeIds)) countsByFilter.需要处理 += 1;
-            else if (episodeMatchesFilter(ep, "已完成", awaitingMediaIds, failedEpisodeIds)) countsByFilter.已完成 += 1;
-            else if (episodeMatchesFilter(ep, "制作中", awaitingMediaIds, failedEpisodeIds)) countsByFilter.制作中 += 1;
+            if (episodeMatchesFilter(ep, "待生成", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.待生成 += 1;
+            else if (episodeMatchesFilter(ep, "需要处理", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.需要处理 += 1;
+            else if (episodeMatchesFilter(ep, "已完成", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.已完成 += 1;
+            else if (episodeMatchesFilter(ep, "制作中", awaitingMediaIds, failedEpisodeIds, episodeScheduler)) countsByFilter.制作中 += 1;
         }
         return countsByFilter;
-    }, [episodes, awaitingMediaIds, failedEpisodeIds]);
+    }, [episodes, awaitingMediaIds, failedEpisodeIds, episodeScheduler]);
     // 影策 episode-rail.tsx:142：待生成分页在没有此类集时不显示（选中时仍保留）。
     const allFilters: { key: EpisodeFilter; label: string; count: number }[] = [
         { key: "全部", label: "全部", count: statusTabCounts.全部 },
@@ -1380,12 +1456,15 @@ function DramaStudioInner() {
 
     const selectedId = query.get("episodeId");
     const current: StudioEpisode | undefined = episodes.find((ep) => ep.id === selectedId) || episodes[0];
+    // Never leave a previous episode's confirmed delivery open on a new owner.
+    useEffect(()=>{jianyingRequestId.current++;setJianyingOpen(false);setJianyingPreview(null);setJianyingImported(null);setJianyingLoading(false);setJianyingRequested(false);},[current?.id]);
+    const currentScriptReview = scriptReviews.find(review => review.episodeId === current?.id);
     // 导演面板「总流程」排后端剧目六段（选题/大纲/剧本/资产/分镜/成片）：完成度与下一步都由 /drama/:id/stage 给。
     // 分集游标与信号只作为画布工作区单独开面板时的兜底，不在制作台里冒充剧目进度。
     useEffect(() => {
         if (!current?.id || !production) { useStudioFlowStore.getState().setFlow("", null, null, stageReport ?? null); return; }
         const draft = (production as { draft?: Record<string, any> }).draft || {};
-        const signals = { ...studioFlowSignals(production as Record<string, any>), videoClips: clipMedia.filter((item) => String(item.storageKey || "")).length };
+        const signals = { ...studioFlowSignals(production as Record<string, any>), videoClips: clipMedia.filter((item) => item.outputState === "current").length };
         const backendStage = current.stageCurrent ? { current: current.stageCurrent, done: current.doneStages } : null;
         useStudioFlowStore.getState().setFlow(String(current.id), signals, backendStage ?? ((draft.settings?.productionStage as ProductionStageValue | null) ?? null), stageReport ?? null);
     }, [current?.id, current?.stageCurrent, current?.doneStages, production, clipMedia, stageReport]);
@@ -1422,6 +1501,7 @@ function DramaStudioInner() {
             durationMs: typeof job.durationMs === "number" ? job.durationMs : undefined,
             runtimeTaskId: job.runtimeTaskId ? String(job.runtimeTaskId) : undefined,
             attempt: Number(job.attempt) || 0,
+            waitKind: studioQueueWaitKind(job),
             waitReason: job.waitReason ? String(job.waitReason) : undefined,
             attempts: queueAttemptsOf(job.attempts),
         });
@@ -1435,7 +1515,7 @@ function DramaStudioInner() {
 
     // ── 顶部审阅/放行横幅（对齐影策 detail.tsx:374-409 / 679-729）──────────────
     // 判定收敛到纯函数 studio-review-banner.ts，只吃 status() 真实字段与每集派生状态。
-    const { awaitingMedia, reviewing, sampleReview, sampleWaiting } = useMemo(
+    const { awaitingMedia, reviewing, sampleReview, sampleWaiting, progress: reviewProgress } = useMemo(
         () => deriveReviewBanners(pipeline, episodes, current),
         [pipeline, episodes, current],
     );
@@ -1445,74 +1525,91 @@ function DramaStudioInner() {
         String(job.episodeId) === current.id && String(job.stage) === "render"
         && ["queued", "running"].includes(String(job.status))));
 
-    /** 横幅「生成本集视频」：本地 media 闸门只认 all/assets，episodes 目标不参与 jobAllowed，
-     *  故用唯一能同时解开 assets 与 render 两个闸门的真实 target=all（与「放行媒体」按钮一致）。 */
-    const handleBannerReleaseMedia = async () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        setBannerBusy("release");
-        try {
-            await resumeIfPaused();
-            await releaseDramaPipelineMedia(dramaId, "all");
-            setPipeline(await fetchDramaPipelineStatus(dramaId));
-            message.success("媒体闸门已放行，流水线继续推进");
-        } catch (error) { message.error(`放行失败：${(error as Error).message}`); }
-        finally { setBannerBusy(null); }
+    // Both the episode banner and Inbox use the same explicit drama-wide confirmation.
+    const handleReleaseMedia = () => {
+        if (!dramaId || bannerBusy !== null) return;
+        const owner = pipelineOwner;
+        modal.confirm({
+            title: "放行本剧媒体？",
+            content: paused ? "放行适用于整剧的素材与视频闸门，整剧继续保持暂停。" : "放行适用于整剧的素材与视频闸门；其他已获授权的分集也可能继续执行。",
+            okText: "放行整剧媒体",
+            cancelText: "再看看",
+            centered: true,
+            onOk: async () => {
+                if (activePipelineOwner.current !== owner) return;
+                setBannerBusy("release");
+                try {
+                    await releaseDramaPipelineMedia(dramaId, "all");
+                    await readPipeline();
+                    message.success("媒体闸门已放行");
+                } catch (error) { message.error(`放行失败：${(error as Error).message}`); }
+                finally { setBannerBusy(null); }
+            },
+        });
     };
-
-    /** 与详情面板同一条审批链：先写持久化 reviewApproval，再放行流水线持久化闸门，最后刷新状态。 */
+    /** The only approval operation: backend rechecks the exact reviewed snapshot. */
     const handleApproveVideo = async () => {
-        if (!current) return { ok: false as const, missing: [] as string[], assetCount: 0 };
-        // 影策 ApproveDramaEpisode → requestDramaWork：放行也要把暂停的制作恢复，否则只写闸门不派发。
-        await resumeIfPaused();
-        const result = await data.approveEpisodeVideo(current.id);
-        if (result.ok && dramaId) {
-            await approveDramaPipelineEpisode(dramaId, current.id);
-            setPipeline(await fetchDramaPipelineStatus(dramaId));
+        if (!current || !dramaId) return { ok: false as const, missing: [] as string[], assetCount: 0 };
+        const review = pipeline?.episodeReadiness?.[current.id]?.review;
+        if (!review?.expectedFingerprint || review.action === "none") {
+            message.warning("当前内容尚未就绪，请核对分镜提示词");
+            return { ok: false as const, missing: [] as string[], assetCount: 0 };
         }
-        return result;
+        await approveDramaPipelineEpisode(dramaId, current.id, {
+            kind: review.action === "approve_sample" ? "sample" : "content",
+            expectedFingerprint: review.expectedFingerprint, operationId: crypto.randomUUID(),
+        });
+        await readPipeline();
+        return { ok: true as const, missing: [] as string[], assetCount: 0 };
     };
 
     const handleBannerApprove = async () => {
         setBannerBusy("approve");
         try {
             const result = await handleApproveVideo();
-            if (!result.ok) {
-                message.warning(`还有 ${result.missing.length} 项资产未生成参考图：${result.missing.slice(0, 4).join("、")}${result.missing.length > 4 ? "…" : ""}。请到「项目资产」先生成并锁定。`);
-                setAssetsInitialSub("audit");
-                setAssetsFocus(null);
-                setTopTab("项目资产");
-                return;
-            }
-            message.success(sampleReview ? "样片已确认，其余各集继续推进" : "审阅通过，开始按段生成视频");
-        } catch (error) { message.error(`确认失败：${(error as Error).message}`); }
-        finally { setBannerBusy(null); }
+            if (result.ok) message.success(sampleReview ? "样片已确认，其余各集继续推进" : "审阅通过，已交给制作队列");
+        } catch (error) {
+            message.error(`确认失败：${(error as Error).message}`);
+            if (dramaId) void readPipeline().catch(() => {});
+        } finally { setBannerBusy(null); }
     };
 
     const selectEpisode = (ep: StudioEpisode) => {
         setEpisodeRailOpen(false);
-        const next = studioNavigationParams(query);
-        next.set("episodeId", ep.id);
-        setQuery(next);
+        updateQuery(latest => {
+            const next = studioNavigationParams(latest);
+            next.set("episodeId", ep.id);
+            return next;
+        });
     };
 
     // [ / ] 上一集 / 下一集（对齐影策 detail.tsx:161-172）：输入框与修饰键不触发，边界不回绕。
-    // 依赖 query/setQuery 让监听闭包随 URL 更新；卸载时移除，避免热更新/切页后残留多个监听。
+    // 依赖 query/updateQuery 让监听闭包随 URL 更新；卸载时移除，避免热更新/切页后残留多个监听。
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             if (isTypingTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) return;
             if (event.key !== "[" && event.key !== "]") return;
-            const activeId = selectedId || current?.id;
-            const idx = episodes.findIndex((ep) => ep.id === activeId);
-            if (idx < 0) return;
-            const neighbor = episodes[idx + (event.key === "]" ? 1 : -1)];
-            if (neighbor) selectEpisode(neighbor);
+            updateQuery(latest => {
+                if (latest.get("dramaId") !== dramaId) return null;
+                const idx = episodes.findIndex(ep => ep.id === latest.get("episodeId"));
+                const neighbor = idx < 0 ? undefined : episodes[idx + (event.key === "]" ? 1 : -1)];
+                if (!neighbor) return null;
+                const next = studioNavigationParams(latest);
+                next.set("episodeId", neighbor.id);
+                setEpisodeRailOpen(false);
+                return next;
+            });
         };
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
-    }, [episodes, selectedId, current?.id, query, setQuery]);
+    }, [episodes, dramaId, updateQuery]);
 
     const openInCanvas = (target?: string | StudioCanvasTarget) => {
         if (!dramaId || !current) return;
+        if (source.kind === "folder") {
+            setFolderCanvas({ episodeId: current.id, focus: typeof target === "string" ? target : target?.segmentId });
+            return;
+        }
         // 影策「在画布中打开本集」是在制作台内原地打开精修画布浮层，不跳到老版 /production。
         // 段编辑入口传制作稿段 id，画布 H3 Clip 另有一套 id：先经 clipMedia 映射成画布节点 + Clip，
         // 否则画布按 segmentId 找不到节点，看起来就是"点了没跳转/没定位"。
@@ -1542,21 +1639,24 @@ function DramaStudioInner() {
     };
 
     /** 段卡「生成」：直接在当前集画布提交本段视频任务，不再先打开画布浮层等用户二次点击。 */
+    const [folderRun, setFolderRun] = useState<{sessionId:string; episodeId:string; clipId:string} | null>(null);
     const generateSegment = async (segmentId: string) => {
+        if(current?.archived)return void message.warning("分集已归档，请先取消归档");
+        if (source.kind === "folder") {
+            if (!current || !folderSnapshot || source.folder.loading || source.folder.conflict || source.folder.error)
+                return void message.warning(source.folder.error || "请先刷新文件工程并解决冲突");
+            setFolderRun({sessionId:folderSnapshot.sessionId, episodeId:current.id, clipId:segmentId});
+            return;
+        }
         if (!current?.canvasId) return void message.warning("本集还没有绑定画布，无法生成视频");
         const clip = clipMedia.find((item) => item.targetId === segmentId);
         if (!clip?.nodeId) return void message.warning("没有找到该段对应的画布节点，请先在画布中打开本集");
         // 在途去重：重复点击直接返回，不发第二次请求、不弹第二次 toast（按钮 disabled 只是表象，渲染未落定时 ref 才是真闸门）。
-        if (generatingSegmentRef.current.has(segmentId)) return;
+        if (generatingSegmentRef.current.has(segmentId) || clip.pipelineVideoJob
+            || ["running", "queued", "awaiting_confirmation"].includes(String(clip.canvasTaskStatus))) return;
         generatingSegmentRef.current.add(segmentId);
         setGeneratingSegmentIds((prev) => new Set(prev).add(segmentId));
         try {
-            if (paused && resumeIfPaused) {
-                // 恢复失败也要继续提交本段生成：暂停不是硬闸门，画布生成入口独立于流水线闸门。
-                // 之前这里失败就 return，用户必须点第二下（paused 已被清掉）才真正生成。
-                try { await resumeIfPaused(); }
-                catch (error) { message.warning(`自动继续制作未完成，仍尝试生成本段：${(error as Error).message}`); }
-            }
             // 走服务端逐段生成入口：与自动链路共用审阅/模型/预算闸门，不再直连画布绕过。
             const episodeId = current.id;
             if (!episodeId || !dramaId) throw new Error("当前剧目或分集尚未就绪");
@@ -1564,8 +1664,9 @@ function DramaStudioInner() {
             // AbortSignal.timeout 触发 TimeoutError（name=TimeoutError），catch 里转成可读文案仍只弹一次。
             const GENERATE_SEGMENTS_TIMEOUT_MS = 60_000;
             const result = await generateDramaPipelineSegments(dramaId, episodeId, [segmentId], { signal: AbortSignal.timeout(GENERATE_SEGMENTS_TIMEOUT_MS) });
+            if (!result.ok) throw new Error(result.blocked?.map(item => item.code + ": " + item.message).join("；") || "本段未通过纯执行检查");
             message.success(result.created ? "已提交本段视频生成，可在队列中查看进度" : "该段已在队列中");
-            await refreshAll();
+            await Promise.allSettled([refreshAll(), readPipeline()]);
         } catch (error) {
             const raw = error as Error;
             const text = raw?.name === "TimeoutError" ? "请求超时（60 秒无回执），请稍后重试；若队列中已有本段会自动复用" : raw?.message;
@@ -1583,7 +1684,11 @@ function DramaStudioInner() {
     };
 
     /** 影策成片页「导出剪映草稿 / 导出交付包」：剪映走后端真导出；交付包仍沿用浏览器内 fflate 打包。 */
-    const exportJianying = async (variant: "jianying" | "delivery" = "jianying", opts?: { root?: string; captions?: boolean; revision?: string; allowIncomplete?: boolean; allowStale?: boolean }) => {
+    const exportJianying = async (variant: "jianying" | "delivery" = "jianying", opts?: { root?: string; captions?: boolean; revision?: string; allowIncomplete?: boolean; allowStale?: boolean; includeStoryboard?:boolean;includeReviewReport?:boolean;includeFinalPreview?:boolean }) => {
+        if(source.kind==="folder"){
+            if(variant==="delivery"){setPackPicked(current?new Set([current.id]):null);setPackMedia(true);setPackPrompts(true);setPackModalOpen(true);}else openWorkspace("clips");
+            return false;
+        }
         if (!current) { message.warning("请先选一集"); return false; }
         if (!production) { message.warning("本集制作稿尚未就绪，无法导出"); return false; }
         const canvasId = current.canvasId || "";
@@ -1598,12 +1703,20 @@ function DramaStudioInner() {
                 const revision = opts?.revision || (await previewJianyingDraft(current.id as never, {
                     ...(draftRoot ? { draftRoot } : {}), ...(captions !== undefined ? { captions } : {}),
                 })).preview.revision;
+                // Pin exact bytes for the current delivery mode before starting the ZIP stream.
+                const extras={...(opts?.includeStoryboard?{includeStoryboard:true}:{}),...(opts?.includeReviewReport?{includeReviewReport:true}:{}),...(opts?.includeFinalPreview?{includeFinalPreview:true}:{})};
+                const handoff=await previewJianyingDelivery(current.id as never,{draftRoot,captions,revision,...extras});
+                if(handoff.manifest.episodeId!==current.id||handoff.preflightRevision!==revision)throw new Error("交付计划已变化，请重新检查");
                 output = await exportJianyingDraft(current.id as never, {
                     ...(draftRoot ? { draftRoot } : {}),
                     captions,
                     revision,
+                    deliveryRevision:handoff.revision,
                     allowIncomplete: opts?.allowIncomplete,
                     allowStale: opts?.allowStale,
+                    ...(opts?.includeStoryboard?{includeStoryboard:true}:{}),
+                    ...(opts?.includeReviewReport?{includeReviewReport:true}:{}),
+                    ...(opts?.includeFinalPreview?{includeFinalPreview:true}:{}),
                 });
             } else {
             const readiness = (await fetchProductionReadiness(current.id as never)).readiness;
@@ -1635,7 +1748,7 @@ function DramaStudioInner() {
             window.setTimeout(() => URL.revokeObjectURL(url), 1500);
             message.success(variant === "delivery"
                 ? "交付包已导出（成片 + SRT 字幕 + 段提示词 + 媒体）"
-                : "剪映草稿交付包已导出（含草稿目录与字幕 SRT）");
+                : "剪映草稿 ZIP 已交给浏览器下载");
             return true;
         } catch (error) {
             message.error(`导出失败：${(error as Error).message}`);
@@ -1647,14 +1760,27 @@ function DramaStudioInner() {
 
     /** 影策 asset-transfer.tsx:327-335：目录/字幕一变就作废上次预检与提交态。 */
     const invalidateJianying = () => {
+        jianyingRequestId.current++;
+        setJianyingLoading(false);
         setJianyingPreview(null);
         setJianyingRequested(false);
+        setJianyingImported(null);
         setJianyingError("");
         setJianyingSkipMissing(false);
         setJianyingSkipStale(false);
     };
-    /** #2 打开剪映弹窗只重置状态，不再一打开就自动预检（影策三步式 footer）。 */
+    const changeJianyingRoot = (value: string) => {
+        if (value === jianyingRoot) return;
+        setJianyingRoot(value);
+        invalidateJianying();
+    };
+    const closeJianyingModal = () => {
+        invalidateJianying();
+        setJianyingOpen(false);
+    };
+    /** 打开后先确认本机草稿目录，再检查本集实际素材。 */
     const openJianyingModal = () => {
+        if(source.kind==="folder"){openWorkspace("clips");return;}
         if (!current) return void message.warning("请先选一集");
         if (!production) return void message.warning("本集制作稿尚未就绪，无法导出");
         invalidateJianying();
@@ -1662,39 +1788,80 @@ function DramaStudioInner() {
     };
     /** 显式预检：调真预检 API，拿逐段 included/reason/stale 与内容 revision。 */
     const runJianyingPrecheck = async () => {
-        if (!current || jianyingLoading) return;
-        setJianyingPreview(null);
-        setJianyingRequested(false);
-        setJianyingError("");
+        if (!current || jianyingRootProblem(jianyingRoot) || jianyingLoading || jianyingBusy) return;
+        invalidateJianying();
+        const requestId = jianyingRequestId.current;
         setJianyingLoading(true);
         try {
             const { preview } = await previewJianyingDraft(current.id as never, {
                 draftRoot: jianyingRoot.trim(), captions: jianyingCaptions,
             });
-            setJianyingPreview(preview);
+            if (jianyingRequestId.current === requestId) setJianyingPreview(preview);
         } catch (error) {
+            if (jianyingRequestId.current !== requestId) return;
             const text = `预检失败：${(error as Error).message}`;
             setJianyingError(text);
             message.error(text);
         } finally {
-            setJianyingLoading(false);
+            if (jianyingRequestId.current === requestId) setJianyingLoading(false);
         }
     };
     const confirmJianying = async () => {
+        if (folderBlock()) return;
         const problem = jianyingRootProblem(jianyingRoot);
         if (problem) return void message.warning(problem);
-        if (!jianyingPreview) return void message.warning("预检尚未完成，请稍候");
+        if (!jianyingPreview || jianyingBusy) return;
         if (!jianyingReady) return void message.warning("没有可导出的视频段，请先生成或修复素材");
         if (jianyingMissing && !jianyingSkipMissing) return void message.warning(`还有 ${jianyingMissing} 段不可导出，请勾选跳过后再继续`);
         if (jianyingStale && !jianyingSkipStale) return void message.warning(`还有 ${jianyingStale} 段为旧版本，请勾选确认使用旧版本`);
+        const requestId = jianyingRequestId.current;
         const ok = await exportJianying("jianying", {
             root: jianyingRoot.trim(), captions: jianyingCaptions,
             revision: jianyingPreview?.revision,
             allowIncomplete: jianyingSkipMissing, allowStale: jianyingSkipStale,
+            ...jianyingExtras,
         });
-        if (ok) {
+        if (ok && jianyingRequestId.current === requestId) {
             setJianyingRequested(true);
+            setJianyingHistoryVersion(v=>v+1);
             try { localStorage.setItem("drama-studio:jianying-root", jianyingRoot.trim()); } catch { /* 隐私模式忽略 */ }
+        }
+    };
+    /** 一键导入剪映：与 ZIP 导出共用同一套预检 / revision 防篡改 / 放行，之后由服务端把草稿直接写进剪映草稿目录并登记草稿列表。 */
+    const confirmJianyingImport = async () => {
+        if (folderBlock()) return;
+        const problem = jianyingRootProblem(jianyingRoot);
+        if (problem) return void message.warning(problem);
+        if (!current) return void message.warning("请先选一集");
+        if (!jianyingPreview || jianyingBusy) return;
+        if (!jianyingReady) return void message.warning("没有可导出的视频段，请先生成或修复素材");
+        if (jianyingMissing && !jianyingSkipMissing) return void message.warning(`还有 ${jianyingMissing} 段不可导出，请勾选跳过后再继续`);
+        if (jianyingStale && !jianyingSkipStale) return void message.warning(`还有 ${jianyingStale} 段为旧版本，请勾选确认使用旧版本`);
+        const requestId = jianyingRequestId.current;
+        setBusy("import");
+        try {
+            const handoff=await previewJianyingDelivery(current.id as never,{draftRoot:jianyingRoot.trim(),captions:jianyingCaptions,revision:jianyingPreview.revision,mode:"local_import"});
+            if(handoff.manifest.episodeId!==current.id||handoff.preflightRevision!==jianyingPreview.revision)throw new Error("交付计划已变化，请重新检查");
+            const { result } = await importJianyingDraftLocal(current.id as never, {
+                draftRoot: jianyingRoot.trim(), captions: jianyingCaptions,
+                revision: jianyingPreview.revision,
+                deliveryRevision:handoff.revision,
+                allowIncomplete: jianyingSkipMissing, allowStale: jianyingSkipStale,
+            });
+            if (jianyingRequestId.current === requestId) {
+                setJianyingImported(result);
+                setJianyingHistoryVersion(v=>v+1);
+                setJianyingError("");
+            }
+            message.success(`已新建剪映草稿：${result.name}（${result.clips} 段视频）`);
+            try { localStorage.setItem("drama-studio:jianying-root", jianyingRoot.trim()); } catch { /* 隐私模式忽略 */ }
+        } catch (error) {
+            const text = `导入剪映失败：${(error as Error).message}`;
+            if (jianyingRequestId.current !== requestId) return;
+            setJianyingError(text);
+            message.error(text);
+        } finally {
+            setBusy(null);
         }
     };
     /** #5 一键打包全部资产：多选剧集（全选/取消）+ 媒体/提示词选项，选中集逐个产出真实 .mmxpack.zip。 */
@@ -1707,18 +1874,42 @@ function DramaStudioInner() {
             const files: Record<string, Uint8Array> = {};
             let segmentTotal = 0;
             let refTotal = 0;
-            for (const ep of chosen) {
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot;
+                if(!snapshot||source.folder.loading||source.folder.conflict||source.folder.error)throw Error("请先核对文件工程");
+                const plan=await folderPackPreview(snapshot.sessionId,chosen.map(ep=>ep.id),opts.prompts);
+                if(plan.sessionId!==snapshot.sessionId||plan.projectId!==snapshot.project.id||plan.revision!==snapshot.revision)throw Error("文件工程已变化，请刷新后再打包");
+                const read=async(ref:{file:string;sha256:string})=>{
+                    const row=snapshot.media.find(m=>m.file===ref.file&&m.sha256===ref.sha256),url=row&&folderMedia(snapshot,ref.file);
+                    if(!url)throw Error("参考图未核对："+ref.file);
+                    const response=await fetch(url);
+                    if(!response.ok)throw Error("无法读取参考图："+ref.file);
+                    const buffer=await response.arrayBuffer(),actual=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",buffer)),b=>b.toString(16).padStart(2,"0")).join("");
+                    if(actual!==ref.sha256)throw Error("参考图已变化："+ref.file);
+                    return new Uint8Array(buffer);
+                };
+                for(const item of plan.episodes){
+                    const ep=chosen.find(row=>row.id===item.episodeId);
+                    if(!ep)throw Error("打包分集归属已变化");
+                    const pack=await buildFolderDirectorPack(item,opts,read);
+                    const fileName=`E${String(ep.no).padStart(2,"0")}-${ep.title.replace(/[^\p{L}\p{N}._-]+/gu,"_")}-${plan.revision.slice(0,12)}.mmxpack.zip`;
+                    files[fileName]=packToZip(pack);
+                    segmentTotal+=pack.timeline.segments.length;refTotal+=pack.groups.reduce((n,g)=>n+g.images.length,0);
+                }
+            }else for (const ep of chosen) {
                 const epProduction = (await fetchEpisodeProduction(ep.id as never)).production;
                 if (!epProduction) { message.warning(`第 ${ep.no} 集没有制作稿，已跳过`); continue; }
-                const canvasClips = opts.media && ep.canvasId ? await collectPackClips(ep.canvasId).catch(() => null) : null;
-                const clipPrompts = new Map<string, string>();
-                if (opts.prompts) for (const [targetId, clip] of canvasClips || []) if (clip.prompt) clipPrompts.set(targetId, clip.prompt);
+                const canvasClips = ep.canvasId ? await collectPackClips(ep.canvasId) : null;
                 const pack = buildPackFromProduction({
                     title: `第 ${ep.no} 集 ${ep.title}`,
                     production: epProduction as Parameters<typeof buildPackFromProduction>[0]["production"],
-                    ...(opts.prompts ? { clipPrompts } : {}),
+                    aspect: studioSettings.videoAspectRatio,
+                    canvasClips,
                 });
-                if (!opts.prompts) for (const segment of pack.timeline.segments) (segment as { prompt?: string }).prompt = "";
+                if (!opts.prompts) {
+                    pack.timeline.shots = [];
+                    for (const segment of pack.timeline.segments) segment.prompt = "";
+                }
                 let refCount = 0;
                 if (opts.media) {
                     for (const group of pack.groups) {
@@ -1769,11 +1960,16 @@ function DramaStudioInner() {
         try {
             const bytes = new Uint8Array(await file.arrayBuffer());
             const pack = zipToPack(bytes);
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot,target=snapshot?.files.find(row=>row.file===`episodes/${current.id}/episode.json`);
+                if(!snapshot||!target||source.folder.error||source.folder.conflict||snapshot.episodes[current.id]?.archivedAt)throw Error("请先核对当前未归档文件工程分集");
+                folderImportTarget.current={sessionId:snapshot.sessionId,episodeId:current.id,expectedHash:target.sha256};
+            }else folderImportTarget.current=null;
             setImportPack(pack);
             setImportFileName(file.name);
             setImportModalOpen(true);
-            setImportRefs(true);
-            setImportPrompts(true);
+            setImportRefs(pack.groups.some(group => group.images.length > 0));
+            setImportPrompts((source.kind!=="folder"||!current.segmentCount)&&pack.timeline.segments.every(segment => segment.prompt.trim()));
         } catch (error) {
             message.error(`无法读取资产包：${(error as Error).message}`);
         } finally {
@@ -1783,28 +1979,32 @@ function DramaStudioInner() {
     /** #6 确认后按选项写入：参考图入库 + 段提示词/分镜写回制作稿并上画布。 */
     const confirmImportPack = async () => {
         if (!importPack || !current) return;
+        if(folderImportTarget.current&&source.kind!=="folder")return void message.warning("导入目标已切换，请重新选择资产包");
         const rawEp = rawEpisodes.find((ep) => ep.id === current.id);
-        if (!rawEp) return void message.warning("找不到本集的原始数据");
+        if (source.kind!=="folder"&&!rawEp) return void message.warning("找不到本集的原始数据");
         if (!importRefs && !importPrompts) return void message.warning("请至少选择一项导入内容");
         setBusy("import-pack");
         try {
             const packName = importFileName.replace(/\.mmxpack\.zip$/i, "").replace(/\.zip$/i, "");
-            let uploaded = 0;
-            let written = 0;
-            if (importRefs) {
-                const refs = await importPackRefs({ episodeId: rawEp.id, dramaId: rawEp.dramaId, packName, groups: importPack.groups });
-                uploaded = refs.uploaded;
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot,target=folderImportTarget.current;
+                if(!snapshot||!target||snapshot.sessionId!==target.sessionId||current.id!==target.episodeId||source.folder.conflict||source.folder.error)throw Error("导入目标已切换，请重新选择资产包");
+                const input=await folderDirectorPackRequest(importPack,{media:importRefs,prompts:importPrompts,packName,episodeId:target.episodeId,expectedHash:target.expectedHash});
+                const result=await importFolderPack(target.sessionId,input);
+                source.folder.acceptSnapshot(result);
+                message.success(`资产包已导入（${result.receipt.clips} 段 · ${result.receipt.shots} 镜 · ${result.receipt.uploaded} 张参考图）`);
+                setImportModalOpen(false);setImportPack(null);
+                return;
             }
-            if (importPrompts) {
-                const result = await importDirectorPackIntoEpisode(rawEp, importPack);
-                written = result.written;
-            }
-            message.success(`资产包已导入（${written} 段 · ${uploaded} 张参考图）`);
+            const result = await importDirectorPackIntoEpisode(rawEp!, importPack, { packName, refs: importRefs, prompts: importPrompts });
+            message.success(`资产包已导入（${result.clips} 段 · ${result.shots} 镜 · ${result.uploaded} 张参考图）`);
+            if (result.drafts) message.warning(`${result.drafts} 段为草稿，已保留原文，需补齐参考图或六段式 H3 提示词`);
             setImportModalOpen(false);
             setImportPack(null);
             await refreshAll();
         } catch (error) {
             message.error(`导入失败：${(error as Error).message}`);
+            await refreshAll();
         } finally {
             setBusy(null);
         }
@@ -1812,37 +2012,41 @@ function DramaStudioInner() {
     const packFileRef = useRef<HTMLInputElement | null>(null);
 
     /** 影策的每个制作能力直接在制作台详情区原地切换，不跳走、不降级成外链。 */
-    const openWorkspace = (next: DirectorWorkspace) => {
+    const openWorkspace = (next: DirectorWorkspace, focus?: { kind: "shot"; id: string }) => {
         if (!dramaId) return void message.warning("请先选择剧目");
         if (!current) return void message.warning("请先选一集");
-        setManualTab("制作");
-        const params = studioNavigationParams(query);
-        params.set("dramaId", dramaId);
-        params.set("episodeId", current.id);
-        params.set("workspace", next);
-        setQuery(params);
+        updateQuery(latest => studioWorkspaceSelection(latest,dramaId,current.id,next,focus));
     };
 
     /** 从待处理卡片跳到某集的指定 workspace（制作=story，审阅=shots）。 */
-    const openEpisodeWorkspace = (episodeId: string, next: DirectorWorkspace) => {
-        const params = studioNavigationParams(query);
-        params.set("episodeId", episodeId);
-        params.set("workspace", next);
-        setQuery(params);
-        setManualTab("制作");
+    const openEpisodeWorkspace = (episodeId: string, next: DirectorWorkspace, segmentFilter?: "outdated") => {
+        updateQuery(latest => {
+            const params = studioNavigationParams(latest);
+            params.delete("studioTab"); params.delete("studioSection");
+            params.set("episodeId", episodeId);
+            params.set("workspace", next);
+            if (next === "shots" && segmentFilter) params.set("studioFilter", segmentFilter);
+            return params;
+        });
+    };
+
+    const openFolderTask=(episodeId?:string,clipId?:string)=>{
+        if(!episodeId||!clipId||!folderSnapshot?.episodes[episodeId]?.scenes.some(scene=>folderSnapshot.episodes[episodeId].sceneRecords[scene].clips.some(c=>c.id===clipId)))return void message.warning("原分段已不在当前文件工程，未提交新任务");
+        openEpisodeWorkspace(episodeId,"shots");
+        setFolderRun({sessionId:folderSnapshot.sessionId,episodeId,clipId});
     };
 
     /** 待处理 cast_failed：跳项目资产页并选中出错集（真实导航）。 */
     const openAssetsFor = (episodeId?: string) => {
-        if (episodeId || query.has("target")) {
-            const params = studioNavigationParams(query);
+        updateQuery(latest => {
+            const params = studioNavigationParams(latest);
             if (episodeId) params.set("episodeId", episodeId);
-            setQuery(params);
-        }
+            params.set("studioTab", "assets"); params.delete("studioSection");
+            return params;
+        });
         setAssetsInitialSub("library");
         setAssetsInitialKind(undefined);
         setAssetsFocus(null);
-        setManualTab("项目资产");
     };
 
     /** 待处理 segment_failed：跳到出错集的对应段并直接打开画布定位到该 Clip（不是只切 workspace）。 */
@@ -1873,7 +2077,7 @@ function DramaStudioInner() {
         ? (queueDetail.stage === "prompts" ? "prompt" : queueDetail.stage === "video" ? "video" : undefined)
         : undefined;
 
-    const openStudioSegment = async (item: StudioSegmentAddress, origin: "inbox" | "queue") => {
+    const openStudioSegment = async (item: StudioSegmentAddress, origin: "inbox" | "queue" | "hosted") => {
         const episodeId = item.episodeId;
         const episode = episodes.find(candidate => candidate.id === episodeId);
         if (!episodeId || !episode || episode.archived) return void message.warning("该分集已删除或归档，只保留历史失败记录");
@@ -1904,7 +2108,7 @@ function DramaStudioInner() {
                 if (origin === "queue") return setQueueDetail(current => current && { ...current, segmentUnavailable: true });
                 return void message.warning("该历史段已删除、重新拆分或无法唯一对应当前段，未发起新任务");
             }
-            if (origin === "queue") { setQueueDetail(null); setQueueOpen(false); }
+            if (origin === "queue" || origin === "hosted") { setQueueDetail(null); setQueueOpen(false); }
             setInboxSegmentFocus(target);
             setEpisodeRailOpen(false);
             openEpisodeWorkspace(episodeId, "shots");
@@ -1937,6 +2141,7 @@ function DramaStudioInner() {
 
     /** 与本集「小影/导演」讨论：复用本地导演 agent 面板，带上剧目与本集上下文。 */
     const discussWithDirector = () => {
+        if(source.kind==="folder"&&current)return openFolderAuthoring({action:"discuss",episodeId:current.id});
         if (!dramaId || !current) return void message.warning("请先选一集");
         const result = launchPlanningDirector(planningPrompt("script", {
             dramaId,
@@ -1960,6 +2165,7 @@ function DramaStudioInner() {
             shot.duration_seconds ? `时长：${shot.duration_seconds} 秒` : "",
             dialogues ? `台词：${dialogues}` : "",
         ].filter(Boolean).join("\n");
+        if(source.kind==="folder")return openFolderAuthoring({action:"discuss",episodeId:current.id,focus});
         const result = launchPlanningDirector(planningPrompt("script", {
             dramaId,
             name: currentFolder?.name || dramaId,
@@ -1995,7 +2201,7 @@ function DramaStudioInner() {
     const handleAddEpisode = (options?: { ignorePlanningGate?: boolean }) => {
         // 影策 episode-rail.tsx:123-124：顶部「+ 添加第 N 集」**不受分集规划门禁**，随时可加；
         // 只有底部整行入口在 planning 时隐藏/禁用（:232）。本地原来两处都卡门禁，导致规划没跑完加不出第 4 集。
-        if (!options?.ignorePlanningGate && planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_ADD);
+        if (source.kind !== "folder" && !options?.ignorePlanningGate && planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_ADD);
         openEpisodeDraft({ mode: "add" });
     };
 
@@ -2025,6 +2231,7 @@ function DramaStudioInner() {
         const chars = episodeSourceChars(cleanText);
         if (chars > EPISODE_SOURCE_CHARS)
             return void message.error(`本集原文 ${chars} 字，单集不超过 ${EPISODE_SOURCE_CHARS} 字，请拆成多集分别添加`);
+        const owner = pipelineOwner;
         const isAdd = draft.mode === "add";
         const title = episodeTitle.trim();
         const source = { sourceFormat: episodeFormat, sourceText: cleanText };
@@ -2034,13 +2241,15 @@ function DramaStudioInner() {
                 ? await addEpisode(title || undefined, source)
                 : await insertEpisode(draft.no!, draft.position!, title || undefined, undefined, source);
             message.success(created
-                ? `已${isAdd ? "添加" : "插入"}第 ${created.episodeNumber} 集，原文已落库`
+                ? `已${isAdd ? "添加" : "插入"}第 ${created.episodeNumber} 集，原文已保存`
                 : `已${isAdd ? "添加" : "插入"}剧集`);
             setEpisodeDraft(null);
-            if (created) {
-                const next = studioNavigationParams(query);
-                next.set("episodeId", created.id);
-                setQuery(next);
+            if (created && activePipelineOwner.current === owner) {
+                updateQuery(latest => {
+                    const next = studioNavigationParams(latest);
+                    next.set("episodeId", created.id);
+                    return next;
+                });
             }
         } catch (error) {
             message.error(`${isAdd ? "添加" : "插入"}失败：${(error as Error).message}`);
@@ -2071,27 +2280,6 @@ function DramaStudioInner() {
         }
     };
 
-    /** 影策 media/release：放行流水线的资产/成片媒体闸门（manual 媒体模式下发布素材后推进用）。 */
-    const handleReleaseMedia = () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        modal.confirm({
-            title: "放行本剧媒体？",
-            content: "确认角色/道具/场景参考图与素材已就绪后放行，流水线将继续生成段视频与合成成片。",
-            okText: "放行媒体",
-            cancelText: "再看看",
-            centered: true,
-            onOk: () => void (async () => {
-                try {
-                    // 影策 ReleaseDramaMedia → requestDramaWork：放行也是产出类动作，暂停时先恢复。
-                    await resumeIfPaused();
-                    await releaseDramaPipelineMedia(dramaId, "all");
-                    await fetchDramaPipelineStatus(dramaId).then((s) => setPipeline(s));
-                    message.success("媒体已放行，流水线继续推进");
-                } catch (error) { message.error(`放行失败：${(error as Error).message}`); }
-            })(),
-        });
-    };
-
     const handleRetryAll = () => {
         if (!batchRecoveryJobs.size || busy || bulkRetryInFlight.current || retryConfirmOpen.current) return;
         retryConfirmOpen.current = true;
@@ -2103,7 +2291,7 @@ function DramaStudioInner() {
                 {unlistedRetryJobs > 0 ? <p>后端另统计 {unlistedRetryJobs} 项未列出身份，本次不会提交。</p> : null}
                 <ul className="list-disc pl-4">{jobs.slice(0, 8).map(item => <li key={item.id}>{item.title}</li>)}</ul>
                 {jobs.length > 8 ? <p>另有 {jobs.length - 8} 项已确认身份的折叠作业。</p> : null}
-                {paused ? <p>将先恢复本剧制作，再按作业重新排队。</p> : null}
+                {paused ? <p>整剧保持暂停，只重新排队已选作业。</p> : null}
             </div>,
             okText: "确认重新排队", cancelText: "取消",
             afterClose: () => { retryConfirmOpen.current = false; },
@@ -2111,82 +2299,58 @@ function DramaStudioInner() {
         });
     };
 
-    const handleTogglePause = async () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        // 影策四态：draft（未开始）点按钮是「开始制作」，不能凭空造出 paused 行。
-        if ((pipeline?.pipelineState ?? (pipeline?.pipeline ? pipeline.pipeline.status : "draft")) === "draft") {
-            setBusy("pause");
-            try {
-                await startDramaPipeline(dramaId, pipelineOpts);
-                setPausedPersist(false);
-                setPipeline(await fetchDramaPipelineStatus(dramaId));
-                message.success(`已开始制作（${pipelineModeLabel}）`);
-            } catch (error) { message.error(`开始制作失败：${(error as Error).message}`); }
-            finally { setBusy(null); }
-            return;
-        }
-        const running = batches.find((b) => ["running", "checking", "compiling", "applying"].includes((b.status || "").toLowerCase()));
-        if (running) {
-            setBusy("pause");
-            try {
-                await toggleBatch(running.runId, paused ? "resume" : "pause");
-                // 显式赋值：快速连点时 (p)=>!p 会按旧闭包反转，可能落成相反状态。
-                const nextPaused = !paused;
-                // 影策只有一个 status 真值：有在跑批次也要同步全自动流水线，不能只恢复批次却让流水线仍暂停。
-                if (dramaId) {
-                    if (nextPaused) await pauseDramaPipeline(dramaId);
-                    else await resumeDramaPipeline(dramaId);
-                }
-                setPausedPersist(nextPaused);
-                setPipeline(dramaId ? await fetchDramaPipelineStatus(dramaId) : pipeline);
-                message.success(nextPaused ? "已暂停当前生成" : "已继续当前生成");
-            } catch (error) {
-                message.error(`操作失败：${(error as Error).message}`);
-            } finally {
-                setBusy(null);
+    const changePipeline = async (action: PipelineRequest["action"], includeBatch = false, wholeDrama = false, startTargets?: string[]) => {
+        if (folderBlock() || !dramaId || cannotToggle || (startTargets && !startTargets.length) || activePipelineOwner.current !== pipelineOwner || pipelineSubmitInFlight.current === pipelineOwner) return;
+        const owner = pipelineOwner;
+        pipelineSubmitInFlight.current = owner;
+        setRequest({ owner, action, state: "submitting" });
+        pipelineReadVersion.current++;
+        try {
+            const running = includeBatch && batches.find(b => ["running", "checking", "compiling", "applying"].includes((b.status || "").toLowerCase()));
+            if (running && action !== "开始制作") { /* hosted toggle removed with hosted-episode feature */ }
+            if (activePipelineOwner.current !== owner) return;
+            const result = action === "开始制作" ? await startDramaPipeline(dramaId, startTargets ? { ...pipelineOpts, episodes: startTargets } : pipelineOpts)
+                : action === "暂停" ? await pauseDramaPipeline(dramaId) : await resumeDramaPipeline(dramaId, wholeDrama ? "drama" : "current");
+            if (activePipelineOwner.current !== owner) return;
+            if (result?.ok === false) {
+                const reason = "error" in result ? String(result.error) : "后台未受理请求";
+                setRequest({ owner, action, state: "rejected", error: reason });
+                message.error({ key: owner, content: `${action}失败：${reason}` });
+            } else {
+                if (!result?.ok || ("dramaId" in result && result.dramaId !== dramaId)) throw new Error("未收到有效回执");
+                setRequest({ owner, action, state: "accepted" });
+                message.success({ key: owner, content: action === "开始制作" ? `后台已受理制作请求（${pipelineModeLabel}）` : `后台已受理“${action}”` });
             }
-        } else {
-            // 没有生产批次时，暂停/继续作用于全自动流水线（后端真接口），不再只写本地标记。
-            if (!dramaId) return void message.warning("请先选择剧目");
-            setBusy("pause");
-            try {
-                if (paused) {
-                    await resumeDramaPipeline(dramaId);
-                    setPausedPersist(false);
-                    message.success("已恢复全自动流水线");
-                } else {
-                    // 影策语义：暂停只停止派发新作业，已提交的生成任务继续跑完并回写。
-                    await pauseDramaPipeline(dramaId);
-                    setPausedPersist(true);
-                    message.success("已暂停派发新作业；已提交的生成任务会继续完成");
-                }
-                setPipeline(await fetchDramaPipelineStatus(dramaId));
-            } catch (error) {
-                message.error(`操作失败：${(error as Error).message}`);
-            } finally {
-                setBusy(null);
+        } catch (error) {
+            if (activePipelineOwner.current !== owner) return;
+            const rejected = error instanceof BackendApiError && error.status >= 400 && error.status < 500;
+            if (rejected) {
+                const reason = String(error.details.error || error.message);
+                setRequest({ owner, action, state: "rejected", error: reason });
+                message.error({ key: owner, content: `${action}失败：${reason}` });
+            } else {
+                setRequest({ owner, action, state: "unknown" });
+                message.warning({ key: owner, content: `尚未确认“${action}”是否成功，正在核对后台状态。` });
+            }
+        } finally {
+            // POST 成功、回读失败：保留“已受理”，不能误报“开始制作失败”或允许重复启动。
+            try { await readPipeline(); } finally {
+                if (pipelineSubmitInFlight.current === owner) pipelineSubmitInFlight.current = null;
             }
         }
     };
+    const handleTogglePause = () => changePipeline(runLabel, true);
+    const confirmWholeDrama = () => modal.confirm({
+        title: "继续整剧制作？",
+        content: "扩大执行范围至全部未归档分集；后台将按待处理条件推进，可能派发尚未完成的生成任务。",
+        okText: "继续整剧", cancelText: "取消",
+        onOk: () => changePipeline("继续制作", false, true),
+    });
 
-    /** 影策语义：暂停不是硬闸门。点生成/重试时先把全局暂停转回运行（对应暂停横幅里那句
-     *  「重新改编、生成视频或重试会自动继续制作」），失败则抛出由调用方就地提示。 */
-    const resumeIfPaused = async () => {
-        const backendPaused = Boolean(pipelinePauseOf(pipeline)?.paused) || pipeline?.pipeline?.status === "paused";
-        if (!paused && !backendPaused) return;
-        if (!dramaId) throw new Error("请先选择剧目");
-        // 影策 resumeDrama：预算/模型门禁在这里抛错，由调用方就地提示并保持暂停，不假装已恢复。
-        await resumeDramaPipeline(dramaId);
-        setPausedPersist(false);
-        // 状态回读用于刷新界面，不是恢复成功的判据：后台短暂不可达时不能抛错打断
-        // 调用方（生成/重试）的后续提交，否则用户要再点一次才真正触发。
-        try { setPipeline(await fetchDramaPipelineStatus(dramaId)); }
-        catch { /* 恢复请求已被后端接受；下次轮询会补齐状态 */ }
-        message.success("已自动继续制作");
-    };
 
     /** Revalidate the captured job list before writing, and acknowledge only matching Backend receipts. */
     const handleRetryJobs = async (items: StudioInboxItem[], includeExhausted: boolean) => {
+        if (source.kind === "folder") return "ended" as const;
         if (!dramaId || !items.length || bulkRetryInFlight.current || retryOwnerRef.current !== pipelineOwner) return;
         bulkRetryInFlight.current = true;
         setBusy("retry");
@@ -2201,7 +2365,6 @@ function DramaStudioInner() {
                 failures.push({ id: item.id, title: item.title, reason: "当前状态或归属已变化，未重新排队" });
                 return false;
             });
-            if (ready.length) await resumeIfPaused();
             let requeued = 0;
             const uncertain: StudioInboxItem[] = [];
             for (const item of ready) {
@@ -2242,65 +2405,57 @@ function DramaStudioInner() {
     };
 
     const confirmRetryJob = (item: StudioInboxItem) => {
-        if (!studioRetryCandidates([item], true).size || busy || bulkRetryInFlight.current || retryConfirmOpen.current) return;
+        if (folderBlock() || !studioRetryCandidates([item], true).size || busy || bulkRetryInFlight.current || retryConfirmOpen.current) return;
         retryConfirmOpen.current = true;
         modal.confirm({
             title: `重试：${item.title}？`,
-            content: `${item.retryExhausted ? "这项已达重试上限。确认后将重置尝试次数并重新入队。" : "将重置该作业尝试次数并重新入队。"}${paused ? "会先恢复本剧制作。" : ""}`,
+            content: `${item.retryExhausted ? "这项已达重试上限。确认后将重置尝试次数并重新入队。" : "将重置该作业尝试次数并重新入队。"}${paused ? "整剧保持暂停。" : ""}`,
             okText: item.retryExhausted ? "手动重试" : "确认重试", cancelText: "取消",
             afterClose: () => { retryConfirmOpen.current = false; },
             onOk: () => handleRetryJobs([item], true),
         });
     };
 
-    /** 人工取消单条排队作业：只取消这一条，不恢复暂停中的流水线；成功后关详情并刷新队列。 */
-    const handleCancelQueuedJob = async () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        const rawId = queueDetail?.id.startsWith("pipeline:") ? queueDetail.id.slice("pipeline:".length) : "";
-        if (!rawId) return;
-        setBusy("cancel-job");
-        try {
-            const res = await cancelDramaPipelineJob(dramaId, rawId);
-            await fetchDramaPipelineStatus(dramaId).then((s) => setPipeline(s)).catch(() => undefined);
-            await refreshAll();
-            if (res?.canceled) message.success(res.message || "已取消排队作业");
-            else message.warning(res?.message || "作业已不在排队状态");
-            setQueueDetail(null);
-        } catch (error) {
-            message.error(`取消排队失败：${(error as Error).message}`);
-        } finally {
-            setBusy(null);
-        }
-    };
-
-    const completed = counts["已完成"];
+    const completed = episodes.filter(ep => ep.archived || Boolean(ep.episodeFinalStorageKey && !ep.finalStale) || (ep.segmentCount > 0 && ep.videoReady === ep.segmentCount)).length;
     const total = episodes.length;
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
-    // 顶部状态胶囊：素材闸门仍卡在提示词阶段之前，不代表已经能生成视频。
-    // 复用审批横幅同款 awaitingMedia 真实信号（studio-review-banner 派生，依赖运行中的流水线闸门），
-    // 暂停态/全部完成不抢占，避免与「已暂停」「已完成」并列冲突。
-    const capsuleAwaitingMedia = !paused && productionState.status !== "paused" && productionState.stage !== "done" && awaitingMedia;
-
-    // 影策 detail.tsx:370 三态文案：运行中=暂停；停止且从未产出=开始制作；否则=继续制作。
-    // 影策四态：draft=开始制作 / paused=继续制作 / running=暂停 / completed=已完成（按钮隐藏）。
-    // 真值取后端显式投影 pipelineState，不用集/镜头进度猜「是否开始过」。
-    const pipelineState = pipeline?.pipelineState ?? (pipeline?.pipeline ? pipeline.pipeline.status : "draft");
+    const queuePipeline = useMemo(() => pipeline ? { ...pipeline, segmentJobs: currentSegmentJobs } : null, [pipeline, currentSegmentJobs]);
+    const bottom = useMemo(() => studioProgressCounts(queuePipeline, clipTaskIndex, pipeline), [queuePipeline, clipTaskIndex, pipeline]);
+    const folderPaused=folderQueueData?.runs.some(r=>r.state==="paused")??false;
+    const folderProgressState = folderQueueError ? {state:"unavailable" as const,label:"状态不可用",heading:"状态不可用",description:folderQueueError}
+        : !folderQueueData ? {state:"checking" as const,label:"查询中",heading:"读取文件工程任务",description:"正在读取原任务队列。"}
+        : folderCounts.running ? {state:"active" as const,label:"制作中",heading:"后台生产",description:`${folderCounts.running} 项正在执行或归档。`}
+        : folderPaused ? {state:"paused" as const,label:"已暂停",heading:"后台生产已暂停",description:"在整集生产中继续或取消。"}
+        : folderCounts.exceptions ? {state:"failed" as const,label:"有待处理项",heading:"存在生产异常",description:`${folderCounts.exceptions} 项需要检查原任务或选片。`}
+        : folderCounts.waiting ? {state:"queued" as const,label:"等待中",heading:"后台生产等待",description:`${folderCounts.waiting} 项等待执行或依赖。`}
+        : total&&completed===total ? {state:"done" as const,label:"可审片",heading:"当前选片已齐",description:"可以连续审片，无需整集合成。"}
+        : {state:"ready" as const,label:"待生成",heading:"文件工程已打开",description:"选择分集、核对输入后提交后台生产。"};
+    const progress = source.kind==="folder"?{...folderProgressState,bible:"idle" as const,plan:"idle" as const,failedJobId:undefined}:deriveStudioProgress({
+        pipeline, counts: bottom, request: pipelineRequest, unavailable: !connected || pipelineReadFailed,
+        pauseReason: pauseReasonLabel(backendPauseReason), awaitingMedia, completed: pipelineAllDone,
+    });
+    const genesisRetry = progress.failedJobId
+        ? studioRetryCandidates(formalRecoveryItems, true).get(progress.failedJobId) : undefined;
     const runLabel = pipelineState === "draft" || pipelineState === "completed" ? "开始制作" : paused ? "继续制作" : "暂停";
-
-    // 顶栏「一键全自动」收在「…」菜单里：菜单项文案/aria-label 复用同一套状态文案，不丢语义。
-    const pipelineLabel = pipelineBusy ? "处理中…" : pipelineAllDone ? "已全部完成" : pipeline?.pipeline?.status === "running" ? "全自动·运行中" : "一键全自动";
-    const pipelineRunning = !pipelineBusy && !pipelineAllDone && pipeline?.pipeline?.status === "running";
+    const cannotToggle = !dramaId || !connected || !pipelineState || progress.state === "checking" || pipelineBusy || progress.state === "unavailable";
+    const scopeText = pipeline?.activeScope?.kind === "episode" || pipeline?.activeScope?.kind === "manual"
+        ? (pipeline.activeScope.episodeIds.length ? `当前授权 ${pipeline.activeScope.episodeIds.length} 集` : "当前授权范围")
+        : "整剧";
+    const runScopeTitle = runLabel === "暂停" ? "暂停整剧自动派发"
+        : runLabel === "继续制作" ? `继续制作（${scopeText}）` : "开始整剧制作";
+    const pipelineLabel = pipelineBusy ? "处理中…" : runScopeTitle;
+    const currentDisplayStatus = current ? episodeDisplayStatus(current, episodeScheduler.get(current.id), {
+        reviewing, rendering, failed: failedEpisodeIds.has(current.id), awaitingMedia: awaitingMediaIds.has(current.id),
+    }) : undefined;
+    const currentChanged = currentDisplayStatus?.changedCount ?? 0;
+    const currentStatusText = currentDisplayStatus?.text;
 
     // 时长读取顶层镜头，兼容 v2 director.source。
     const draft = (production?.draft || {}) as Record<string, unknown>;
     const directorSource = (draft.director as Record<string, unknown> | undefined)?.source as Record<string, unknown> | undefined;
     const shots = Array.isArray(draft.shots) ? draft.shots : Array.isArray(directorSource?.shots) ? directorSource!.shots : [];
     // 影策详情头显示时长：帧按制作稿 fps_num/fps_den 换算（默认 24）。
-    const headFps = Number(directorSource?.fps_num || 24) / Number(directorSource?.fps_den || 1) || 24;
-    const headDurationSec = shots.reduce((sum, s) => {
-        const f = Number((s as Record<string, unknown>)?.duration_frames || 0);
-        return sum + (Number.isFinite(f) && f > 0 ? f / headFps : 0);
-    }, 0);
+    const headDurationSec = shots.reduce<number>((sum, s) => sum + authorDurationSeconds(s as Record<string, unknown>, directorSource), 0);
 
     const inbox = useMemo<StudioInboxItem[]>(() => {
         const coveredRuntime = new Set(formalRecoveryItems.filter(item => item.runtimeTaskId)
@@ -2311,73 +2466,62 @@ function DramaStudioInner() {
                 ? { ...item, observationOnly: true } : item);
         return [...formalRecoveryItems, ...history];
     }, [hookInbox, formalRecoveryItems]);
-    const bulkRetryableCount = batchRecoveryJobs.size;
+    const bulkRetryableCount = source.kind==="folder"?0:batchRecoveryJobs.size;
 
     // 底部队列失败项：覆盖 inbox 全部真实失败 kind（cast_failed 参考图 / segment_failed 段视频 /
     // episode_error 分集错误 / job_failed 任务失败），排除 stage_gap（规划缺口非生成失败）。
     // 之前只取 episode_error|job_failed，漏掉 cast_failed（如缺主图1参考图）→ 队列显示「无失败任务」但「待重试6」。
-    // 底部「待重试」与失败页签单一真值：只认 drama_pipeline_jobs 失败作业（jobCounts.failed 同源）。
+    // 底部「待重试」与失败页签单一真值：作业失败取 pipeline，单独提交的段失败取当前段卡状态。
     // generation_logs 派生的历史失败（无段归属的预设下线日志等）只留待处理页卡片，不进队列失败页签、
     // 不进待重试计数——否则失败页签数能大于 jobCounts.failed（2026-12-12 实证：待重试5 vs 作业 failed=1）。
-    // 段级失败同样走 segmentJobs 真作业行（后端 inbox segment_failed 同口径去重后由 pipeline jobFailed 合并）。
+    // 单独提交失败没有流水线作业行；保留 state 派生的 logOnly 段失败，流水线段行按段和操作去重。
     const errorInbox = useMemo(() => inbox.filter((item) => {
-        if (item.kind === "stage_gap" || item.kind === "segment_failed") return false;
+        if (item.kind === "stage_gap") return false;
+        if (item.kind === "segment_failed") return Boolean((item.logOnly||item.folderState) && item.segmentId);
         if (item.kind === "job_failed") return true;
         return Boolean((item as { jobId?: string }).jobId);
     }), [inbox]);
-    // 待重试 = 失败页签行数（同口径去重）：集级作业失败（errorInbox）+ 段级真作业失败（segmentJobs，
-    // 同段双行只计视频行一条）。段级失败不在 errorInbox（后端 jobs 已剔除 segment_*），单独按段去重补计，
-    // 否则段视频失败行在页签里、待重试却不计（2026-12-12 实证）。
-    const retryCount = useMemo(() => {
-        const segRows = ((pipeline as unknown as { segmentJobs?: Array<Record<string, unknown>> })?.segmentJobs || []);
-        const best = new Map<string, Record<string, unknown>>();
-        for (const row of segRows) {
-            if (String(row.status || "").toLowerCase() !== "failed") continue;
-            const dk = `${String(row.episodeId || "")}::${String(row.segmentId || row.id || "")}`;
-            const prev = best.get(dk);
-            if (!prev || (String(row.kind || row.stage || "") === "video" && String(prev.kind || prev.stage || "") !== "video")) best.set(dk, row);
-        }
-        return errorInbox.length + best.size;
-    }, [errorInbox, pipeline]);
-
-    // 影策详情顶部的醒目错误条不只来自 generation_logs：改编/拆镜等 pipeline 作业失败也进 inbox。
-    // 当前集的错误文案与失败数在这里合成一份，顶栏与剧本页共用，避免「待处理 7」但详情不显示原因。
-    const currentFailure = useMemo(() => {
-        if (!current) return null;
-        const mine = errorInbox.filter((item) => item.episodeId === current.id);
-        if (!current.error && !mine.length) return null;
-        const detail = mine.map((item) => item.detail || item.title).filter(Boolean).join("；");
-        return { error: detail || current.error || "", failed: mine.length || current.jobs.failed };
+    const currentIssues = useMemo(() => {
+        if (!current) return [];
+        const reasons = errorInbox.filter(item => item.episodeId === current.id).map(item => item.detail || item.title);
+        if (current.error) reasons.push(current.error);
+        return [...new Set(reasons.filter(Boolean))].map(reason => ({ reason }));
     }, [current, errorInbox]);
 
     // 影策 awaitingMedia = 本地 status「待生成」：已拆镜有镜头、但尚未发布成片（publishedVersion===0）。
     // 见 use-studio-data.ts:205 状态派生；stage=video 反而是"已发布成片"，不能用来判 awaiting。
-    const awaitingCount = episodes.filter((ep) => !ep.error && ep.status === "待生成").length;
+    const awaitingCount = studioMediaAdmissionTargets(episodes).length;
 
     // 底部队列统一视图（对齐影策 queue-bar）：errorInbox + 批次，带筛选状态。
     // 时间字段全部来自后端按作业补的真值（pipeline.jobs / generation_logs），缺失才留空显示「—」。
     // 影策队列行 = DramaJob（流水线作业 + 失败 inbox + 批次），不把 generation_logs 的单次模型请求当行。
     const QUEUE_ALL_LIMIT = 120;
-    // 队列派生带 O(n log n) 排序与逐行真值映射，队列收起时不必每次父级渲染都跑。
-    const filteredQueue = useMemo<QueueJob[]>(() => {
-        if (!queueOpen) return [];
-        // 段级队列行的 waitReason 是渠道排队真值（tasks/generation_logs.params.waitReason）；
-        // 集级作业行的 waitReason 是流水线闸文案。同一段两处都出现时统一显示渠道真值，
-        // 段卡本来就是这个优先级（segment-state.ts:firstText），避免同屏两种因果说法。
-        const segmentRows = Array.isArray(pipeline?.segmentJobs) ? pipeline.segmentJobs : [];
+    // 状态栏与展开列表共享同一份去重后的行；排序与段名格式化仍仅在展开时执行。
+    const selectedQueueId = queueDetail?.id;
+    const queueBaseRows = useMemo<QueueJob[]>(() => {
+        // 每行只显示本作业的等待原因；同集/同阶段不是同一次运行。
+        const segmentRows = currentSegmentJobs;
+        const liveJobs = new Set([...(pipeline?.jobs || []).filter(j => !String(j.stage || "").startsWith("segment_")).map(j => j.id), ...segmentRows.map(j => j.jobId)].filter(Boolean));
         const queueJobs: QueueJob[] = [
-            // inbox 的 pipeline:<jobId> 项与下面的流水线行同源，且去重时排在前面：把该作业自己的
-            // 时间/attempt/attempts 一并带上，否则详情里只剩最终错误，逐次尝试不可查。
-            ...errorInbox.map((it) => {
-                const jobId = it.id.startsWith("pipeline:") ? it.id.slice("pipeline:".length) : "";
+            // Preserve formal failures even if a partial status response omitted their job row.
+            // A present source row takes precedence; the inbox remains a fallback, not a second task.
+            ...[...errorInbox, ...formalRecoveryItems.filter(item => item.kind === "segment_failed")].filter(it => !it.jobId || !liveJobs.has(it.jobId)).map((it) => {
+                const jobId = it.jobId || (it.id.startsWith("pipeline:") ? it.id.slice("pipeline:".length) : "");
                 const job = jobId ? (pipeline?.jobs || []).find((j) => String(j.id || "") === jobId) : undefined;
                 return {
                     id: it.id, title: it.title, error: it.detail || "", prompt: undefined,
-                    status: "failed", episodeId: it.episodeId,
+                    status: "failed", episodeId: it.episodeId, jobId: it.jobId, logOnly: it.logOnly, generationLogId: it.logId,
                     kind: it.kind === "cast_failed" ? "参考图失败"
-                        : it.kind === "segment_failed" ? "段视频失败"
+                        : it.kind === "segment_failed" ? (it.segmentStep === "prompt" ? "段提示词失败" : "段视频失败")
                             : it.kind === "job_failed" ? "任务失败"
                                 : it.kind === "stage_gap" ? "阶段缺口" : "分集错误",
+                    ...(it.kind === "segment_failed" ? {
+                        stage: it.segmentStep === "prompt" ? "prompts" : "video",
+                        segmentId: it.segmentId,
+                        titleTargetId: it.currentSegmentId,
+                        isSegment: true,
+                        runtimeTaskId: it.runtimeTaskId,
+                    } : {}),
                     ...(job ? {
                         stage: String(job.stage || "") || undefined,
                         attempt: Number(job.attempt) || 0,
@@ -2386,7 +2530,8 @@ function DramaStudioInner() {
                         finishedAt: job.finishedAt ? String(job.finishedAt) : undefined,
                         durationMs: typeof job.durationMs === "number" ? job.durationMs : undefined,
                         runtimeTaskId: job.runtimeTaskId ? String(job.runtimeTaskId) : undefined,
-                        attempts: queueAttemptsOf(job.attempts),
+                        rawAttempts: job.attempts,
+                        scriptExecution: job.scriptExecution as QueueJob["scriptExecution"],
                     } : {}),
                 };
             }),
@@ -2394,7 +2539,7 @@ function DramaStudioInner() {
                 id: b.runId, title: `批次 v${b.version} · ${b.targets?.length || 0} 目标`,
                 error: b.error || "", status: (b.status || "").toLowerCase(), episodeId: b.episodeId,
                 // 批次没有「提示词」：plan 是编排器内部计划，塞进 prompt 会让详情标题与内容不符（影策 job-detail 的提示词是真发出去的 prompt）。
-                kind: "批次生成", createdAt: b.createdAt,
+                kind: "批次生成", createdAt: b.createdAt, batchTargetIds: b.targets, batchSubmitted: b.submitted,
             })),
             // 影策 queue-bar.tsx:86-105：队列行只有真实作业（DramaJob），等待原因写在行内 wait 上。
             // 不再伪造「等待汇总」行——上游未完成的排队作业本身就是真作业，保留它自己的一行。
@@ -2418,39 +2563,41 @@ function DramaStudioInner() {
                     ? labelRaw
                     : labelRaw.replace(/\b(script|assets|prompts|video|render|review)\b/g, (m) => PIPELINE_STAGE_LABEL[m] || m)
                         || `${ep ? `第 ${ep.no} 集` : "剧目"} · ${PIPELINE_STAGE_LABEL[stage] || stage || "作业"}`;
-                // 统一口径：同集同阶段的段级渠道真值存在时优先于流水线闸文案；没有才用后端 status 的现算文案。
-                const channelWait = status === "queued" && ["prompts", "video"].includes(stage)
-                    ? segmentRows.find((s) => s.episodeId === ep?.id && s.stage === stage
-                        && s.status === "queued" && s.waitReason)?.waitReason
-                    : undefined;
                 return {
-                    id: `pipeline:${String(j.id || "")}`,
+                    id: `pipeline:${String(j.id || "")}`, jobId: String(j.id || "") || undefined,
                     title: `${base}${Number(j.attempt) > 1 ? `（第 ${j.attempt} 次）` : ""}`,
-                    error: err, status, episodeId: ep?.id,
+                    error: err, status, episodeId: j.episodeId ? String(j.episodeId) : undefined,
                     kind: PIPELINE_STAGE_LABEL[stage] || undefined,
                     stage, attempt: Number(j.attempt) || 0,
-                    waitReason: channelWait ? String(channelWait) : (j.waitReason ? String(j.waitReason) : undefined),
+                    waitKind: studioQueueWaitKind(j), waitReason: j.waitReason ? String(j.waitReason) : undefined,
+                    runtimeTaskId: j.runtimeTaskId ? String(j.runtimeTaskId) : undefined,
                     createdAt: j.createdAt ? String(j.createdAt) : undefined,
                     startedAt: j.startedAt ? String(j.startedAt) : undefined,
                     finishedAt: j.finishedAt ? String(j.finishedAt) : undefined,
                     durationMs,
                     // 逐次尝试记录：后端 attempts_json 投影，旧作业没有该字段 → 空数组（详情里如实说明未采集）。
-                    attempts: queueAttemptsOf(j.attempts),
+                    rawAttempts: j.attempts,
+                    scriptExecution: j.scriptExecution as QueueJob["scriptExecution"],
                 } as QueueJob;
             }),
             // 段级记录（对齐影策每集每段的「视频提示词 / 视频」job 行）：后端从 segment.state 派生，
             // 并把该段最近一次生成日志（时间/耗时/模型/taskId/提示词）按「画布段 id」桥接回填，
-            // 所以详情弹窗点开就有内容，不再全是「—」。只读、不进作业表。
+            // 日志字段只供展示；停止操作只认当前作业的 jobId 与 stopVersion。
             ...segmentRows.map((j) => {
                     const stage = String(j.stage || "");
                     return {
                         id: String(j.id || ""),
+                        historicalSegmentJob: j.historicalSegmentJob === true,
+                        jobId: typeof j.jobId === "string" ? j.jobId : undefined,
+                        stopVersion: typeof j.stopVersion === "string" && /^[0-9a-f]{64}$/i.test(j.stopVersion) ? j.stopVersion : undefined,
                         title: String(j.label || "段任务"),
                         error: j.error ? String(j.error) : "",
                         status: String(j.status || "").toLowerCase(),
                         episodeId: j.episodeId ? String(j.episodeId) : undefined,
-                        kind: stage === "video" ? "段视频" : "段提示词",
+                        kind: stage === "video" || stage === "segment_video" ? "段视频" : "段提示词",
+                        isSegment: true,
                         stage: stage || undefined,
+                        waitKind: studioQueueWaitKind(j),
                         waitReason: j.waitReason ? String(j.waitReason) : undefined,
                         createdAt: j.createdAt ? String(j.createdAt) : undefined,
                         startedAt: j.startedAt ? String(j.startedAt) : undefined,
@@ -2462,7 +2609,7 @@ function DramaStudioInner() {
                         prompt: j.prompt ? String(j.prompt) : undefined,
                         segmentId: j.segmentId ? String(j.segmentId) : undefined,
                         attempt: Number(j.attempt) || 0,
-                        attempts: queueAttemptsOf(j.attempts),
+                        rawAttempts: j.attempts,
                         inputs: Array.isArray(j.inputs) ? (j.inputs as Array<Record<string, unknown>>) : undefined,
                         outputs: Array.isArray(j.outputs) ? (j.outputs as Array<Record<string, unknown>>) : undefined,
                         inputCounts: j.inputCounts && typeof j.inputCounts === "object" ? (j.inputCounts as Record<string, unknown>) : undefined,
@@ -2471,21 +2618,87 @@ function DramaStudioInner() {
                 }),
         ];
         // 三个页签都是同一批流水线作业，只是过滤状态不同；按 id 去重后按状态桶+真实时间排序。
-        const seenQueueIds = new Set<string>();
-        const rows = queueJobs
-            .filter((j) => {
-                if (queueFilter === "all") return true;
-                if (queueFilter === "failed") return ["failed", "error", "retry"].includes(j.status) || Boolean(j.error);
-                return ["running", "checking", "compiling", "applying", "queued"].includes(j.status);
-            })
-            .filter((j) => {
-                if (seenQueueIds.has(j.id)) return false;
-                seenQueueIds.add(j.id);
-                return true;
+        const clipsByTask = new Map(clipMedia.filter(clip => clip.canvasTaskId)
+            .map(clip => [clip.canvasTaskId, clip]));
+        for (const task of studioCanvasQueue(queuePipeline, clipTaskIndex)) {
+            const clip = clipsByTask.get(task.taskId);
+            const titleClip = task.kind === "video" ? resolveQueueClip(clipMedia, task) : undefined;
+            queueJobs.push({
+                id: `canvas:${task.taskId}`,
+                title: task.kind === "parent"
+                    ? `第${current?.no ?? "?"}集 · H3 视频批次`
+                    : `第${current?.no ?? "?"}集 · ${clip?.title || "段视频"}`,
+                status: task.status, error: "", kind: task.kind === "parent" ? "H3 视频批次" : "段视频",
+                episodeId: current?.id, stage: task.kind === "video" ? "video" : undefined,
+                segmentId: clip?.targetId, runtimeTaskId: task.taskId,
+                isSegment: task.kind === "video", segmentTitle: titleClip?.title, titleTargetId: titleClip?.targetId,
+                waitKind: task.waitKind, waitReason: task.waitReason, createdAt: task.createdAt,
             });
+        }
+        return studioQueueProjection(queueJobs);
+    }, [errorInbox, formalRecoveryItems, batches, pipeline, queuePipeline, currentSegmentJobs, episodeById, clipTaskIndex, clipMedia, current?.id, current?.no]);
+    const retryCount = useMemo(() => queueBaseRows.filter(row => studioQueueMatches(row, "failed")).length, [queueBaseRows]);
+    const unlistedFailureCount = unlistedStudioFailures(pipeline?.jobCounts ? Math.max(0, (pipeline.jobCounts.currentFailed ?? (pipeline.jobCounts.failed - (pipeline.jobCounts.historicalVerificationFailures ?? 0) - (pipeline.jobCounts.historicalSegmentFailures ?? 0)))) : undefined, queueBaseRows.filter(row => studioQueueMatches(row, "failed")));
+    const queueRows = useMemo(() => !queueOpen && !selectedQueueId ? [] : queueBaseRows.map(j => ({
+        ...j, attempts: queueAttemptsOf(j.rawAttempts), kind: j.aggregateFailure ? "批次汇总" : j.kind,
+        title: studioQueueTitle(j, j.episodeId ? episodeById.get(j.episodeId)?.no : undefined,
+            j.episodeId ? prodByEpisodeId.get(j.episodeId) : undefined),
+    })), [queueOpen, selectedQueueId, queueBaseRows, episodeById, prodByEpisodeId]);
+
+    const currentQueueDetail = selectedQueueId ? queueRows.find(row => row.id === selectedQueueId) : undefined;
+    const cancelInFlight = useRef(false);
+    const selectedSegment = Boolean(queueDetail?.id.startsWith("seg:"));
+    const activeSegment = selectedSegment && (currentQueueDetail?.status === "queued" || currentQueueDetail?.status === "running");
+    // A seg: row identifies a slot, not an attempt. Never retarget an already-open detail to a replacement.
+    const stopTarget: { jobId: string; stopVersion?: string } | undefined =
+        activeSegment && queueDetail?.jobId && queueDetail.stopVersion && currentQueueDetail?.jobId === queueDetail.jobId
+            && currentQueueDetail.stopVersion === queueDetail.stopVersion ? { jobId: queueDetail.jobId, stopVersion: queueDetail.stopVersion }
+        : currentQueueDetail?.status === "queued" && currentQueueDetail.id.startsWith("pipeline:")
+            ? { jobId: currentQueueDetail.id.slice("pipeline:".length) } : undefined;
+    const handleStopQueueJob = async () => {
+        if (!dramaId || !stopTarget?.jobId || busy || cancelInFlight.current || useBackendStore.getState().url !== backendUrl) return;
+        cancelInFlight.current = true;
+        setBusy("cancel-job");
+        try {
+            const result = await cancelDramaPipelineJob(dramaId, stopTarget.jobId, stopTarget.stopVersion);
+            if (activePipelineOwner.current !== pipelineOwner) return;
+            if (result.canceled) message.success(result.message || t("studioLayout.queueStopAccepted"));
+            else message.warning(result.message || t("studioLayout.queueStopChanged"));
+            setQueueDetail(null);
+        } catch (error) {
+            if (activePipelineOwner.current !== pipelineOwner) return;
+            if (error instanceof BackendApiError && error.status === 409) message.warning(t("studioLayout.queueStopChanged"));
+            else if (error instanceof BackendApiError && error.status === 0) message.warning(t("studioLayout.queueStopUnknown"));
+            else message.error(error instanceof Error ? error.message : String(error));
+        } finally {
+            if (activePipelineOwner.current === pipelineOwner) await Promise.allSettled([readPipeline(), refreshAll()]);
+            cancelInFlight.current = false;
+            setBusy(current => current === "cancel-job" ? null : current);
+        }
+    };
+
+    // The detail may stay open while a wait clears, including after its row leaves the active tab.
+    useEffect(() => {
+        const fresh = currentQueueDetail;
+        if (fresh) setQueueDetail(previous => {
+            if (previous?.id !== fresh.id) return previous;
+            // The hook can return a new empty batches array each render. Do not
+            // synchronously republish an unchanged modal snapshot.
+            if (previous.title === fresh.title && previous.status === fresh.status && previous.waitKind === fresh.waitKind && previous.waitReason === fresh.waitReason
+                && previous.error === fresh.error && previous.runtimeTaskId === fresh.runtimeTaskId && previous.attempt === fresh.attempt
+                && previous.finishedAt === fresh.finishedAt && previous.generationLogId === fresh.generationLogId
+                && JSON.stringify(previous.scriptExecution) === JSON.stringify(fresh.scriptExecution) && previous.model === fresh.model && previous.historicalSegmentJob === fresh.historicalSegmentJob
+                && JSON.stringify(previous.rawAttempts) === JSON.stringify(fresh.rawAttempts)) return previous;
+            return { ...fresh, jobId: previous.jobId, stopVersion: previous.stopVersion, segmentUnavailable: previous.segmentUnavailable };
+        });
+    }, [currentQueueDetail]);
+
+    const filteredQueue = useMemo(() => {
+        if (!queueOpen) return [];
+        const rows = queueRows.filter(j => studioQueueMatches(j, queueFilter));
         const ordered = orderStudioQueue(rows);
         return queueFilter === "all" ? ordered.slice(0, QUEUE_ALL_LIMIT) : ordered;
-    }, [queueOpen, errorInbox, batches, pipeline, episodeById, queueFilter]);
+    }, [queueOpen, queueRows, queueFilter]);
 
     // 改编提交后把该集的新作业滚进可见区；作业还没到达时保留焦点，等下一次状态刷新再试。
     useEffect(() => {
@@ -2503,7 +2716,7 @@ function DramaStudioInner() {
     const studioInfo = {
         dramaName: currentFolder?.name || "",
         episodeCount: episodes.length,
-        chapterCount: productionState.chapterCount,
+        chapterCount: sourceChapterTruth?.count || 0,
         perEpisode: Number(sourceSplit?.perEpisode) || 1,
         excludedCount: Array.isArray(sourceSplit?.excluded) ? (sourceSplit!.excluded as number[]).length : 0,
         episodeMode: planMode === "auto" ? "auto" as const : "chapter" as const,
@@ -2514,8 +2727,8 @@ function DramaStudioInner() {
 
     /** 影策：插入集与追加共用同一个原文弹窗，新集取插入位置集号、后面顺延。 */
     const handleInsertEpisode = (no: number, position: "before" | "after") => {
-        // 影策 detail.tsx:821：planDone=false（前面的章节还在分集规划）时禁止插入。
-        if (planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_INSERT);
+        // 影策 detail.tsx:821：planDone=false（分集规划尚未完成）时禁止插入。
+        if (source.kind !== "folder" && planningState.planDone === false) return void message.warning(PLAN_GATE_TIP_INSERT);
         openEpisodeDraft({ mode: "insert", no, position });
     };
 
@@ -2529,7 +2742,7 @@ function DramaStudioInner() {
         const hasRealProgress = episodes.some((item) =>
             item.shotCount > 0 || item.publishedVersion > 0
             || Boolean(String(item.synopsis || "").trim()) || Boolean(String(item.fullPlot || "").trim()));
-        if (!hasRealProgress) return void message.warning("本剧还没有任何分集内容，请先在规划台确认分集后再删除");
+        if (source.kind !== "folder" && !hasRealProgress) return void message.warning("本剧还没有任何分集内容，请先在规划台确认分集后再删除");
 
         // 客户端初判（快速提示用，不是最终口径）：segmentCount / publishedVersion / finalResource。
         // 真值以服务端 dramaEpisodeDeleteGuard 为准；初判漏掉时 409 会把弹窗切成输入确认。
@@ -2541,7 +2754,7 @@ function DramaStudioInner() {
             );
         } catch { hasFinalResource = false; }
         const clientReasons = [
-            ep.segmentCount > 0 ? `已生成 ${ep.segmentCount} 段视频` : null,
+            ep.segmentCount > 0 ? `已有 ${ep.segmentCount} 个剧情段` : null,
             ep.publishedVersion > 0 ? `已发布 v${ep.publishedVersion}` : null,
             hasFinalResource ? "已有成片" : null,
         ].filter(Boolean) as string[];
@@ -2549,7 +2762,7 @@ function DramaStudioInner() {
         setEpisodeDeleteTyped("");
         setEpisodeDeleteDraft({
             ep,
-            needsTyped: clientReasons.length > 0,
+            needsTyped: source.kind === "folder" || clientReasons.length > 0,
             confirmText: `第 ${ep.no} 集`,
             reasons: clientReasons,
         });
@@ -2563,7 +2776,7 @@ function DramaStudioInner() {
         setBusy(`del-${ep.id}`);
         try {
             await removeEpisode(ep.id, typedText);
-            message.success(`已删除第 ${ep.no} 集，后续集号已前移；本集原文已退回原著章节`);
+            message.success(source.kind === "folder" ? `已移出第 ${ep.no} 集，原文、视频及历史均已保留，可恢复` : `已删除第 ${ep.no} 集，后续集号已前移；本集原文已退回原著章节`);
             // 影策 detail.tsx:835-840：删后停在原位置的下一集，没有下一集回上一集；不清空 episodeId。
             const idx = episodes.findIndex((item) => item.id === ep.id);
             const neighbor = episodes[idx + 1] || episodes[idx - 1];
@@ -2612,14 +2825,19 @@ function DramaStudioInner() {
     };
 
     // 影策 detail.tsx:821：规划未完成时插入集禁用并给出原因（title）。
-    const insertDisabled = !planningState.planDone;
+    const insertDisabled = source.kind !== "folder" && !planningState.planDone;
 
     /** 手动归档：走制作稿记录级开关 set_archived。归档后本集只读，并按「已完成」对待。 */
     const handleToggleArchive = async (ep: StudioEpisode) => {
         const next = !ep.archived;
         setBusy(`archive:${ep.id}`);
         try {
-            await editEpisodeProduction(ep.id as never, ep.productionRevision ?? 0, [
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot,file=snapshot?.files.find(row=>row.file===`episodes/${ep.id}/episode.json`);
+                if(!snapshot||!file)throw Error("正式分集文件不存在");
+                const result=await setFolderEpisodeArchived(snapshot.sessionId,{episodeId:ep.id,expectedHash:file.sha256,archived:next});
+                source.folder.acceptSnapshot(result);
+            }else await editEpisodeProduction(ep.id as never, ep.productionRevision ?? 0, [
                 { type: "set_archived", archived: next } as never,
             ]);
             await refreshAll();
@@ -2638,8 +2856,9 @@ function DramaStudioInner() {
             { key: "before", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在前面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "before") },
             { key: "after", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在后面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "after") },
             { type: "divider" },
+            { key: "split", label: "拆分本集", disabled: Boolean(busy || ep.archived || ep.segmentCount < 2), onClick: () => setEpisodeSplitDraft(ep) },
             { key: "archive", label: ep.archived ? "取消归档（恢复制作）" : "归档本集（视为已完成）", disabled: Boolean(busy), onClick: () => void handleToggleArchive(ep) },
-            { key: "delete", label: "删除本集", danger: true, disabled: episodes.length <= 1, onClick: () => void handleRemoveEpisode(ep) },
+            { key: "delete", label: source.kind === "folder" ? "移出本集（可恢复）" : "删除本集", danger: true, disabled: episodes.length <= 1 || (source.kind === "folder" && ep.archived), onClick: () => void handleRemoveEpisode(ep) },
         ],
     });
 
@@ -2647,14 +2866,14 @@ function DramaStudioInner() {
     const assetPackMenu: MenuProps = {
         items: [
             { key: "pack", label: "一键打包全部资产", onClick: () => setPackModalOpen(true) },
-            { key: "import", label: "导入资产包", onClick: () => packFileRef.current?.click() },
+            { key: "import", label: "导入资产包", onClick: () => {packFileRef.current?.click();} },
             { type: "divider" },
-            { key: "delivery", label: "导出交付包（成片+SRT+提示词）", onClick: () => void exportJianying("delivery") },
+            { key: "delivery", label: "导出导演资料包（创作稿）", onClick: () => void exportJianying("delivery") },
             { key: "jianying", label: <span title="检查可用剧情段、缺段与旧版本后，导出剪映草稿">导出剪映草稿</span>, onClick: () => openJianyingModal() },
         ],
     };
 
-    /** 顶栏「…」→「工具…」子菜单：影策制作能力逐项接入本地 /production 各 workspace。 */
+    /** 顶栏「…」→「工具…」：当前集的工具在 Studio 内打开。 */
     const toolsMenu: MenuProps = {
         items: [
             { key: "discuss", label: "与本集导演讨论（小影）", onClick: discussWithDirector },
@@ -2662,7 +2881,6 @@ function DramaStudioInner() {
             { key: "story", label: "剧本分场", onClick: () => openWorkspace("story") },
             { key: "assets", label: "设定与资产库", onClick: () => openWorkspace("assets") },
             { key: "shots", label: "分镜全屏工作台", onClick: () => openWorkspace("shots") },
-            { key: "continuity", label: "连续性 / 尾帧台账", onClick: () => openWorkspace("continuity") },
             { key: "clips", label: "成片与交付", onClick: () => openWorkspace("clips") },
             // 影策没有这个入口：这是制作稿快照 diff（诊断用），不要与用户可见的「段版本/资产版本」混淆。
             { key: "versions", label: "制作稿快照对比", onClick: () => {
@@ -2679,21 +2897,27 @@ function DramaStudioInner() {
         : `更多操作：${pipelineLabel} / 工具`;
     const moreMenu: MenuProps = {
         items: [
+            { key: "open-folder-project", icon: <FolderOpen className="size-3.5" />, label: t("folderProject.open"), onClick: () => { void loadCatalog(); setFolderOpenModal(true); } },
+            ...(source.kind === "folder" && folderSnapshot?.project.retiredEpisodes?.length ? [{
+                key: "restore-folder-episodes", label: "恢复已移出的分集", children: folderSnapshot.project.retiredEpisodes.map(retired=>({key:`restore:${retired.id}`,label:retired.title,onClick:()=>void (async()=>{
+                    const manifest=folderSnapshot.files.find(row=>row.file==="project.json");
+                    if(!manifest)return;
+                    setBusy(`restore:${retired.id}`);
+                    try{const next=await changeFolderEpisodeMembership(folderSnapshot.sessionId,{episodeId:retired.id,expectedManifestHash:manifest.sha256,action:"restore"});source.folder.acceptSnapshot(next);message.success(`已恢复 ${retired.title}`);openEpisodeWorkspace(retired.id,"shots");}
+                    catch(error){message.error(`恢复失败：${(error as Error).message}`);}finally{setBusy(null);}
+                })()}))
+            }] : []),
+            ...(pipeline?.activeScope?.kind === "episode" ? [{
+                key: "resume-whole-drama", label: "继续整剧", disabled: cannotToggle,
+                onClick: confirmWholeDrama,
+            }] : []),
             {
                 key: "pipeline",
                 icon: <Zap className="size-3.5" />,
-                title: paused ? "已暂停：点击会恢复并继续推进（对齐影策 start=true）" : `${pipelineLabel}：全自动流水线，一键从剧本推进到成片（对齐影策服务端自动编排）`,
-                disabled: pipelineBusy,
-                label: (
-                    <span data-studio-pipeline-toggle-menu={pipelineLabel}>
-                        {pipelineBusy
-                            ? "全自动流水线 · 处理中…"
-                            : pipelineAllDone
-                                ? "全自动流水线 · 已全部完成"
-                                : pipelineRunning ? "全自动·运行中" : "全自动流水线"}
-                    </span>
-                ),
-                onClick: () => handlePipelineStart(),
+                title: pipelineLabel,
+                disabled: cannotToggle,
+                label: <span data-studio-pipeline-toggle-menu={pipelineLabel}>{pipelineLabel}</span>,
+                onClick: handleTogglePause,
             },
             {
                 key: "retry",
@@ -2712,7 +2936,7 @@ function DramaStudioInner() {
             {
                 key: "tools",
                 icon: <Wand2 className="size-3.5" />,
-                title: "工具：影策制作能力（分镜/资产/连续性/成片/版本/导演讨论）",
+                title: "工具：影策制作能力（分镜/资产/成片/版本/导演讨论）",
                 label: <span data-studio-tools-menu>工具…</span>,
                 children: toolsMenu.items ?? [],
             },
@@ -2725,7 +2949,7 @@ function DramaStudioInner() {
     const detailMoreMenu: MenuProps = {
         items: [
             { key: "adapt", icon: <Wand2 className="size-3.5" />, disabled: !current, label: <span title="切到剧本页改编本集剧本并生成分镜">分镜改编</span>, onClick: () => openWorkspace("story") },
-            { key: "split", icon: <Scissors className="size-3.5" />, disabled: !current, label: <span title="把本集分场剧本拆成结构化镜头并同步到画布">拆镜</span>, onClick: () => setSplitOpen(true) },
+            { key: "split", icon: <Scissors className="size-3.5" />, disabled: !current, label: <span title="把本集分场剧本拆成结构化镜头并同步到画布">拆镜</span>, onClick: () => source.kind==="folder"&&current?openFolderAuthoring({action:"adapt",episodeId:current.id}):setSplitOpen(true) },
             { key: "discuss", icon: <Sparkles className="size-3.5" />, disabled: !current, label: <span title="带上本集上下文打开导演对话，优化台词/动作/景别/运镜">导演讨论</span>, onClick: () => discussWithDirector() },
         ],
     };
@@ -2733,9 +2957,10 @@ function DramaStudioInner() {
     /** 影策状态格子（drama.css:1378-1406）：一格一集，按真实状态着色；选中集 2px 描边；
      *  title / aria-label 带集号+标题+状态，点击切换当前集。格子默认只显示色块，hover 才显示集号。 */
     const renderStatusCell = (ep: StudioEpisode) => {
-        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds);
+        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds, episodeScheduler);
         const active = current?.id === ep.id;
-        const label = EPISODE_TONE_LABEL[tone];
+        const status = episodeDisplayStatus(ep, episodeScheduler.get(ep.id), { failed: failedEpisodeIds.has(ep.id), awaitingMedia: awaitingMediaIds.has(ep.id) });
+        const label = [status.text, status.changedCount ? t("studioLayout.inputsChanged", { count: status.changedCount }) : null].filter(Boolean).join(" · ");
         return (
             <button
                 key={ep.id}
@@ -2765,10 +2990,10 @@ function DramaStudioInner() {
         // 影策 episode-rail.tsx:206：总集数 >=100 时集号补三位，否则两位。
         const epNoWidth = episodes.length >= 100 ? 3 : 2;
         const epNoLabel = String(ep.no).padStart(epNoWidth, "0");
-        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds);
-        const statusText = episodeStatusText(ep);
-        // 失败次数进 tooltip，不在 meta 行再挂一个徽标（影策 episode-rail 只有一条状态文本）。
-        const statusTitle = ep.jobs.failed > 0 ? `${statusText} · ${ep.jobs.failed} 次失败` : statusText;
+        const tone = episodeTone(ep, awaitingMediaIds, failedEpisodeIds, episodeScheduler);
+        const status = episodeDisplayStatus(ep, episodeScheduler.get(ep.id), { failed: failedEpisodeIds.has(ep.id), awaitingMedia: awaitingMediaIds.has(ep.id) });
+        const changed = status.changedCount ?? 0;
+        const statusText = status.text;
         return (
         <div
             data-studio-episode-tone={tone}
@@ -2804,10 +3029,10 @@ function DramaStudioInner() {
                         <span className={cn("min-w-0 truncate tabular-nums",
                             tone === "failed" ? "text-rose-500"
                                 : tone === "review" ? "text-amber-600 dark:text-amber-400" : "")}
-                            title={statusTitle}>
+                            title={[status.text, status.detail].filter(Boolean).join(" · ")}>
                             {statusText}
                         </span>
-                        <StagePips episode={ep} tone={tone} />
+                        {changed > 0 ? <span className="shrink-0 text-amber-600 dark:text-amber-400" title={status.detail}>{t("studioLayout.inputsChanged", { count: changed })}</span> : null}
                     </span>
                 </span>
             </button>
@@ -2825,6 +3050,23 @@ function DramaStudioInner() {
         );
     };
 
+    // Do not invent a heartbeat from the time the browser last polled. The queue and budget
+    // read the same backend snapshot both collapsed and expanded.
+    const lastQueueTick = formatJobClock(pipeline?.pipeline?.last_tick_at || undefined);
+    const hasCurrentQueue = Boolean(bottom) && progress.state !== "unavailable";
+    const queueLabel = t("studioLayout.dramaQueue");
+    const queueHasFailure = retryCount > 0 || unlistedFailureCount > 0;
+    const queueActive = queueHasFailure || Boolean(bottom && (bottom.running || bottom.queued));
+    const queueToggle = (
+        <button type="button" onClick={() => setQueueOpen(o => !o)} data-studio-queue-toggle
+            aria-expanded={queueOpen} aria-controls="studio-queue-content" aria-label={queueOpen ? t("studioLayout.closeQueue") : queueLabel}
+            className="inline-flex h-11 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 text-xs hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-primary md:h-8">
+            <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", !queueActive ? "invisible" : queueHasFailure ? "bg-rose-500" : "bg-sky-500")} />
+            {queueLabel}
+            <ChevronDown aria-hidden="true" className={cn("size-3.5", !queueOpen && "rotate-180")} />
+        </button>
+    );
+
     return (
         /* 影策全局 button 是 cursor:pointer、disabled 是 not-allowed；本地 Tailwind preflight 默认 default，
            整页按钮「看不出能点」。在制作台作用域一次性对齐，不改全局样式表。 */
@@ -2832,14 +3074,15 @@ function DramaStudioInner() {
             data-drama-studio="shell"
             className="flex h-full min-h-0 flex-col overflow-hidden bg-background text-foreground [&_button:not(:disabled)]:cursor-pointer [&_button:disabled]:cursor-not-allowed [&_summary]:cursor-pointer"
         >
-            {/* 画布隐藏时，视图切换器参与标题栏排版，避免遮住导航或进度。 */}
+            {/* 浮动切换器与标题同行，但不占画布高度。 */}
             <div className="shrink-0 border-b border-border bg-card" data-studio-header>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 py-1.5 md:gap-y-2 md:px-4 md:py-2">
-                    <div className="flex min-w-0 flex-1 items-center gap-1 md:min-w-[240px] md:gap-2">
+                <div className="studio-command-header">
+                    <div className="studio-leading-controls">
+                    <div className="studio-title-controls flex min-w-0 items-center gap-1 md:gap-2">
                         <button
                             type="button"
                             aria-label="返回"
-                            onClick={() => navigate(-1)}
+                            onClick={() => folderCanvas ? setFolderCanvasCloseRequest(n => n + 1) : navigate(-1)}
                             className="grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8"
                         >
                             <ArrowLeft className="size-4" />
@@ -2847,19 +3090,26 @@ function DramaStudioInner() {
                         {currentFolder ? (
                             <div className="relative min-w-0 flex-1 md:max-w-[220px]">
                                 <select
-                                    value={dramaId || ""}
+                                    disabled={Boolean(folderCanvas)}
+                                    value={source.kind === "folder" ? `folder:${source.folder.directory}` : (dramaId || "")}
                                     onChange={(e) => {
-                                        const next = studioNavigationParams(query);
-                                        next.set("dramaId", e.target.value);
-                                        next.delete("episodeId");
-                                        setQuery(next);
+                                        const value = e.target.value;
+                                        if (value.startsWith("folder:")) { openFolderDirectory(value.slice("folder:".length)); return; }
+                                        updateQuery(latest => {
+                                            const next = studioNavigationParams(latest);
+                                            next.delete("source");
+                                            next.delete("dir");
+                                            next.set("dramaId", value);
+                                            next.delete("episodeId");
+                                            return next;
+                                        });
                                     }}
                                     className="h-10 w-full cursor-pointer appearance-none truncate rounded-md border border-transparent bg-transparent pr-5 text-base font-semibold transition-colors hover:bg-muted md:h-8"
                                     aria-label="切换剧目"
                                     title={currentFolder.name}
                                 >
-                                    {dramaFolders.map((folder) => (
-                                        <option key={folder.id} value={folder.id}>{folder.name}</option>
+                                    {projectOptions.map((option) => (
+                                        <option key={option.value} value={option.value}>{option.label}</option>
                                     ))}
                                 </select>
                                 <ChevronDown className="pointer-events-none absolute right-0 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -2871,21 +3121,88 @@ function DramaStudioInner() {
                             type="button"
                             aria-label="新建短剧"
                             title="新建短剧：从小说原文/剧本/分镜开始"
+                            disabled={Boolean(folderCanvas)}
                             onClick={() => navigate("/drama-studio/new")}
                             className="flex size-10 shrink-0 items-center justify-center gap-1 rounded-md border border-border text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8 2xl:w-auto 2xl:px-2"
                         >
                             <Plus className="size-4" /><span className="hidden 2xl:inline">新建短剧</span>
                         </button>
+                        {/* 切换器始终悬浮在顶部居中，制作台与画布共用同一胶囊。 */}
                         <WorkspaceViewSwitcher
-                            inline={!canvasHost?.visible}
-                            mode={canvasHost?.visible ? "canvas" : "production"}
-                            onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
+                            studioAnchor
+                            mode={folderCanvas || canvasHost?.visible ? "canvas" : "production"}
+                            onSelect={(next) => { if (next === "canvas") openInCanvas(); else if (folderCanvas) setFolderCanvasCloseRequest(n => n + 1); else canvasHost?.collapse?.(); }}
                         />
-                        <button type="button" aria-controls="studio-controls" aria-expanded={controlsOpen}
-                            onClick={() => setControlsOpen(open => !open)}
+                        <button type="button" aria-controls="studio-progress-controls studio-controls" aria-label={paused ? t("studioLayout.pausedControls") : t("studioLayout.controls")} aria-expanded={controlsOpen}
+                            onClick={() => { setProgressDetailsOpen(false); setControlsOpen(open => !open); }}
                             className="flex h-10 shrink-0 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
                             {t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
                         </button>
+                    </div>
+                        <div id="studio-progress-controls" className={cn("studio-progress-controls min-w-0 flex-wrap items-center gap-2 md:flex", controlsOpen ? "flex" : "hidden")}>
+                            {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
+                            {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
+                            {(urlDramaId && !currentFolder) || episodeListLoading ? (
+                                <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" /> 加载中…</span>
+                            ) : (
+                                <>
+                                    <Popover trigger={["click"]} open={progressDetailsOpen} onOpenChange={setProgressDetailsOpen}
+                                        content={<div className="w-[min(280px,calc(100vw-40px))] text-xs">
+                                            <div>{paused ? pauseExplanation : progress.description}</div>
+                                            {studioBlocker ? (
+                                                <section data-studio-current-blocker className="mt-2 border-t border-border pt-2 text-xs" aria-label="当前阻塞">
+                                                    <div className="flex items-center justify-between gap-1">
+                                                        <span className="font-medium">当前阻塞 · 第 {studioBlocker.episode.no} 集</span>
+                                                        <span className="text-[10px] text-muted-foreground">{studioBlocker.count} 集待处理</span>
+                                                    </div>
+                                                    <div className="mt-1 truncate font-medium" title={studioBlocker.status.text}>{studioBlocker.status.text}</div>
+                                                    {studioBlocker.status.detail ? <p className="mt-0.5 line-clamp-2 text-[11px] leading-4 text-muted-foreground" title={studioBlocker.status.detail}>{studioBlocker.status.detail}</p> : null}
+                                                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                                        <button type="button" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
+                                                            onClick={() => {
+                                                                setProgressDetailsOpen(false);
+                                                                const ep = studioBlocker.episode.id, action = studioBlocker.status.action;
+                                                                if (action === "assets") openAssetsFor(ep);
+                                                                else if (action === "final") openEpisodeWorkspace(ep, "clips");
+                                                                else if (action === "shots" || action === "review") openEpisodeWorkspace(ep, "shots");
+                                                                else { setQueueFilter("all"); setQueueFocusEpisode(ep); setQueueOpen(true); }
+                                                            }}>查看详情</button>
+                                                        {studioBlocker.status.tone === "review" ? <button type="button" title="只刷新核验与成片状态，不提交生成" className="rounded border border-border px-2 py-1 min-h-9 lg:min-h-0 text-[11px] transition hover:bg-muted"
+                                                            onClick={() => void Promise.allSettled([readPipeline(), refreshAll()])}>刷新核验状态</button> : null}
+                                                        {pipeline?.activeScope?.kind === "episode" || paused ? <button type="button" disabled={cannotToggle}
+                                                            className="rounded border border-primary/40 px-2 py-1 min-h-9 lg:min-h-0 text-[11px] text-primary disabled:opacity-40"
+                                                            onClick={() => { setProgressDetailsOpen(false); confirmWholeDrama(); }}>继续整剧</button> : null}
+                                                    </div>
+                                                </section>
+                                            ) : null}
+                                        </div>}>
+                                    <button type="button" aria-label={`${progress.label} · ${t("studioLayout.statusDetails")}${studioBlocker ? ` · ${studioBlocker.count} 集待处理` : ""}`}
+                                        data-studio-capsule={progress.state}
+                                        aria-expanded={progressDetailsOpen}
+                                        className={cn(
+                                            "inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px]",
+                                            progress.state === "failed" ? "text-rose-500"
+                                                : ["paused", "unavailable"].includes(progress.state) ? "text-amber-600 dark:text-amber-400"
+                                                : ["active", "done"].includes(progress.state) ? "text-emerald-600 dark:text-emerald-400"
+                                                : "text-muted-foreground",
+                                        )}
+                                        title={studioBlocker ? `第 ${studioBlocker.episode.no} 集 · ${studioBlocker.status.text} · 点击查看状态详情` : paused ? pauseExplanation : progress.description}
+                                    >
+                                        <span className={cn("size-2 rounded-full bg-current", progress.state === "active" && "animate-pulse")} />
+                                        {progress.label}
+                                        {studioBlocker && <span data-studio-blocker-count className="rounded-full bg-amber-500/15 px-1 font-semibold tabular-nums text-amber-700 dark:text-amber-400">{studioBlocker.count}</span>}
+                                    </button></Popover>
+                                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                                        <span className="hidden h-1.5 w-16 min-[1700px]:block overflow-hidden rounded-full bg-muted">
+                                            <span className="block h-full rounded-full bg-gradient-to-r from-emerald-500/70 to-emerald-400 transition-all" style={{ width: `${progressPct}%` }} />
+                                        </span>
+                                        <span className="whitespace-nowrap tabular-nums">{completed}/{total} 集可审片</span>
+                                        {sourceChapterTruth && sourceChapterTruth.count > total ? <span>· 原著 {sourceChapterTruth.count} 章</span> : null}
+                                        {!connected ? <span className="text-amber-500">· 后台未连接</span> : null}
+                                    </div>
+                                </>
+                            )}
+                        </div>
                     </div>
                     {/* 影策制作台没有这个入口：拆镜是本地补充能力（草案只在本弹窗内，写稿后即并入制作稿）。
                         标题写明来源，避免被当成影策主路径「重新改编」。 */}
@@ -2908,7 +3225,8 @@ function DramaStudioInner() {
                             onWritten={() => { void refreshAll(); }}
                         /></Suspense> : null}
                     </Modal>
-                    <nav className="flex w-full items-center justify-between gap-0.5 md:w-auto xl:order-2" aria-label="制作台视图">
+                    <div className="studio-trailing-controls">
+                    <nav className="studio-nav-controls flex items-center gap-0.5" aria-label="制作台视图">
                         {TOP_TABS.map((tab) => {
                             const Icon = TOP_TAB_ICONS[tab];
                             const active = topTab === tab;
@@ -2928,59 +3246,15 @@ function DramaStudioInner() {
                                 >
                                     <Icon className="hidden size-4 shrink-0 min-[375px]:block" aria-hidden />
                                     {tab}
-                                    {tab === "待处理" && inbox.length ? (
-                                        <span className="ml-0.5 min-w-[18px] rounded-full bg-rose-500 px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums">{inbox.length}</span>
+                                    {tab === "待处理" && inbox.length + scriptReviews.length > 0 ? (
+                                        <span className={cn("ml-0.5 min-w-[18px] rounded-full px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums", inbox.length ? "bg-rose-500" : "bg-amber-600")}>{inbox.length + scriptReviews.length}</span>
                                     ) : null}
                                 </button>
                             );
                         })}
                     </nav>
 
-                    <div id="studio-controls" className={cn("md:contents", controlsOpen ? "contents" : "hidden")}>
-                        <div className="flex min-w-0 flex-wrap items-center gap-2 md:order-1 md:max-w-[34%] xl:max-w-[19%]">
-                            {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
-                            {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
-                            {(urlDramaId && !currentFolder) || episodeListLoading ? (
-                                <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" /> 加载中…</span>
-                            ) : (
-                                <>
-                                    <span
-                                        data-studio-capsule={capsuleAwaitingMedia ? "ready" : paused ? "paused" : showProductionControls ? "producing" : "done"}
-                                        className={cn(
-                                            "inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px]",
-                                            paused || productionState.status === "paused"
-                                                ? "bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400"
-                                                : capsuleAwaitingMedia
-                                                    ? "bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-400"
-                                                    : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400",
-                                        )}
-                                        title={`制作阶段：${productionState.stage}${capsuleAwaitingMedia ? " · 等待素材放行" : ""}`}
-                                    >
-                                        <span className={cn(
-                                            "size-2 rounded-full",
-                                            paused || productionState.status === "paused"
-                                                ? "bg-amber-500"
-                                                : capsuleAwaitingMedia ? "bg-sky-500" : "bg-emerald-500",
-                                            !paused && productionState.status !== "paused" && !capsuleAwaitingMedia && showProductionControls ? "animate-pulse" : "",
-                                        )} />
-                                        {paused || productionState.status === "paused"
-                                            ? "已暂停"
-                                            : capsuleAwaitingMedia
-                                                ? "剧本就绪 · 待放行素材"
-                                                : showProductionControls ? "制作中" : "已完成"}
-                                    </span>
-                                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
-                                        <span className="hidden h-1.5 w-16 min-[1700px]:block overflow-hidden rounded-full bg-muted">
-                                            <span className="block h-full rounded-full bg-gradient-to-r from-emerald-500/70 to-emerald-400 transition-all" style={{ width: `${progressPct}%` }} />
-                                        </span>
-                                        <span className="whitespace-nowrap tabular-nums">{completed}/{total} 集成片</span>
-                                        {productionState.chapterCount > total ? <span>· 原著 {productionState.chapterCount} 章 · 已选 {total} 集</span> : null}
-                                        {!connected ? <span className="text-amber-500">· 后台未连接</span> : null}
-                                    </div>
-                                </>
-                            )}
-                        </div>
-                        <div className="flex w-full flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:order-3 md:ml-auto md:w-auto md:[&>button]:min-h-8">
+                        <div id="studio-controls" className={cn("studio-action-controls flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:[&>button]:min-h-8 md:flex", controlsOpen ? "flex" : "hidden")}>
                             {/* 影策同款四个动作，顺序与影策一致；本地特有入口全部收进右侧「…」菜单，不再占主行。 */}
                             <Dropdown menu={assetPackMenu} trigger={["click"]} placement="bottomRight">
                                 <button
@@ -2998,36 +3272,35 @@ function DramaStudioInner() {
                                 data-studio-pack-file
                                 onChange={(e) => { const file = e.target.files?.[0]; if (file) void importPackFile(file); }}
                             />
-                            <button
-                                type="button"
-                                onClick={() => openInCanvas()}
-                                className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                            >
-                                <Palette className="size-3.5" /> 精修画布
-                            </button>
                             {awaitingCount > 0 ? (
                                 <button
                                     type="button"
                                     data-studio-release-all
                                     aria-label={`全部生成视频 · ${awaitingCount} 集`}
-                                    title={paused ? "会先自动继续制作，再开始生成" : `全部生成视频 · ${awaitingCount} 集`}
+                                    title={paused ? "明确启动整剧视频生成" : `全部生成视频 · ${awaitingCount} 集`}
                                     onClick={confirmReleaseAll}
                                     className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
                                 >
                                     <Play className="size-3.5" /> 全部生成视频 · {awaitingCount} 集
                                 </button>
                             ) : null}
-                            {showProductionControls ? (
+                            {progress.state === "unavailable" && (current || topTab !== "制作") ? (
+                                <button type="button" onClick={()=>source.kind==="folder"?void folderQueueRead.refetch():void readPipeline()} disabled={!dramaId}
+                                    className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs hover:bg-muted">
+                                    <RefreshCw className="size-3.5" /> 刷新状态
+                                </button>
+                            ) : showProductionControls && pipelineState ? (
                                 <button
                                     type="button"
                                     onClick={handleTogglePause}
-                                    disabled={busy === "pause"}
+                                    data-studio-banner-resume={paused ? "" : undefined}
+                                    disabled={cannotToggle}
                                     aria-label={runLabel}
-                                    title={runLabel}
+                                    title={paused ? `${runScopeTitle} · ${pauseExplanation}` : runScopeTitle}
                                     className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
                                 >
-                                    {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-                                    {runLabel}
+                                    {runLabel === "暂停" ? <Pause className="size-3.5" /> : <Play className="size-3.5" />}
+                                    {runLabel}<span aria-hidden className="text-[10px] opacity-75">{runLabel === "继续制作" && scopeText !== "整剧" ? t("studioLayout.scopeCurrent") : t("studioLayout.scopeDrama")}</span>
                                 </button>
                             ) : null}
                             {/* 本地特有入口（一键全自动 / 重试失败 / 工具）收进一个「…」菜单，主行只留影策四个动作。 */}
@@ -3051,8 +3324,17 @@ function DramaStudioInner() {
                 </div>
             </div>
 
+            {source.kind === "folder" && source.folder.error && source.folder.directory && <FolderRecoveryPanel key={source.folder.directory} directory={source.folder.directory} error={source.folder.error} reopen={() => source.folder.open(source.folder.directory)} />}
+            {folderRun && folderSnapshot?.sessionId === folderRun.sessionId && current?.id === folderRun.episodeId &&
+                <Modal open footer={null} onCancel={() => setFolderRun(null)} width={760}>
+                    <FolderExecutionPanel key={JSON.stringify(folderRun)} snapshot={folderSnapshot} episodeId={folderRun.episodeId}
+                        clipId={folderRun.clipId} hasDraft={false} selected={!!folderSnapshot.episodes[folderRun.episodeId]?.selections[folderRun.clipId]}
+                        accept={source.folder.acceptSnapshot} enabled={!source.folder.loading && !source.folder.error && !source.folder.conflict}/>
+                </Modal>}
+            {/* The original Studio stays mounted while the folder canvas is open. */}
+            {source.kind === "folder" && folderCanvas && <FolderCanvasView key={JSON.stringify([source.folder.directory, folderCanvas.episodeId])} episodeId={folderCanvas.episodeId} focus={folderCanvas.focus} closeRequest={folderCanvasCloseRequest} onClose={() => setFolderCanvas(null)} />}
             {/* 主体两栏 */}
-            <div className="flex min-h-0 flex-1">
+            <div className={cn("flex min-h-0 flex-1", source.kind === "folder" && folderCanvas && "hidden")} inert={Boolean(source.kind === "folder" && folderCanvas)}>
                 {/* 左栏：剧集列表。影策只有「制作」页带集列表侧栏；项目资产 / 待处理 / 设置是全宽页面。 */}
                 {topTab === "制作" ? <aside id="studio-episodes"
                     onKeyDown={event => { if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) setEpisodeRailOpen(false); }}
@@ -3176,13 +3458,10 @@ function DramaStudioInner() {
                         ) : null}
                         {!loading && visibleEpisodes.length === 0 ? (
                             <div className={cn("py-10 text-center text-xs text-muted-foreground", view === "grid" && "col-span-full")}>
-                                {dramaId ? "没有符合条件的分集" : "请先在剧目列表创建一个短剧"}
+                                {!dramaId ? "请先在剧目列表创建一个短剧" : total ? "没有符合条件的分集" : "还没有分集"}
                             </div>
                         ) : null}
-                        {/* 影策 episode-rail.tsx:225：planning（!planDone）时提示「后续章节正在分集…」。
-                            本地真实信号 planningState.planDone（fetchDramaPlanningState），
-                            且必须等信号拉回（planningLoaded）才显示，默认未加载不误报。 */}
-                        {planningLoaded && !planningState.planDone && dramaId ? (
+                        {progress.plan === "active" ? (
                             <div className={cn("py-3 pl-1 text-left text-[10px] text-muted-foreground/70", view === "grid" && "col-span-full")}>后续章节正在分集…</div>
                         ) : null}
                     </div>
@@ -3202,7 +3481,7 @@ function DramaStudioInner() {
                             <button
                                 type="button"
                                 onClick={handleBatchCreateEpisodes}
-                                disabled={busy === "add"}
+                                disabled={busy === "add" || (source.kind === "folder" && !folderSnapshot)}
                                 title="读取剧目原文，按章节一次性建好全部集"
                                 className="flex h-9 w-full items-center justify-center gap-1 rounded-md border border-primary/40 bg-primary/5 px-2 text-[11px] text-primary transition hover:bg-primary/10 disabled:opacity-60"
                             >
@@ -3212,8 +3491,8 @@ function DramaStudioInner() {
                         <button
                             type="button"
                             onClick={() => handleAddEpisode()}
-                            disabled={busy === "add" || !planningState.planDone}
-                            title={!planningState.planDone ? PLAN_GATE_TIP_ADD : undefined}
+                            disabled={busy === "add" || (source.kind !== "folder" && !planningState.planDone)}
+                            title={source.kind !== "folder" && !planningState.planDone ? PLAN_GATE_TIP_ADD : undefined}
                             className="flex h-9 w-full items-center justify-center gap-1 rounded-md border border-dashed border-border text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
                         >
                             <Plus className="size-3.5" /> {total ? `添加第 ${total + 1} 集` : "添加第一集"}
@@ -3222,23 +3501,23 @@ function DramaStudioInner() {
                 </aside> : null}
 
                 {/* 右栏：详情 */}
-                <section className={cn("flex min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
-                    {/* 详情头：影策只在「制作」页显示集头 + 剧本/分镜/成片分页 */}
-                    {topTab === "制作" ? <div data-studio-episode-header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-2 py-2 lg:gap-y-2 lg:px-5">
-                        <div className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:flex-wrap lg:gap-x-3 lg:gap-y-2">
+                <section className={cn("flex min-h-0 min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
+                    {/* 详情头：显示本集信息和制作工作区页签 */}
+                    {topTab === "制作" ? <div data-studio-episode-header className={cn("flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 lg:px-4",activeStudioTab==="shots"&&"lg:grid lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center lg:content-center")}>
+                        <div className={cn("grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:gap-x-2",activeStudioTab==="shots"?"lg:flex-nowrap lg:self-center lg:h-10":"lg:flex-wrap")}>
                             <button type="button" data-studio-open-episodes aria-controls="studio-episodes" aria-expanded={episodeRailOpen}
                                 onClick={() => { setEpisodeRailOpen(true); setControlsOpen(false); }}
                                 className="row-span-2 flex h-10 min-w-10 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-primary max-[375px]:px-1.5 lg:hidden">
                                 <List className="hidden size-4 min-[375px]:block" /> {t("studioLayout.episodes")}
                             </button>
-                            <span className="col-start-2 row-start-1 shrink-0 text-xs text-muted-foreground max-[375px]:text-[11px]">
-                                {current ? `第 ${current.no} 集 · ${headStageLabel(current, { reviewing, rendering })}` : "未选择剧集"}
+                            <span className={cn("col-start-2 row-start-1 min-w-0 truncate text-xs text-muted-foreground max-[375px]:text-[11px]",activeStudioTab==="shots" && "shrink-0")} title={currentStatusText}>
+                                {current ? (activeStudioTab === "shots" ? `第 ${current.no} 集` : (current.title.trim() === `第 ${current.no} 集` || current.title.trim() === `第${current.no}集` ? currentStatusText : `第 ${current.no} 集 · ${currentStatusText}`)) : "未选择剧集"}
                             </span>
                             {/* 影策 detail.tsx:602-633 的 eyebrow（集号·阶段）与标题是两行；本地并排在同一行，
                                 用极细分隔线断开，避免「第1集·排队中 第1集·标题」读起来像连成一串。 */}
                             {current ? <span aria-hidden className="hidden h-3.5 w-px shrink-0 bg-border lg:block" /> : null}
                             {current && renaming ? (
-                                <span className="col-span-3 col-start-2 row-start-2 flex min-w-0 items-center gap-2">
+                                <span className="col-span-3 col-start-2 row-start-2 flex min-w-0 items-center gap-2 lg:flex-1">
                                     <input
                                         autoFocus
                                         aria-label="集标题"
@@ -3255,14 +3534,14 @@ function DramaStudioInner() {
                                                 e.currentTarget.blur();
                                             }
                                         }}
-                                        className="h-10 w-56 min-w-0 rounded-md border border-primary bg-background px-2 text-base font-semibold outline-none lg:h-7 lg:text-sm"
+                                        className="h-10 w-56 min-w-0 max-w-full rounded-md border border-primary bg-background px-2 text-base font-semibold outline-none lg:h-7 lg:text-sm"
                                     />
-                                    <span className="shrink-0 text-[10px] text-muted-foreground">回车保存 · Esc 取消</span>
+                                    <span className="shrink-0 text-[10px] text-muted-foreground lg:hidden 2xl:inline">回车保存 · Esc 取消</span>
                                 </span>
                             ) : (
-                                <h2 className="col-start-2 row-start-2 min-w-0 max-w-[46ch] truncate text-sm font-semibold" title={current?.title || undefined}>{current?.title || "—"}</h2>
+                                <h2 className="col-start-2 row-start-2 m-0 min-w-0 max-w-[46ch] truncate text-sm leading-5 font-semibold lg:flex-auto lg:self-center lg:!m-0" title={current?.title || undefined}>{current?.title || "—"}</h2>
                             )}
-                            {current && !renaming ? (
+                            {current && !renaming && !current.archived ? (
                                 <button
                                     type="button"
                                     aria-label="重命名本集"
@@ -3273,33 +3552,23 @@ function DramaStudioInner() {
                                     <Pencil className="size-3.5" />
                                 </button>
                             ) : null}
-                            {/* 影策 detail.tsx:635-639：镜头数 + 时长（formatDuration）；场次/段数影策不显示，本地也不再堆。 */}
-                            <span
-                                className="col-start-3 row-start-1 whitespace-nowrap text-right text-[11px] text-muted-foreground"
-                                title="镜头数与预计时长（来自真实制作稿）"
-                            >
-                                {shots.length} 镜{headDurationSec > 0 ? ` · ${Math.floor(headDurationSec / 60)}分${String(Math.round(headDurationSec % 60)).padStart(2, "0")}秒` : ""}
-                            </span>
-                            {current ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds)} /></span> : null}
-                            {/* 本集失败横幅嵌进集标题行中间弹性空位：进度指示之后、右侧页签组之前，flex-1 min-w-0 basis-0 占左组剩余空间，
-                                错误文本 truncate（title 看全文），窄宽时先截断横幅，页签组（兄弟节点 shrink-0）不被挤出；剧本页已有 ScriptPanel 错误条故不重复。 */}
-                            {currentFailure && detailTab !== "story" ? (
-                                <div className="col-span-full flex min-w-0 flex-1 basis-0 items-center gap-2 rounded-md max-xl:flex-wrap max-xl:basis-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] text-rose-700 dark:border-rose-500/20 dark:bg-rose-500/10 dark:text-rose-300" data-studio-current-error data-studio-error-banner>
-                                    <CircleAlert className="size-3.5 shrink-0" />
-                                    <span className="shrink-0 font-medium">本集遇到问题</span>
-                                    <span className="min-w-0 flex-1 truncate text-rose-500/80 dark:text-rose-300/70" title={currentFailure.error || undefined}>{currentFailure.error}</span>
-                                    <span className="shrink-0 text-rose-500/80 dark:text-rose-300/70">{currentFailure.failed} 次失败 · 可在底部全部重试</span>
-                                </div>
-                            ) : null}
+                            {/* Shot count lives on the single storyboard control; duration is shown once beside the title. */}
+                            {(headDurationSec > 0 || activeStudioTab !== "shots") && <span className="col-start-3 row-start-1 whitespace-nowrap text-right text-[11px] text-muted-foreground">
+                                {activeStudioTab !== "shots" && <>{shots.length} 镜{headDurationSec > 0 && " · "}</>}
+                                {headDurationSec > 0 && `${Math.floor(Math.round(headDurationSec) / 60)}:${String(Math.round(headDurationSec) % 60).padStart(2, "0")}`}
+                            </span>}
+                            {current && activeStudioTab !== "shots" ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds, episodeScheduler)} /></span> : null}
+                            {current && activeStudioTab !== "shots" && currentChanged > 0 ? <button type="button" className="col-span-full flex w-fit shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 text-xs text-amber-600 hover:bg-amber-500/10 dark:text-amber-400" title={currentDisplayStatus?.detail}
+                                onClick={() => openEpisodeWorkspace(current.id, "shots", "outdated")}>{t("studioLayout.viewChangedInputs", { count: currentChanged })}</button> : null}
+                            {activeStudioTab !== "shots" && <StudioEpisodeIssues key={current?.id} issues={currentIssues} />}
                         </div>
-                        {/* 右组：分页 + 「…」+ 主操作。shrink-0 保证按钮自身不被压缩；整组放不下时由外层
-                            flex-wrap 换行，且组内也允许换行——任何宽度都不会把按钮推出可视区。 */}
-                        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:gap-2">
-                            <div className="flex items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:p-1" aria-label="制作工作台">
+                        {/* 分集导航与段落工具分属两条已有的工作区域；桌面分集导航保持单行。 */}
+                        <div className="ml-auto flex max-w-full shrink-0 self-center flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:flex-nowrap lg:gap-1.5">
+                            <div className="flex max-w-full flex-wrap items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:flex-nowrap lg:p-1" aria-label="制作工作台">
                                 {WORKSPACE_TABS.map((tab) => {
                                     /* 影策 .drama-tab：高 30 / 左右内边距 16 / 图标 14 + 8 间距，整枚按钮可点；
                                        本地原先只有 8px 内边距且无图标，热区比影策窄一截。 */
-                                    const TabIcon = tab.key === "story" ? ScrollText : tab.key === "shots" ? Clapperboard : Film;
+                                    const TabIcon = tab.icon;
                                     return (
                                     <button
                                         key={tab.key}
@@ -3308,12 +3577,12 @@ function DramaStudioInner() {
                                         aria-pressed={activeStudioTab === tab.key}
                                         onClick={() => openWorkspace(tab.key)}
                                         className={cn(
-                                            "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-1 text-xs transition lg:h-[30px] lg:flex-none lg:gap-2 lg:px-4 lg:text-[11px]",
+                                            "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-1 text-xs transition lg:h-[30px] lg:flex-none lg:gap-1 lg:px-2 lg:text-[11px] 2xl:gap-2 2xl:px-4",
                                             activeStudioTab === tab.key ? "bg-accent font-medium text-accent-foreground" : "text-muted-foreground hover:text-foreground",
                                         )}
                                     >
                                         <TabIcon className="size-3.5 shrink-0" aria-hidden />
-                                        {tab.label}
+                                        {tab.key === "clips" ? t("studioLayout.reviewAndDelivery") : tab.label}
                                     </button>
                                     );
                                 })}
@@ -3353,23 +3622,6 @@ function DramaStudioInner() {
                         </div>
                     ) : topTab === "制作" ? (
                         <>
-                            {/* 影策 detail.tsx:669-677：暂停横幅（原因 + 继续制作）。暂停是服务端真值，
-                                没有暂停就不渲染；继续按钮复用同一 handleTogglePause，不另造入口。 */}
-                            {paused && showProductionControls ? (
-                                <div data-studio-banner="paused" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-200">
-                                    <span className="font-medium">制作已暂停</span>
-                                    <span className="min-w-0 flex-1 truncate text-amber-700/80 dark:text-amber-200/70" title={pauseReasonLabel(backendPauseReason) || productionState.pauseReason || undefined}>
-                                        {pauseReasonLabel(backendPauseReason) || productionState.pauseReason || "不会再派发新的生成任务，已提交的任务仍会完成；点「重新改编」「生成视频」「重试」会自动继续制作。模型或预算不可用时会提示并保持暂停；只改内容不会自动继续。"}
-                                    </span>
-                                    <button type="button" onClick={handleTogglePause} disabled={busy === "pause"}
-                                        className="flex h-7 shrink-0 items-center gap-1 rounded-md bg-primary px-2.5 text-[11px] font-medium text-background transition hover:bg-primary/90 disabled:opacity-60"
-                                        data-studio-banner-resume>
-                                        <Play className="size-3" /> 继续制作
-                                    </button>
-                                </div>
-                            ) : null}
-                            {/* 本集失败横幅已移到集标题行中间空位行内渲染（见集头），此处不再另起顶部整行条，避免同页双条。 */}
-
                             {/* 审阅/放行横幅：三类状态都来自流水线闸门真实运行态，无对应信号则不渲染 */}
                             {awaitingMedia ? (
                                 <div data-studio-banner="awaiting-media" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-200">
@@ -3379,26 +3631,37 @@ function DramaStudioInner() {
                                     <button
                                         type="button"
                                         disabled={bannerBusy !== null}
-                                        title={paused ? "会先自动继续制作，再放行并生成" : undefined}
-                                        onClick={() => void handleBannerReleaseMedia()}
+                                        title={paused ? "放行整剧媒体；整剧继续保持暂停" : "放行整剧媒体"}
+                                        onClick={handleReleaseMedia}
                                         className="ml-auto flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 text-[11px] text-primary-foreground hover:opacity-90 disabled:opacity-50"
                                     >
                                         {bannerBusy === "release" ? <LoaderCircle className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
-                                        放行媒体流程
+                                        放行整剧媒体
                                     </button>
+                                </div>
+                            ) : null}
+                            {reviewProgress && reviewProgress.total > 0 && !reviewing && !sampleWaiting
+                                && reviewProgress.review.required && reviewProgress.review.state !== "approved"
+                                && reviewProgress.counts.ready < reviewProgress.total ? (
+                                <div data-studio-banner="prompt-progress" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
+                                    <span className="font-medium text-foreground">提示词准备进度 · {reviewProgress.counts.ready || 0}/{reviewProgress.total}</span>
+                                    <span> {reviewProgress.counts.writing || 0} 撰写中 · {reviewProgress.counts.queued || 0} 排队 · {reviewProgress.counts.failed || 0} 失败</span>
+                                    <span title={reviewProgress.segments.filter(segment => segment.promptState !== "ready").map(segment => `第 ${segment.number} 段：${segment.issues.map(issue => issue.message).join("；") || segment.promptState}`).join("\n")}>
+                                        待核对：{reviewProgress.segments.filter(segment => segment.promptState !== "ready").map(segment => segment.number).join("、")} 段
+                                    </span>
                                 </div>
                             ) : null}
                             {reviewing ? (
                                 <div data-studio-banner="reviewing" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] text-sky-800 dark:border-sky-500/20 dark:bg-sky-500/10 dark:text-sky-200">
                                     <CheckCheck className="size-3.5 shrink-0" />
                                     <div className="min-w-0 flex-1">
-                                        <div className="font-medium">{sampleReview ? "样片已完成，确认画风与角色形象" : "本集视频提示词已就绪，等待你的确认"}</div>
-                                        <div className="text-sky-700/80 dark:text-sky-200/70">{sampleReview ? "在成片页看样片；满意后确认，其余各集继续全自动推进。" : "核对各段提示词与参考图；确认后按剧情段顺序生成视频。"}</div>
+                                        <div className="font-medium">{sampleReview ? "样片已完成，确认画风与角色形象" : `${reviewProgress?.counts.ready || 0}/${reviewProgress?.total || 0} 段提示词已就绪，等待你的确认`}</div>
+                                        <div className="text-sky-700/80 dark:text-sky-200/70">{sampleReview ? "在成片页看样片；满意后确认，其余各集继续全自动推进。" : "核对各段提示词与参考图；确认后交给制作队列生成，进度可在底部队列查看。"}</div>
                                     </div>
                                     <button
                                         type="button"
                                         disabled={bannerBusy !== null}
-                                        title={paused ? "会先自动继续制作，再确认放行" : undefined}
+                                        title={paused ? "确认放行；整剧继续保持暂停" : undefined}
                                         onClick={() => void handleBannerApprove()}
                                         className="flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 text-[11px] text-primary-foreground hover:opacity-90 disabled:opacity-50"
                                     >
@@ -3411,7 +3674,7 @@ function DramaStudioInner() {
                                 <div data-studio-banner="sample-waiting" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
                                     <div className="min-w-0 flex-1">
                                         <div className="font-medium text-foreground">剧本已就绪，等待样片确认</div>
-                                        <div>第 1 集样片确认后，本集会按剧情段顺序生成视频。</div>
+                                        <div>第 1 集样片确认后，本集才能进入视频生成队列。</div>
                                     </div>
                                     <button
                                         type="button"
@@ -3427,10 +3690,12 @@ function DramaStudioInner() {
                                 // 影策 detail.tsx: !episodes.length → StudioGenesis；没有剧目时才退回空态兜底。
                                 dramaId ? (
                                     <Suspense fallback={<TabChunkFallback />}><StudioGenesis
-                                        productionState={productionState}
-                                        paused={paused}
+                                        progress={progress}
+                                        onRefresh={readPipeline}
+                                        onStart={handleTogglePause}
+                                        retryDisabled={Boolean(busy)}
+                                        onRetry={genesisRetry ? () => confirmRetryJob(genesisRetry) : undefined}
                                         chapterTruth={sourceChapterTruth}
-                                        bibleReady={bibleReady}
                                         episodeCount={episodes.length}
                                         firstSampleReady={firstSampleReady}
                                     /></Suspense>
@@ -3442,31 +3707,53 @@ function DramaStudioInner() {
                                     />
                                 )
                             ) : workspace === "continuity" ? (
-                                <div data-studio-continuity className="min-h-0 min-w-0 flex-1 overflow-auto">
-                                    <Suspense fallback={<TabChunkFallback />}>
-                                        <StudioContinuityEditor key={current.id} owner={{ kind: "episode", id: current.id }} embedded hideWorkspaceNavigation />
-                                    </Suspense>
+                                <div data-studio-continuity className="min-h-0 min-w-0 flex-1 overflow-auto bg-background">
+                                    {production ? <Suspense fallback={<TabChunkFallback />}><StudioContinuityPanel
+                                        key={current.id}
+                                        episode={{ id: current.id, dramaId: dramaId || undefined, no: current.no, title: current.title }}
+                                        dramaName={currentFolder?.name}
+                                        production={production}
+                                        onChanged={() => refreshAll()}
+                                        onLocate={(kind, id) => {
+                                            if (kind === "shot") openWorkspace("shots", { kind: "shot", id });
+                                            else openWorkspace(kind === "segment" ? "clips" : "shots");
+                                        }}
+                                    /></Suspense> : <div className="p-6 text-sm text-muted-foreground">加载制作稿…</div>}
                                 </div>
                             ) : (
                                 <StudioDetailPanel
                                     tab={detailTab}
+                                    segmentFilter={segmentFilter}
+                                    onSegmentFilterChange={setSegmentFilter}
                                     inboxSegmentFocus={inboxSegmentFocus}
                                     onInboxSegmentFocusHandled={() => setInboxSegmentFocus(null)}
+                                    onLocateSegment={(segmentId) => {
+                                        setInboxSegmentFocus({ episodeId: current.id, segmentId, step: "video" });
+                                        openEpisodeWorkspace(current.id, "shots");
+                                    }}
                                     episode={current}
                                     production={production}
+                                    reviewReadiness={reviewProgress}
                                     assetNames={detailAssetNames}
                                     clipMedia={clipMedia}
                                     clipFailureByTarget={clipFailureByTarget}
                                     dramaId={dramaId}
-                                    failure={currentFailure}
+                                    issues={currentIssues}
                                     composing={composingIds.has(current.id)}
                                     paused={paused}
-                                    onAutoResume={resumeIfPaused}
+
+                                    scriptReview={currentScriptReview}
+                                    onScriptReviewChanged={() => Promise.allSettled([readPipeline(), refreshAll()]).then(() => undefined)}
                                     scriptProcessJob={scriptProcessJob}
                                     onOpenScriptProcess={openScriptProcess}
                                     onDiscussShot={discussShotWithDirector}
-                                    onRescript={() => void (async () => {
+                                    onRescript={() => {
+                                        if(source.kind==="folder")return openFolderAuthoring({action:"adapt",episodeId:current.id});
+                                        void (async () => {
                                         const rescriptId = current.id;
+                                        if (currentScriptReview) { openWorkspace("story"); message.info(t("studioScriptReview.pollNotice")); return; }
+                                        if (rescriptInFlight.current.has(rescriptId)) return;
+                                        rescriptInFlight.current.add(rescriptId);
                                         markRescripting(rescriptId, true);
                                         try {
                                             // 写作技能真实注入：选中「分镜拆分」技能时，取其 SKILL.md 方法要点作为 instruction
@@ -3515,48 +3802,90 @@ function DramaStudioInner() {
                                                     transitionMode: studioSettings.transitionMode, transitionMs: studioSettings.transitionMs, pacing: studioSettings.pacing,
                                                 },
                                             };
-                                            const done = await runRescript(current.id, finalInstruction, studioSettings.planModel || undefined, rescriptOptions);
+                                            const outcome = await runRescript(current.id, finalInstruction, studioSettings.planModel || undefined, rescriptOptions);
+                                            if (activePipelineOwner.current !== pipelineOwner) return;
+                                            if (outcome === "review") { message.info(t("studioScriptReview.pollNotice")); return; }
+                                            if (outcome === "ended") { message.info(t("studioScriptReview.ended")); return; }
                                             const how = skillRef || beats.length
                                                 ? `已按${skillRef ? `写作技能「${skillRef.title}」` : ""}${skillRef && beats.length ? "与" : ""}${beats.length ? "钩子/悬念设置" : ""}`
                                                 : "已";
-                                            message.success(done ? `${how}重新改编本集，分镜已重拆并同步画布` : "已提交重新改编，分镜正在后台重拆，完成后请刷新查看");
+                                            message.success(outcome === "done" ? `${how}重新改编本集，分镜已重拆并同步画布` : "已提交重新改编，分镜正在后台重拆，完成后请刷新查看");
                                         } catch (error) {
-                                            message.error(`改编失败：${(error as Error).message}`);
-                                        } finally { markRescripting(rescriptId, false); }
-                                    })()}
-                                    rescripting={rescriptingIds.has(current.id)}
+                                            if (activePipelineOwner.current === pipelineOwner) message.error(`改编失败：${(error as Error).message}`);
+                                        } finally { rescriptInFlight.current.delete(rescriptId); markRescripting(rescriptId, false); }
+                                    })();}}
+                                    rescripting={rescriptingIds.has(current.id) || (pipeline?.jobs || []).some(job => job.episodeId === current.id && job.stage === "script" && Boolean(job.manualRescriptId) && ["queued", "running"].includes(String(job.status)))}
                                     onCompose={(clips) => void (async () => {
+                                        if (folderBlock()) return;
                                         const composeId = current.id;
-                                        const videos = clips.map((c, i) => ({ name: `Clip-${i + 1}.mp4`, storageKey: c.storageKey, url: "" }));
+                                        // 合成切点按实际生成时长（媒体归档实测）；拿不到实测才回退分镜计划秒数。
+                                        // 模型出片普遍比计划长 0.3~0.7s，按计划秒数裁切会把尾句/收尾动作切掉。
+                                        const manifest = clips.map(c => ({ targetId: c.targetId || "", nodeId: c.nodeId || "", segmentId: c.id,
+                                            storageKey: c.storageKey, duration: composeClipSeconds(c), generationLogId: c.generationLogId || "" }));
+                                        const canvasId = current.canvasId;
+                                        const prior = production?.draft.director?.workflow.finalResource as { storageKey?: string; at?: string } | undefined;
+                                        const previousFinal = { storageKey: prior?.storageKey || "", at: prior?.at || "", episodeStorageKey: current.episodeFinalStorageKey ?? prior?.storageKey ?? "" };
+                                        const videos = manifest.map((c, i) => ({ name: `Clip-${i + 1}.mp4`, storageKey: c.storageKey, url: "" }));
                                         if (!videos.length) { message.warning("本集还没有可用的段视频，无法合成"); return; }
                                         markComposing(composeId, true);
                                         try {
-                                            // 影策 render 是产出阶段：暂停中合成也先恢复，成片写回才不会被闸门挡住。
-                                            await resumeIfPaused();
+                                            // Manual composition does not start the whole drama.
+                                            if (!canvasId) throw new Error("本集画布尚未就绪");
                                             const { endpoint, token } = resolveBackendAgentEndpoint();
                                             // 合成只落库、不自动下载：下载是下面「下载成片」按钮的事。
                                             const result = videos.length === 1
-                                                ? { url: backendMediaUrl(videos[0].storageKey!), storageKey: videos[0].storageKey }
+                                                ? { storageKey: videos[0].storageKey, taskId: undefined }
                                                 : await runVideoConcatTask(endpoint, token, videos, undefined, {
                                                     layout: "sequence", longEdge: "auto",
-                                                    // 按段声明时长裁齐：模型实际出片比声明长 0.2~0.7s，不裁成片会越拼越长、分镜时间码错位。
-                                                    durations: clips.map((c) => Number(c.duration) || 0),
+                                                    // 逐段按实际生成时长归一尺寸/帧率后相接：不裁掉实际多出来的尾巴。
+                                                    durations: manifest.map(c => c.duration),
                                                 });
                                             // 影策 render：成片 storageKey 落库，供「下载成片」与真实状态文案使用。
-                                            const finalKey = result.storageKey || (videos.length === 1 ? videos[0].storageKey : undefined);
-                                            if (finalKey) await data.saveFinalResource(current.id, finalKey);
-                                            else await refreshAll();
+                                            if (!result.storageKey) throw new Error("合成任务没有返回已归档的成片");
+                                            await data.saveFinalResource(composeId, { canvasId, previousFinal, clips: manifest, storageKey: result.storageKey, taskId: result.taskId });
                                             message.success(`已合成 ${videos.length} 段视频，成片已保存（需要文件时点「下载成片」）`);
                                         } catch (error: unknown) {
                                             message.error(`合成失败：${error instanceof Error ? error.message : String(error)}`);
                                         } finally { markComposing(composeId, false); }
                                     })()}
-                                    onExportJianying={() => openJianyingModal()}
+                                    onExportJianying={() => {
+                                        if (source.kind !== "folder") { openJianyingModal(); return; }
+                                        void (async () => {
+                                            const snapshot = source.folder.snapshot;
+                                            if (!snapshot || !current) return;
+                                            try {
+                                                const { preview, unknownInputs } = await previewFolderDelivery(snapshot.sessionId, current.id);
+                                                if (!preview.totalSegments || preview.missingSegments) {
+                                                    message.warning(`当前有 ${preview.missingSegments} 段缺少可用选片，无法导出剪映草稿`);
+                                                    return;
+                                                }
+                                                const allowHistorical = preview.staleSegments > 0 || unknownInputs > 0;
+                                                if (allowHistorical) {
+                                                    const confirmed = await new Promise<boolean>(resolve => modal.confirm({
+                                                        title: "按历史版本导出剪映草稿？",
+                                                        content: `本集有 ${preview.staleSegments} 段旧版本选片${unknownInputs > 0 ? `、${unknownInputs} 项未核实输入` : ""}，将按当前选片导出。`,
+                                                        okText: "仍要导出", cancelText: "取消",
+                                                        onOk: () => resolve(true), onCancel: () => resolve(false),
+                                                    }));
+                                                    if (!confirmed) return;
+                                                }
+                                                const blob = await exportFolderDelivery(snapshot.sessionId, current.id, preview.revision, allowHistorical);
+                                                const url = URL.createObjectURL(blob);
+                                                const a = document.createElement("a");
+                                                a.href = url;
+                                                a.download = `${snapshot.project.title || "工程"}-第${current.no}集-剪映草稿.zip`;
+                                                document.body.appendChild(a); a.click(); a.remove();
+                                                window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                            } catch (e) { message.error(e instanceof Error ? e.message : String(e)); }
+                                        })();
+                                    }}
                                     onOpenCanvas={openInCanvas}
                                     onGenerateSegment={(segmentId) => void generateSegment(segmentId)}
                                     generatingSegmentIds={generatingSegmentIds}
                                     onSwitchToScript={() => openWorkspace("story")}
-                                    onWriteSegmentPrompt={(segmentId) => (async () => {
+                                    onOpenShotContinuity={shotId => openWorkspace("continuity", { kind: "shot", id: shotId })}
+                                    onFolderAuthorPrompt={source.kind==="folder"?(clipIds)=>openFolderAuthoring({action:"prompt",episodeId:current.id,clipIds}):undefined}
+                                    onWriteSegmentPrompt={source.kind==="folder"?undefined:(segmentId) => (async () => {
                                         // 写作技能真实注入：选中「提示词撰写」技能时取 SKILL.md 方法要点，
                                         // 与全剧画风一起传给段提示词撰写器（影策 prompts 阶段）。
                                         const skillRef = studioSettings.textSkills.prompt;
@@ -3564,7 +3893,7 @@ function DramaStudioInner() {
                                         let skillName: string | undefined;
                                         if (skillRef) {
                                             const detail = await fetchSkillDetail(skillRef.name);
-                                            skillContent = skillInstruction(detail?.content || "", skillRef.title);
+                                            skillContent = detail?.content || "";
                                             skillName = skillRef.title;
                                         }
                                         const artStyle = String(((currentFolder?.productionPlan as Record<string, unknown> | undefined)?.topic as Record<string, unknown> | undefined)?.artStyle || "");
@@ -3580,8 +3909,7 @@ function DramaStudioInner() {
                                             reasoningEffort: studioSettings.textThinking.prompt,
                                         });
                                     })()}
-                                    onSaveSegmentPrompt={(segmentId, text, write) => data.saveSegmentPrompt(current.id, segmentId, text, !write, write)}
-                                    onRestoreSegmentPrompt={(segmentId) => data.restoreSegmentPrompt(current.id, segmentId)}
+                                    onSaveSegmentPrompt={(segmentId, text, write, baseline) => data.saveSegmentPrompt(current.id, segmentId, text, !write, write, baseline)}
                                     legacyClipHistory={data.legacyClipHistory}
                                     onListSegmentVersions={(segmentId) => data.listSegmentVideoVersions(current.id, segmentId)}
                                     onSetSegmentCurrentVideo={(segmentId, version) => data.setSegmentCurrentVideo(current.id, segmentId, version)}
@@ -3597,10 +3925,12 @@ function DramaStudioInner() {
                                         setAssetsInitialSub("library");
                                         setTopTab("项目资产");
                                     }}
-                                    onChanged={() => void refreshAll()}
+                                    onChanged={() => void Promise.allSettled([refreshAll(), readPipeline()])}
                                 />
                             )}
                         </>
+                    ) : topTab === "项目资产" && source.kind === "folder" ? (
+                        folderSnapshot && <FolderAssets key={folderSnapshot.sessionId} snapshot={folderSnapshot} onExtract={()=>openFolderAuthoring({action:"assets",...(current?{episodeId:current.id}:{})})} />
                     ) : topTab === "项目资产" ? (
                         <Suspense fallback={<TabChunkFallback />}><StudioAssetsTab
                             key={pipelineOwner}
@@ -3611,10 +3941,23 @@ function DramaStudioInner() {
                             loading={loading}
                             onOpenCanvas={openInCanvas}
                             onOpenSharedCanvas={openSharedCanvas}
-                            onAutoResume={resumeIfPaused}
+
                             onChanged={() => void refreshAll()}
                             voiceProfiles={studioSettings.voiceProfiles}
-                            onExtractAssets={(episodeId) => (async () => {
+                            onVoiceProfilesChange={updateVoiceProfiles}
+                            onExtractAssets={(episodeId, onSourceRecovery) => (async () => {
+                                // 与后端规划门槛一致：补完选题前不先消耗文本模型。
+                                const topic = currentFolder?.productionPlan?.topic;
+                                if (topic) {
+                                    const missing = [
+                                        !topic.themes?.some((theme) => String(theme ?? "").trim()) && !String(topic.theme ?? "").trim() ? "题材" : "",
+                                        !String(topic.logline ?? "").trim() ? "一句话故事" : "",
+                                    ].filter(Boolean);
+                                    if (missing.length) {
+                                        setTopTab("设置", "work");
+                                        throw new Error(`请先在「设置 → 作品」补齐${missing.join("、")}，再提取设定。`);
+                                    }
+                                }
                                 // 「提取设定」写作技能真实注入：与改编/提示词一致，取 SKILL.md 方法要点作 instruction。
                                 const skillRef = studioSettings.textSkills.extract;
                                 let instruction: string | undefined;
@@ -3623,10 +3966,18 @@ function DramaStudioInner() {
                                     instruction = skillInstruction(detail?.content || "", skillRef.title);
                                 }
                                 // 设置页「提取设定」模型 + 思考等级真实透传。
-                                return extractEpisodeAssets(episodeId, instruction, {
-                                    model: studioSettings.assetExtractModel,
-                                    reasoningEffort: studioSettings.textThinking.extract,
-                                });
+                                try {
+                                    return await extractEpisodeAssets(episodeId, instruction, {
+                                        onSourceRecovery, sharedCanvasId: sharedAssetCanvasId || "",
+                                        model: studioSettings.assetExtractModel,
+                                        reasoningEffort: studioSettings.textThinking.extract,
+                                    });
+                                } catch (error) {
+                                    if (error instanceof Error && error.message.includes("PLANNING_TOPIC_REQUIRED")) {
+                                        setTopTab("设置", "work");
+                                    }
+                                    throw error;
+                                }
                             })()}
                             initialSub={directorAsset ? "library" : assetsInitialSub}
                             initialKind={directorAsset?.kind ?? assetsInitialKind}
@@ -3637,27 +3988,36 @@ function DramaStudioInner() {
                     ) : topTab === "待处理" ? (
                         <StudioInboxTab
                             inbox={inbox}
+                            scriptReviews={scriptReviews}
+                            onScriptReview={id => openEpisodeWorkspace(id, "story")}
                             episodes={episodes}
-                            loading={inboxLoading || Boolean(dramaId && connected && !pipeline && !pipelineReadFailed)}
-                            unavailable={inboxUnavailable || pipelineReadFailed}
+                            loading={source.kind==="folder"?folderQueueRead.isPending:inboxLoading || Boolean(dramaId && connected && !pipeline && !pipelineReadFailed)}
+                            unavailable={source.kind==="folder"?!!folderQueueError:inboxUnavailable || pipelineReadFailed}
+                            folderMode={source.kind==="folder"}
                             busy={Boolean(busy)}
-                            paused={paused}
-                            pauseReason={pauseReasonLabel(backendPauseReason)}
+                            paused={source.kind==="folder"?folderPaused:paused}
+                            pauseReason={source.kind==="folder"?"后台生产已暂停，可在整集生产中继续或取消。":pauseReasonLabel(backendPauseReason)}
                             onOpenEpisode={(id) => openEpisodeWorkspace(id, "shots")}
                             onReview={(id) => openEpisodeWorkspace(id, "shots")}
+                            onOpenFinal={id => openEpisodeWorkspace(id, "clips")}
+                            onOpenChanged={id => openEpisodeWorkspace(id, "shots", "outdated")}
                             onOpenSettings={() => setTopTab("设置")}
-                            onStartVideo={() => void handlePipelineStart()}
+                            onStartVideo={confirmReleaseAll}
                             onRetryAll={() => void handleRetryAll()}
                             onRetryJob={confirmRetryJob}
                             unlistedRetryJobs={unlistedRetryJobs}
-                            onInspectTask={(item) => void inspectInboxTask(item)}
-                            onReleaseMedia={handleReleaseMedia}
-                            onOpenAssets={openAssetsFor}
+                            onInspectTask={(item) => source.kind==="folder"?openFolderTask(item.episodeId,item.segmentId):void inspectInboxTask(item)}
+                            onReleaseMedia={source.kind==="folder"?undefined:handleReleaseMedia}
+                            onOpenAssets={source.kind==="folder"?undefined:openAssetsFor}
                             bulkRetryableCount={bulkRetryableCount}
-                            onOpenSegment={(item) => void openStudioSegment(item, "inbox")}
+                            onOpenSegment={(item) => source.kind==="folder"?openFolderTask(item.episodeId,item.segmentId):void openStudioSegment(item, "inbox")}
                         />
+                    ) : source.kind==="folder" ? (
+                        <FolderProductionSettings folder={source.folder} episodeId={current?.id??null}/>
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
+                            formalRules={<StudioDirectingRules dramaId={dramaId} episodeId={current?.id??null} onSaved={refreshAll}/>}
+                            editWork={query.get("studioSection") === "work"}
                             dramaId={dramaId}
                             settings={studioSettings}
                             onChange={setStudioSettings}
@@ -3681,7 +4041,13 @@ function DramaStudioInner() {
 
             {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
                 40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
-            <div className="relative shrink-0 border-t border-border bg-card" data-studio-queue-bar>
+            <FolderAuthoringTaskDialog task={folderAuthoring?.sessionId===folderSnapshot?.sessionId?folderAuthoring?.task??null:null}
+                onClose={()=>setFolderAuthoring(null)} onRefresh={source.folder.refresh}/>
+            {source.kind === "folder" ? (folderSnapshot && <FolderProductionPanel key={folderSnapshot.sessionId} snapshot={folderSnapshot}
+                blocked={!!source.folder.error||source.folder.loading||!!source.folder.conflict} queue={folderQueueData} queueError={folderQueueError} refresh={()=>folderQueueRead.refetch()} requestOpen={folderProductionOpen?.sessionId===folderSnapshot.sessionId?folderProductionOpen:null} onInspect={row=>openFolderTask(row.episodeId,row.clipId)}/>) : (
+            <div className="studio-queue-bar relative shrink-0 border-t border-border bg-card" data-studio-queue-bar data-open={queueOpen} data-short={shortQueue}>
+                <div className="studio-queue-anchor" data-studio-short-queue={shortQueue || undefined}>{queueToggle}</div>
+                <div id="studio-queue-content" data-expanded={queueOpen}>
                 {/* 展开区在底部汇总条上方 in-flow 占位（影策 queue-bar 同款）：不再用 absolute 浮层盖住画布内容。 */}
                 {queueOpen ? (
                     <div className="border-b border-border px-2 pb-2 pt-2" data-studio-queue-panel id="studio-queue-panel">
@@ -3701,17 +4067,17 @@ function DramaStudioInner() {
                             {filteredQueue.map((job) => {
                                 const rowTone = ["succeeded", "success", "done", "completed"].includes(job.status)
                                     ? "text-emerald-500"
-                                    : ["queued", "waiting", "pending"].includes(job.status)
+                                    : ["queued", "waiting", "pending", "awaiting_review"].includes(job.status)
                                         ? "text-amber-500"
                                         : ["running", "checking", "compiling", "applying"].includes(job.status)
                                             ? "text-foreground"
-                                            : "text-rose-500";
-                                // 影策 queue-bar.tsx:93-101：第 4 列是专属错误/等待槽（error 优先、wait 次之），
-                                // 无真值就留空；状态本身由图标表达，不把错误/等待混进状态文案。
-                                const waitNote = job.status === "queued" && job.waitReason ? job.waitReason : "";
-                                const jobError = ["failed", "queued"].includes(job.status) ? localizeJobText(job.error) : "";
-                                const detailText = jobError || waitNote;
-                                const statusTitle = jobStatusText(job.status);
+                                            : ["failed", "error", "retry", "rejected"].includes(job.status) ? "text-rose-500" : "text-muted-foreground";
+                                // State remains readable without relying on motion or color.
+                                const waitKind = studioQueueWaitKind(job);
+                                const waitNote = waitKind || job.status === "queued" || job.status === "running" ? job.waitReason || "" : "";
+                                const jobError = !waitKind ? localizeJobText(queueDetailCurrentError(job)) : "";
+                                const statusTitle = waitKind ? t(`studioLayout.queueWait.${waitKind}`) : job.status === "awaiting_review" ? t("studioScriptReview.queueStatus") : jobStatusText(job.status);
+                                const detailText = waitKind && waitNote ? `${statusTitle} · ${waitNote}` : jobError || waitNote || statusTitle;
                                 // 影策 queue-bar.tsx:102：完成作业优先显示结束时间，进行中才回退开始/加入时间。
                                 const timeValue = job.finishedAt || job.startedAt || job.createdAt;
                                 const timeTitle = [
@@ -3728,10 +4094,10 @@ function DramaStudioInner() {
                                         data-studio-queue-row={job.id}
                                         data-studio-queue-episode={job.episodeId || ""}
                                     >
-                                        <span className="grid place-items-center" title={statusTitle}><JobStatusIcon status={job.status} className="size-4 shrink-0" /></span>
+                                        <span className="grid place-items-center" title={statusTitle}><JobStatusIcon status={waitKind ? "waiting" : job.status} className="size-4 shrink-0" /></span>
                                         <span className="truncate">{job.kind ? (JOB_KIND_LABEL[job.kind] || job.kind) : "—"}</span>
                                         {/* 影策 queue-bar.tsx:89-92：完整标题走 title，窄列只显示省略文本。 */}
-                                        <span className="truncate text-foreground/90" title={job.title}>{job.title}</span>
+                                        <span className="truncate text-foreground/90" title={job.title}>{job.historicalSegmentJob ? "历史 · " : ""}{job.title}</span>
                                         {/* 专属错误/等待槽：error 优先，wait 用 is-wait 色；都没有就留空，不编造。 */}
                                         <span className={cn("truncate", waitNote && !jobError ? "text-amber-500" : rowTone)} title={detailText || undefined} data-studio-queue-detail={detailText || undefined}>{detailText}</span>
                                         {/* 时间列：优先 startedAt，其次 createdAt；后端按作业补的 durationMs 放 title。 */}
@@ -3740,110 +4106,105 @@ function DramaStudioInner() {
                                     </button>
                                 );
                             })}
-                            {!filteredQueue.length ? (
+                            {queueFilter === "failed" && unlistedFailureCount > 0 ? (
+                                <div className="py-2 text-center text-[11px] text-muted-foreground" data-studio-queue-unlisted-failures>
+                                    {t("studioLayout.unlistedQueueFailures", { count: unlistedFailureCount })}
+                                </div>
+                            ) : null}
+                            {!filteredQueue.length && !(queueFilter === "failed" && unlistedFailureCount) ? (
                                 <div className="py-2 text-center text-[11px] text-muted-foreground">
-                                    {queueFilter === "failed" ? "没有失败的工作" : queueFilter === "active" ? "没有进行中的工作" : "还没有调度记录"}
+                                    {progress.state === "unavailable" ? "队列状态暂不可用"
+                                        : !bottom ? "尚未获取队列记录"
+                                        : queueFilter === "failed" ? "没有失败的工作"
+                                        : bottom.running || bottom.queued ? "有活动任务，暂未返回调度明细"
+                                        : queueFilter === "active" ? "没有进行中的工作"
+                                        : bottom.succeeded ? "有已完成的作业，暂未返回调度明细"
+                                        : progress.state === "accepted" ? "已启动，暂无调度记录" : "还没有调度记录"}
                                 </div>
                             ) : null}
                         </div>
                     </div>
                 ) : null}
-                {/* 影策 .drama-queue-bar：padding 0 8 0 16 / 高 42 / gap 16；统计靠左、预算与展开按钮靠右。
-                    pr-28 给右侧固定「导演」浮钮留位：浮钮 86×40 在视口右下，之前正好压住队列开关导致点不开。 */}
-                <div className="flex min-h-[56px] flex-wrap items-center gap-x-1 gap-y-1 py-1 pl-2 pr-28 text-xs tabular-nums md:gap-x-4 md:pl-4">
-                    {(() => {
-                        // 底部计数：pipeline jobCounts 为主源（drama_pipeline_jobs），canvas 活动子任务补差
-                        //（父任务 canvas-h3-run 不在 pipeline jobs 里，running 时漏计会显示 0）。
-                        // 与卡片共用同一份 clipTaskIndex（studio-clip-task-state 单一派生）。
-                        const jc = (pipeline as any)?.jobCounts as { running?: number; queued?: number; succeeded?: number } | undefined;
-                        const pipelineRunningIds = ((pipeline as any)?.segmentJobs || []).filter((j: any) => String(j.status) === "running").map((j: any) => String(j.runtimeTaskId || "")).filter(Boolean);
-                        const pipelineQueuedIds = ((pipeline as any)?.segmentJobs || []).filter((j: any) => String(j.status) === "queued").map((j: any) => String(j.runtimeTaskId || "")).filter(Boolean);
-                        const bottom = deriveStudioBottomCounts({
-                            pipelineRunning: jc ? Number(jc.running || 0) : jobCounts.running,
-                            pipelineQueued: jc ? Number(jc.queued || 0) : 0,
-                            pipelineSucceeded: jc ? Number(jc.succeeded || 0) : jobCounts.succeeded,
-                            pipelineRunningTaskIds: pipelineRunningIds,
-                            pipelineQueuedTaskIds: pipelineQueuedIds,
-                            canvasRunningChildIds: (clipTaskIndex?.runningChildren || []).map((e) => e.taskId),
-                            canvasQueuedChildIds: (clipTaskIndex?.queuedChildren || []).map((e) => e.taskId),
-                            canvasRunningParentCount: clipTaskIndex?.runningParentIds.length || 0,
-                        });
-                        const running = bottom.running;
-                        const queued = bottom.queued;
-                        const done = bottom.succeeded;
-                        return (
-                            <div className="flex items-center gap-3 max-md:[&>span]:flex-col max-md:[&>span]:gap-0 md:gap-4">
-                                <span className="flex items-center gap-2 text-muted-foreground max-md:[&>svg]:hidden max-md:[&>span]:hidden">{running > 0 ? <LoaderCircle className="size-3.5 animate-spin" /> : <span className="size-3.5 rounded-full bg-muted-foreground/40" />} 运行中 <b className="font-semibold text-foreground">{running}</b></span>
-                                <span className="flex items-center gap-2 text-muted-foreground"> 排队 <b className="font-semibold text-foreground">{queued}</b></span>
-                                <span className="flex items-center gap-2 text-muted-foreground"> 已完成 <b className="font-semibold text-foreground">{done}</b></span>
-                            </div>
-                        );
-                    })()}
-                    {/* 待重试与失败页签单一真值：只认 drama_pipeline_jobs 失败作业。
-                        jobCounts.failed 是按行计数（含同段两行失败时计2），失败页签按段去重后计1——
-                        故待重试直接取 errorInbox.length（已按 jobId/段去重、与 failures 页签逐行对应），
-                        不再 jobCounts.failed + errorInbox 双计（2026-12-12 实证双计成「待重试5 vs 页签7」）。 */}
-                    {retryCount > 0 ? (
-                        <>
-                            <span className="flex items-center gap-2 text-rose-600"><CircleAlert className="size-3.5" /> 作业失败 <b className="font-semibold">{retryCount}</b>{bulkRetryableCount > 0 ? ` · 可重试 ${bulkRetryableCount}` : ""}</span>
-                            <button
-                                type="button"
-                                onClick={handleRetryAll}
-                                disabled={Boolean(busy) || bulkRetryableCount === 0}
-                                className="inline-flex h-6 items-center rounded px-1.5 font-medium text-foreground underline-offset-2 hover:bg-foreground/5 hover:underline disabled:opacity-60"
-                            >
-                                {busy === "retry" ? "重试中…" : unlistedRetryJobs ? "重试已确认项" : "全部重试"}
-                            </button>
-                        </>
-                    ) : null}
-                    <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1 text-muted-foreground md:gap-4">
+                </div>
+                {/* The bottom strip is one persistent view of the current queue. Only the list above
+                    may open/close; no summary visibility, padding or track depends on queueOpen. */}
+                <div data-studio-global-queue-summary role="region" tabIndex={0} aria-label={t("studioLayout.dramaQueue")} className="studio-queue-summary text-xs tabular-nums">
+                    {hasCurrentQueue && bottom ? (
+                        <div data-studio-global-counts className="studio-queue-counts text-muted-foreground">
+                            {([
+                                ["running", "queueRunning", bottom.running, "bg-emerald-500"],
+                                ["waiting", "queueWaiting", bottom.queued, "bg-amber-500"],
+                                ["done", "queueDone", bottom.succeeded, "bg-muted-foreground/60"],
+                            ] as const).map(([key, label, count, tone]) => (
+                                <span key={key} data-studio-queue-count={key} className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap" title={`${t(`studioLayout.${label}`)} ${count}`}>
+                                    <i aria-hidden className={cn("size-1.5 shrink-0 rounded-full", tone)} />
+                                    <span className="shrink-0">{t(`studioLayout.${label}`)}</span>
+                                    <b className="min-w-0 truncate font-semibold text-foreground">{count}</b>
+                                </span>
+                            ))}
+                        </div>
+                    ) : <span data-studio-queue-unavailable className="truncate text-muted-foreground">{t(progress.state === "unavailable" ? "studioLayout.queueUnavailable" : "studioLayout.queueNoData")}</span>}
+                    {/* Use the same exact, deduplicated failure and retry counts in both modes.
+                        Keep the slots at zero too, without inventing a zero for an unavailable snapshot. */}
+                    <button type="button" data-studio-global-failures
+                        className={cn("inline-flex min-w-0 items-center gap-1 whitespace-nowrap rounded px-1 hover:bg-rose-500/10", queueHasFailure ? "text-rose-700 dark:text-rose-300" : "text-muted-foreground")}
+                        onClick={() => { setQueueFilter("failed"); setQueueOpen(true); }}
+                        aria-label={t("studioLayout.openQueueFailures", { count: retryCount })}
+                        title={[t("studioLayout.openQueueFailures", { count: retryCount }), unlistedFailureCount ? t("studioLayout.unlistedQueueFailures", { count: unlistedFailureCount }) : ""].filter(Boolean).join(" · ")}>
+                        <CircleAlert className="size-3.5 shrink-0" /><span className="shrink-0">{t("studioLayout.failedJobs")}</span> <b className="min-w-0 truncate font-semibold">{hasCurrentQueue || queueHasFailure ? `${retryCount}${unlistedFailureCount ? "+" : ""}` : "—"}</b>
+                    </button>
+                    <button type="button" data-studio-queue-retry onClick={handleRetryAll}
+                        disabled={Boolean(busy) || bulkRetryableCount === 0}
+                        title={busy === "retry" ? "重试中…" : unlistedRetryJobs ? "重试已确认项" : t("studioLayout.retryQueueJobs", { count: bulkRetryableCount })}
+                        className="min-w-0 truncate whitespace-nowrap rounded px-1.5 text-left font-medium text-foreground underline-offset-2 hover:bg-foreground/5 hover:underline disabled:opacity-60">
+                        {busy === "retry" ? "重试中…" : unlistedRetryJobs ? "重试已确认项" : t("studioLayout.retryQueueJobs", { count: bulkRetryableCount })}
+                    </button>
+                    <div data-studio-queue-context className="contents text-muted-foreground">
+                        <span data-studio-last-tick className="truncate whitespace-nowrap" title={`${t("studioLayout.queueLastTick")} ${hasCurrentQueue ? lastQueueTick : "—"}`}>
+                            {t("studioLayout.queueLastTick")} <time dateTime={hasCurrentQueue && lastQueueTick !== "—" ? pipeline?.pipeline?.last_tick_at || undefined : undefined} className="font-medium text-foreground">{hasCurrentQueue ? lastQueueTick : "—"}</time>
+                        </span>
                         {(() => {
-                            const b = pipeline?.budget;
-                            if (!b) return null;
-                            const limit = Number(b.limitMicrocredits || 0);
-                            const spent = Number(b.spentMicrocredits || 0);
-                            // 影策 queue-bar.tsx:53-62 预算栏含「· 冻结 {held}」：派发预留的冻结额（committed=spent+held）。
-                            const held = Number(b.heldMicrocredits || 0);
+                            const b = hasCurrentQueue ? pipeline?.budget : undefined;
+                            const limit = Number(b?.limitMicrocredits || 0);
+                            const spent = Number(b?.spentMicrocredits || 0);
+                            const held = Number(b?.heldMicrocredits || 0);
                             const usage = limit > 0 ? Math.min(1, (spent + held) / limit) : 0;
+                            const credits = t("studioLayout.queueCredits");
+                            const budgetText = b ? `${t("studioLayout.queueSpent")} ${spent} ${credits} ${limit > 0 ? `/ ${limit} ${credits}` : `· ${t("studioLayout.queueNoCap")}`} · ${t("studioLayout.queueHeld")} ${held}` : `${t("studioLayout.queueSpent")} —`;
                             return (
-                                <span className="flex flex-wrap items-center gap-1 text-muted-foreground" title="运行期预算（后端 status.budget 真值；冻结=已派发预留）">
-                                    {limit > 0 ? <span className="inline-block h-1.5 w-12 overflow-hidden rounded-full bg-muted"><span className={cn("block h-full rounded-full", usage >= 0.9 ? "bg-rose-500" : "bg-emerald-500")} style={{ width: `${Math.max(usage * 100, spent + held ? 3 : 0)}%` }} /></span> : null}
-                                    已用 <b className="font-semibold text-foreground">{spent}</b> 积分
-                                    {limit > 0 ? <> / {limit} 积分</> : <> · 不限预算</>}
-                                    {held > 0 ? <> · 冻结 <b className="font-semibold text-foreground">{held}</b></> : null}
+                                <span data-studio-budget className="flex min-w-0 items-center gap-1 whitespace-nowrap" title={`${budgetText} · ${t("studioLayout.queueBudgetTip")}`}>
+                                    <span aria-hidden className={cn("inline-block h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-muted", (!b || !limit) && "invisible")}><span className={cn("block h-full rounded-full", usage >= 0.9 ? "bg-rose-500" : "bg-emerald-500")} style={{ width: `${Math.max(usage * 100, spent + held ? 3 : 0)}%` }} /></span>
+                                    <span className="min-w-0 truncate block leading-4">{b ? <>{t("studioLayout.queueSpent")} <b className="font-semibold text-foreground">{spent}</b> {credits}
+                                        {limit > 0 ? <> / {limit} {credits}</> : <> · {t("studioLayout.queueNoCap")}</>}
+                                        {" · "}{t("studioLayout.queueHeld")} <b className="font-semibold text-foreground">{held}</b></> : budgetText}</span>
                                 </span>
                             );
                         })()}
-                        <button type="button" onClick={() => setQueueOpen((o) => !o)} data-studio-queue-toggle
-                            aria-expanded={queueOpen} aria-controls="studio-queue-panel"
-                            className="flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 hover:bg-foreground/5 hover:text-foreground md:px-2">
-                            {queueOpen ? "收起队列" : "展开队列"}
-                            <ChevronDown className={cn("size-3.5 transition", queueOpen && "rotate-180")} />
-                        </button>
                     </div>
                 </div>
-            </div>
+            </div>)}
 
             {/* #2 导出剪映草稿预检：真预检 API 的三分类清单 + 跳过勾选 */}
             <Modal
                 title={current ? `导出剪映草稿 · ${current.title}` : "导出剪映草稿"}
                 open={jianyingOpen}
-                onCancel={() => setJianyingOpen(false)}
+                onCancel={closeJianyingModal}
                 width={720}
                 destroyOnClose
                 footer={
                     <div className="flex items-center gap-2">
                         <span className="flex-1" />
-                        <button type="button" onClick={() => setJianyingOpen(false)} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">{jianyingRequested ? "关闭" : "取消"}</button>
+                        <button type="button" onClick={closeJianyingModal} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">{jianyingRequested ? "关闭" : "取消"}</button>
                         {jianyingRequested ? (
                             <button type="button" onClick={() => void runJianyingPrecheck()} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">未收到下载，重新检查</button>
                         ) : jianyingPreview ? (
                             <>
-                                <button type="button" disabled={jianyingLoading} onClick={() => void runJianyingPrecheck()} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:opacity-50">重新检查</button>
-                                <button type="button" disabled={jianyingLoading || busy === "export" || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void confirmJianying()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{busy === "export" ? "导出中…" : "确认并请求下载"}</button>
+                                <button type="button" disabled={jianyingLoading || jianyingBusy} onClick={() => void runJianyingPrecheck()} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:opacity-50">重新检查</button>
+                                <button type="button" disabled={jianyingLoading || jianyingBusy || !jianyingReady || (jianyingMissing > 0 && !jianyingSkipMissing) || (jianyingStale > 0 && !jianyingSkipStale) || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void confirmJianying()} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted disabled:opacity-50">{busy === "export" ? "导出中…" : "下载剪映草稿 ZIP"}</button>
+                                <button type="button" disabled={jianyingLoading || jianyingBusy || !jianyingReady || (jianyingMissing > 0 && !jianyingSkipMissing) || (jianyingStale > 0 && !jianyingSkipStale) || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void confirmJianyingImport()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{busy === "import" ? "导入中…" : jianyingImported ? "创建下一版草稿" : "新建剪映草稿"}</button>
                             </>
                         ) : (
-                            <button type="button" disabled={jianyingLoading || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void runJianyingPrecheck()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{jianyingLoading ? "检查中…" : "检查导出内容"}</button>
+                            <button type="button" disabled={jianyingLoading || jianyingBusy || Boolean(jianyingRootProblem(jianyingRoot))} onClick={() => void runJianyingPrecheck()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50">{jianyingLoading ? "检查中…" : "检查导出内容"}</button>
                         )}
                     </div>
                 }
@@ -3853,27 +4214,32 @@ function DramaStudioInner() {
                     {jianyingError ? <p className="text-[11px] text-rose-500" role="alert" data-studio-jianying-error>{jianyingError}</p> : null}
                     <label className="block space-y-1">
                         <span className="font-medium">本机剪映草稿目录</span>
-                        <Input value={jianyingRoot} spellCheck={false} aria-label="本机剪映草稿目录" status={jianyingRootProblem(jianyingRoot) ? "warning" : undefined} onChange={(e) => {
-                            setJianyingRoot(e.target.value);
-                            invalidateJianying();
-                            try { localStorage.setItem("drama-studio:jianying-root", e.target.value); } catch { /* 隐私模式忽略 */ }
-                        }} />
-                        <span className="text-[11px] text-muted-foreground">{jianyingRootProblem(jianyingRoot) || "此路径会写进导出的草稿配置；本地导出不会访问你的电脑。"}</span>
+                        <Input value={jianyingRoot} spellCheck={false} aria-label="本机剪映草稿目录" status={jianyingRootProblem(jianyingRoot) ? "warning" : undefined} onChange={(e) => changeJianyingRoot(e.target.value)} />
+                        <span className="text-[11px] text-muted-foreground">{jianyingRootProblem(jianyingRoot) || "请输入剪映设置中显示的草稿保存位置。「新建剪映草稿」将创建独立交付版本并登记，保留已有精剪；「下载剪映草稿 ZIP」只生成压缩包，不改电脑文件。"}</span>
                     </label>
                     <div className="flex flex-wrap gap-2">
-                        <button type="button" onClick={() => setJianyingRoot(JIANYING_ROOT_WIN)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">Windows 路径示例</button>
-                        <button type="button" onClick={() => setJianyingRoot(JIANYING_ROOT_MAC)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">macOS 路径示例</button>
-                        <button type="button" aria-label="清空草稿目录" onClick={() => setJianyingRoot("")} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted"><X className="size-3" /></button>
+                        <button type="button" onClick={() => changeJianyingRoot(JIANYING_ROOT_WIN)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">Windows 路径示例</button>
+                        <button type="button" onClick={() => changeJianyingRoot(JIANYING_ROOT_MAC)} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">macOS 路径示例</button>
+                        <button type="button" aria-label="清空草稿目录" onClick={() => changeJianyingRoot("")} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted"><X className="size-3" /></button>
                     </div>
-                    <Checkbox checked={jianyingCaptions} onChange={(e) => { setJianyingCaptions(e.target.checked); invalidateJianying(); }}>附带台词字幕轨及 SRT（分镜估时，导入后需核对；取消勾选将从包内移除 subtitles/）</Checkbox>
+                    <Checkbox checked={jianyingCaptions} onChange={(e) => { setJianyingCaptions(e.target.checked); invalidateJianying(); }}>附带台词字幕轨及 SRT（按分镜时间生成，导入后请核对实际对白）</Checkbox>
+                    <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px]">
+                        {([["includeStoryboard","分镜表、剧本"],["includeReviewReport","审核证据报告"],["includeFinalPreview","已核验的整集预览"]] as const).map(([key,label])=><Checkbox key={key} checked={jianyingExtras[key]} disabled={jianyingBusy} onChange={e=>setJianyingExtras(previous=>({...previous,[key]:e.target.checked}))}>{label}</Checkbox>)}
+                        <span className="text-muted-foreground">附加资料仅加入完整 ZIP。</span>
+                    </div>
                     {jianyingRequested ? <p className="text-[11px] text-emerald-600" role="status">已提交下载请求。请在浏览器下载列表确认进度与最终结果；页面无法确认文件已下载完成，可关闭此窗口。</p> : null}
                     {jianyingLoading ? <p className="text-[11px] text-muted-foreground">正在逐段核对结果文件与媒体元数据…</p> : null}
                     {jianyingPreview ? (
                         <div className="space-y-2 rounded-md border border-border bg-muted/30 p-2" data-studio-jianying-readiness>
                             <strong>可用 {jianyingReady} / {jianyingPreview.totalSegments} 段 · 缺失 {jianyingMissing} · 旧版本 {jianyingStale}（含在可用内）</strong>
                             <div className="text-[11px] text-muted-foreground">
-                                预计时长 {Math.round(jianyingPreview.durationMs / 1000)} 秒 · 媒体 {(jianyingPreview.mediaBytes / 1024 / 1024).toFixed(1)} MB · 字幕 {jianyingPreview.captionCount} 条
+                                预计时长 {Math.round(jianyingPreview.durationMs / 1000)} 秒 · 媒体 {(jianyingPreview.mediaBytes / 1024 / 1024).toFixed(1)} MB · 预计字幕 {jianyingPreview.captionCount} 条
+                                {jianyingPreview.canvas ? <> · 草稿画幅 {jianyingPreview.canvas.width}×{jianyingPreview.canvas.height}</> : null}
                             </div>
+                            {jianyingPreview.subtitleReport&&jianyingCaptions&&<details open={jianyingPreview.subtitleReport.unresolvedLines>0} data-studio-jianying-subtitles>
+                                <summary className="cursor-pointer text-[11px]">正式对白 {jianyingPreview.subtitleReport.sourceLines} · 已匹配 {jianyingPreview.subtitleReport.matchedLines} · 已定位 {jianyingPreview.subtitleReport.timedLines} · 待核对 {jianyingPreview.subtitleReport.unresolvedLines} · 跳过 {jianyingPreview.subtitleReport.excludedLines} · 跨镜 {jianyingPreview.subtitleReport.crossShotLines} · 字幕 {jianyingPreview.subtitleReport.cueCount}</summary>
+                                <ul className="max-h-40 overflow-y-auto pl-3">{jianyingPreview.subtitleReport.lines.filter(line=>line.status!=="timed").map(line=><li key={line.id} className="text-amber-600 text-[11px]">镜 {line.shotId} · {line.speaker}：{line.text || "无可核对正文"} · {line.reason||line.status}</li>)}</ul>
+                            </details>}
                             {!jianyingReady ? <p className="text-rose-500">没有可导出的视频，请先生成或修复素材后重新检查。</p> : null}
                             {jianyingPreview.warnings.length ? (
                                 <ul className="list-disc space-y-0.5 pl-5 text-[11px] text-amber-600">
@@ -3898,10 +4264,23 @@ function DramaStudioInner() {
                             {jianyingStale > 0 ? <Checkbox checked={jianyingSkipStale} onChange={(e) => setJianyingSkipStale(e.target.checked)}>确认使用 {jianyingStale} 个剧情段的旧版本视频</Checkbox> : null}
                         </div>
                     ) : null}
+                    {jianyingOpen&&current&&jianyingPreview&&<StudioJianyingDelivery key={current.id} episodeId={current.id} title={current.title}
+                        input={{draftRoot:jianyingRoot.trim(),captions:jianyingCaptions,revision:jianyingPreview.revision,allowIncomplete:jianyingSkipMissing,allowStale:jianyingSkipStale}}
+                        disabled={jianyingBusy||jianyingLoading||!jianyingReady||(jianyingMissing>0&&!jianyingSkipMissing)||(jianyingStale>0&&!jianyingSkipStale)} refreshKey={String(jianyingHistoryVersion)} />}
+                    {jianyingImported ? (
+                        <div className="space-y-1 rounded-md border border-emerald-500/40 bg-emerald-500/10 p-2 text-[11px]" role="status" data-studio-jianying-imported>
+                            <strong>已导入剪映草稿目录：{jianyingImported.name}</strong>
+                            <div className="break-all text-muted-foreground">{jianyingImported.folder}</div>
+                            <div>{jianyingImported.clips} 段视频 · {jianyingImported.captions} 条字幕 · {(jianyingImported.mediaBytes / 1024 / 1024).toFixed(1)} MB{jianyingImported.replacedExisting ? " · 已备份并替换同名旧草稿" : ""}</div>
+                            <div>重新打开剪映，在本地草稿列表打开「{jianyingImported.name}」即可继续剪辑。</div>
+                            {jianyingImported.replacedExisting && jianyingImported.backupFolder ? <div className="break-all text-muted-foreground">旧草稿备份：{jianyingImported.backupFolder}</div> : null}
+                        </div>
+                    ) : null}
                     <ol className="list-decimal space-y-0.5 pl-5 text-[11px] text-muted-foreground">
-                        <li>下载完成后关闭剪映，将 ZIP 解压到填写的目录；草稿文件夹直接放在该目录下，不要改名或多套一层。</li>
-                        <li>重新打开剪映，尝试从草稿列表打开同名草稿；不同客户端版本可能不识别外部草稿。</li>
-                        <li>若提示素材丢失，重新链接草稿内 materials 文件夹；若草稿无法识别，仍可按文件名顺序导入视频及台词字幕.srt。</li>
+                        <li>点「新建剪映草稿」前请先关闭剪映：草稿文件与 materials 会直接写入上面填写的剪映草稿目录并登记到本地草稿列表，无需解压或移动文件夹。</li>
+                        <li>重新打开剪映，从本地草稿列表打开本次新交付的草稿；若提示素材丢失，重新链接草稿目录内的 materials 文件夹。</li>
+                        <li>同一集再次导入会创建全新草稿 ID 和目录，保留旧工程及人工剪辑。需要转交或手动导入时再点「下载剪映草稿 ZIP」：解压后把 jianying 里含 materials 的草稿文件夹放进上述剪映草稿目录。</li>
+                        <li>不同客户端版本可能不识别外部草稿；若草稿无法识别，按文件名前缀顺序手动导入 materials 里的视频，再导入草稿文件夹里的台词字幕.srt（如有）。</li>
                     </ol>
                 </div>
             </Modal>
@@ -3922,7 +4301,7 @@ function DramaStudioInner() {
                 }
             >
                 <div className="space-y-3 py-1 text-xs" data-studio-pack-modal>
-                    <p className="text-muted-foreground">全剧设定随每集包一起导出；剧集仅已拆解分镜的可选。选中多集时下载一个包含各集 .mmxpack.zip 的总包。</p>
+                    <p className="text-muted-foreground">{source.kind==="folder"?"按正式文件工程导出选中分集的实际段落、参考图与分镜；不包含未引用资产或历史视频。原文件不会改变。":"全剧设定随每集包一起导出；剧集仅已拆解分镜的可选。"}选中多集时下载一个包含各集 .mmxpack.zip 的总包。</p>
                     <div className="flex items-center gap-2">
                         <span className="font-medium">剧集</span>
                         <button type="button" disabled={!packSelectable.length} onClick={() => setPackPicked(packChosen.length === packSelectable.length ? new Set<string>() : new Set(packSelectable.map((ep) => ep.id)))} className="rounded border border-border px-2 py-1 text-[11px] text-muted-foreground hover:bg-muted">{packChosen.length === packSelectable.length && packSelectable.length ? "取消全选" : "全选"}</button>
@@ -3944,10 +4323,10 @@ function DramaStudioInner() {
                         {!episodes.length ? <p className="text-[11px] text-muted-foreground">还没有剧集。</p> : null}
                     </div>
                     <div className="space-y-1.5">
-                        <Checkbox checked={packMedia} onChange={(e) => setPackMedia(e.target.checked)}>媒体文件：段参考图（按画布 H3 段 &lt;Picture N&gt; 顺序下载）与段级引用</Checkbox>
-                        <Checkbox checked={packPrompts} onChange={(e) => setPackPrompts(e.target.checked)}>提示词：段视频提示词（画布 H3 优先，缺则取编译产物/镜头拼稿）与分镜画面结构（timeline.json）</Checkbox>
+                        <Checkbox checked={packMedia} onChange={(e) => setPackMedia(e.target.checked)}>媒体文件：段参考图（按{source.kind==="folder"?"正式文件工程":"画布 H3 段"} &lt;Picture N&gt; 顺序下载）与段级引用</Checkbox>
+                        <Checkbox checked={packPrompts} onChange={(e) => setPackPrompts(e.target.checked)}>提示词：{source.kind==="folder"?"正式编译后的段视频提示词":"段视频提示词（画布 H3 优先，缺则取编译产物/镜头拼稿）"}与分镜画面结构（timeline.json）</Checkbox>
                     </div>
-                    <p className="text-[11px] text-muted-foreground">包内 timeline.json / pack.json 记录真实分镜结构与提示词，可在其他作品里用「导入资产包」套用；导出不消耗积分。当前导演包不含角色声音样本、剧情段视频与成片文件，也不单独生成设定参考图 MD / 镜头运动 MD——这些请用顶栏「导出交付包（成片+SRT+提示词）」或剪映草稿导出。</p>
+                    <p className="text-[11px] text-muted-foreground">{source.kind==="folder"?"包内 timeline.json / pack.json 记录真实分镜与提示词。可导入普通剧目或空白文件工程分集；不包含原文和逐镜主体身份。视频另从审片与交付下载。":"包内 timeline.json / pack.json 记录真实分镜结构与提示词，可在其他作品里用「导入资产包」套用；导出不消耗积分。当前导演包不含角色声音样本、剧情段视频与成片文件，也不单独生成设定参考图 MD / 镜头运动 MD——这些请用顶栏「导出交付包（成片+SRT+提示词）」或剪映草稿导出。"}</p>
                 </div>
             </Modal>
 
@@ -3974,15 +4353,17 @@ function DramaStudioInner() {
                         </div>
                     </div>
                     <div className="space-y-1.5">
-                        <Checkbox checked={importRefs} disabled={Boolean(busy)} onChange={(e) => setImportRefs(e.target.checked)}>参考图：把包内图片写入资产库（每图一条，带本集与段号标签）</Checkbox>
-                        <Checkbox checked={importPrompts} disabled={Boolean(busy)} onChange={(e) => setImportPrompts(e.target.checked)}>剧情段提示词与分镜：写入当前集「{current?.title || "—"}」的制作稿并上画布</Checkbox>
+                        <Checkbox checked={importRefs} disabled={Boolean(busy)} onChange={(e) => setImportRefs(e.target.checked)}>参考图：按段入库；同时导入分镜时，按图片序号绑定到对应 Clip</Checkbox>
+                        <Checkbox checked={importPrompts} disabled={Boolean(busy)||(source.kind==="folder"&&!!current?.segmentCount)} onChange={(e) => setImportPrompts(e.target.checked)}>剧情段提示词与分镜：写入当前集「{current?.title || "—"}」的制作稿并上画布</Checkbox>
                     </div>
                     <div className="rounded border border-border bg-muted/30 p-2" role="status">
                         <strong>将导入：参考图 {importRefs ? importPlan?.imageCount ?? 0 : 0} 张 · 段提示词 {importPrompts ? importPlan?.withPrompt ?? 0 : 0} 段</strong>
-                        <p className="mt-1 text-[11px] text-muted-foreground">包内共 {importPlan?.segmentCount ?? 0} 段，其中 {importPlan?.skipped ?? 0} 段没有提示词，将被跳过；已生成的视频不会自动重做。</p>
+                        <p className="mt-1 text-[11px] text-muted-foreground">{importPlan?.skipped ? `${importPlan.skipped} 段缺少提示词，请只导入参考图。` : source.kind==="folder"?"分镜仅能导入空集。保留包内正文，生成前请核对引用及提示词。":"分镜仅能导入空集。缺图或非六段式提示词按草稿保留。"}不迁移工作流、主体注册表或逐镜主体绑定，不提交生成。</p>
+                        {source.kind==="folder"&&<p className="mt-1 text-[11px] text-muted-foreground">文件工程：按段保存原图和图号，不自动推断角色身份。无法无损表达的角色或多场景参考请仅导入素材；分镜须导入空集，缺失参考图需要补齐后才可生成。保留原文和所有已有选片。</p>}
                     </div>
                 </div>
             </Modal>
+
 
             {chapterPickerOpen ? <Suspense fallback={null}>
                 <StudioChapterPickerModal
@@ -4018,8 +4399,9 @@ function DramaStudioInner() {
                 {queueDetail ? (
                     <div className="space-y-3 py-2" data-studio-queue-detail>
                         <div className="flex flex-wrap items-center gap-2">
-                            <JobStatusIcon status={queueDetail.status || ""} />
-                            <div className="text-[11px] text-muted-foreground">状态：{jobStatusText(queueDetail.status)}</div>
+                            <JobStatusIcon status={studioQueueWaitKind(queueDetail) ? "waiting" : queueDetail.status || ""} />
+                            <div className="text-[11px] text-muted-foreground">状态：{studioQueueWaitKind(queueDetail) ? t(`studioLayout.queueWait.${studioQueueWaitKind(queueDetail)}`) : jobStatusText(queueDetail.status)}</div>
+                            {scriptReviews.some(review => review.jobId === queueDetail.jobId || `pipeline:${review.jobId}` === queueDetail.id) && queueDetail.episodeId ? <button type="button" className="rounded-md border border-border px-2 py-1 text-xs" onClick={() => { setQueueDetail(null); openEpisodeWorkspace(queueDetail.episodeId!, "story"); }}>{t("studioScriptReview.inspect")}</button> : null}
                             <div className="ml-auto flex flex-wrap items-center gap-2">
                                 {queueEpisode ? (
                                     <button type="button" onClick={locateQueueTarget}
@@ -4028,19 +4410,19 @@ function DramaStudioInner() {
                                             : queueSegmentStep === "video" ? t("studioLayout.queueClip") : t("studioLayout.queueEpisode")}
                                     </button>
                                 ) : null}
-                                {String(queueDetail.status || "").toLowerCase() === "queued" && queueDetail.id.startsWith("pipeline:") ? (
-                                    <button type="button" disabled={Boolean(busy)} onClick={() => void handleCancelQueuedJob()}
-                                        className="flex items-center gap-1 rounded border border-rose-500/40 px-2 py-0.5 text-[11px] text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50"
+                                {stopTarget?.jobId ? (
+                                    <button type="button" disabled={Boolean(busy)} onClick={() => void handleStopQueueJob()}
+                                        className="flex min-h-11 items-center gap-1 rounded border border-rose-500/40 px-2 text-xs text-rose-500 transition hover:bg-rose-500/10 disabled:opacity-50 md:min-h-7"
                                         data-studio-queue-cancel>
-                                        <XCircle className="size-3" /> 取消排队
+                                        <XCircle className="size-3" /> {t(currentQueueDetail?.status === "running" ? "studioLayout.queueStopRunning" : "studioLayout.queueStopQueued")}
                                     </button>
-                                ) : null}
+                                ) : (!currentQueueDetail || activeSegment) && queueDetail.stopVersion ? <span role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueStopChanged")}</span> : null}
                             </div>
                         </div>
                         {queueDetail.segmentUnavailable && <p role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueClipUnavailable")}</p>}
-                        {queueDetail.waitReason ? (
+                        {(studioQueueWaitKind(queueDetail) || queueDetail.status === "queued" || queueDetail.status === "running") && queueDetail.waitReason ? (
                             <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-600 dark:text-amber-400" data-studio-queue-wait-reason>
-                                排队原因：{queueDetail.waitReason}
+                                {t("studioLayout.queueEvidence")}：{queueDetail.waitReason}
                             </div>
                         ) : null}
                         {/* 对齐影策 JobDetailModal：只留四格时间 + 模型/类型 + 提示词 + 产物，
@@ -4053,14 +4435,14 @@ function DramaStudioInner() {
                             <div>
                                 <div className="text-muted-foreground">结束</div>
                                 <div className="mt-0.5 font-medium tabular-nums">{formatJobTime(queueFacts.ended)}</div>
-                                <div className="text-muted-foreground">用时 {queueFacts.elapsed}{queueFacts.attempts === null ? "" : ` · 重试 ${queueFacts.attempts >= 100 ? `${queueFacts.attempts}+` : queueFacts.attempts} 次`}</div>
+                                <div className="text-muted-foreground">用时 {queueFacts.elapsed}{queueFacts.attempts === null ? "" : ` · 尝试 ${queueFacts.attempts >= 100 ? `${queueFacts.attempts}+` : queueFacts.attempts} 次`}</div>
                             </div>
                         </div>
                         {(queueDetailModel || queueDetail.kind || queueDetailTaskId || queueDetailWorkflow) ? (
                             <div className="grid grid-cols-4 gap-3 text-[11px]" data-studio-queue-model>
-                                <div className="col-span-2"><div className="text-muted-foreground">模型</div><div className="mt-0.5 font-medium">{queueDetailModel || "—"}</div></div>
-                                <div><div className="text-muted-foreground">任务类型</div><div className="mt-0.5 font-medium">{queueDetail.kind || "—"}</div></div>
-                                <div><div className="text-muted-foreground">任务标识</div><div className="mt-0.5 flex items-center gap-1 font-medium"><span className="truncate" title={queueDetailTaskId || undefined}>{queueDetailTaskId || "—"}</span>{queueDetailTaskId ? (
+                                <div className="col-span-2"><div className="text-muted-foreground">模型</div><div className="mt-0.5 font-medium">{queueDetailModel || "未记录"}{scriptExecution?.model && !scriptExecution.modelConfirmed && !exactReceipt?.model ? <span className="ml-1 text-muted-foreground">（待确认）</span> : null}</div></div>
+                                <div><div className="text-muted-foreground">任务类型</div><div className="mt-0.5 font-medium">{queueDetail.kind || "—"}{scriptExecution ? <div className="font-normal text-muted-foreground">{({ proposal: "分场规划", storyboard: "生成分镜", repair: "修复原回包", authored: "导入原分镜" } as Record<string, string>)[scriptExecution.phase] || ""}</div> : null}</div></div>
+                                <div><div className="text-muted-foreground">{queueDetailIdLabel}</div><div className="mt-0.5 flex items-center gap-1 font-medium"><span className="truncate" title={queueDetailTaskId || undefined}>{queueDetailTaskId || "—"}</span>{queueDetailTaskId ? (
                                     <button type="button" onClick={() => void navigator.clipboard.writeText(queueDetailTaskId).then(() => message.success("已复制任务标识"))}
                                         className="shrink-0 text-muted-foreground hover:text-foreground" data-studio-queue-copy-task><Copy className="size-3" /></button>
                                 ) : null}</div></div>
@@ -4087,12 +4469,15 @@ function DramaStudioInner() {
                         <div>
                             <div className="mb-1 flex items-center justify-between text-xs font-medium">
                                 <span>错误信息</span>
-                                <button type="button" onClick={() => void navigator.clipboard.writeText(queueDetailError || "").then(() => message.success("已复制错误信息"))}
+                                <button type="button" onClick={() => void navigator.clipboard.writeText([queueDetailError, engineErrorDetail].filter(Boolean).join("\n\n")).then(() => message.success("已复制错误信息"))}
                                     className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"><Copy className="size-3" /> 复制错误信息</button>
                             </div>
-                            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-border bg-muted/40 p-2 text-[11px] leading-relaxed">{localizeJobText(queueDetailError)}</pre>
+                            <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-border bg-muted/40 p-2 text-xs leading-relaxed">{localizeJobText(queueDetailError)}{engineErrorDetail ? `\n\n原任务回执：\n${engineErrorDetail}` : ""}</pre>
                         </div>
                         ) : null}
+                        {queueLogError && <p role="status" className="text-xs text-muted-foreground">原生成记录暂不可读：{queueLogError}</p>}
+                        {queueDetail.historicalSegmentJob && <p className="text-xs text-muted-foreground">历史作业（本段已由其他作业接管）</p>}
+                        {!queueDetailError && studioQueueMatches(queueDetail, "failed") && <p className="text-xs text-muted-foreground">任务失败，尚无具体错误回执。</p>}
                         {/* 尝试记录：后端 attempts_json 的逐次真值（失败/熔断/成功各一条），回答「重试到上限前几次为什么失败」。
                             对齐影策 job-detail.tsx:153-160：只留「第 N 次 + 结果 + 时间」，不再另铺一层 provider 请求日志转储。 */}
                         {/* 尝试记录只在真有逐次记录时出现（影策只在有多轮时展示 attempt 明细），
@@ -4108,7 +4493,7 @@ function DramaStudioInner() {
                                         // 第 N 次：失败记录带 DB 的 attempt 真值；成功记录未记 attempt，按总数回推该轮序号。
                                         const order = typeof record.attempt === "number" && record.attempt > 0
                                             ? record.attempt
-                                            : queueDetailAttempts.length - i;
+                                            : null;
                                         const resultSummary = attemptResultSummary(record.result);
                                         // attempts_json 跨改编/重置一直累积；早于本轮 createdAt 的记录属于历史轮次，
                                         // 不标出来就会被误读成「本轮已经成功却还在排队」。
@@ -4116,12 +4501,12 @@ function DramaStudioInner() {
                                             && Date.parse(String(record.at)) < Date.parse(String(queueDetail.createdAt)));
                                         return (
                                             <div key={`${record.at || "na"}-${i}`} className="flex items-baseline gap-2 rounded border border-border bg-muted/30 px-2 py-1 text-[11px]" data-studio-queue-try>
-                                                <span className={cn("shrink-0 font-medium", historical && "font-normal text-muted-foreground")} data-studio-queue-try-order>{historical ? "历史" : "本轮"}第 {order} 次</span>
+                                                <span className={cn("shrink-0 font-medium", historical && "font-normal text-muted-foreground")} data-studio-queue-try-order>{historical ? "历史" : "本轮"}{order === null ? " · 次数未记录" : `第 ${order} 次`}</span>
                                                 {record.error ? (
-                                                    <span className="min-w-0 truncate text-rose-400" title={record.error}>{localizeJobText(record.error)}</span>
-                                                ) : (
+                                                    <span className="min-w-0 whitespace-pre-wrap break-words text-rose-400" title={record.error}>{localizeJobText(record.error)}</span>
+                                                ) : record.result ? (
                                                     <span className="min-w-0 truncate text-emerald-500" title={resultSummary || "成功"}>成功{resultSummary ? ` · ${resultSummary}` : ""}</span>
-                                                )}
+                                                ) : <span className="text-muted-foreground">结果未记录</span>}
                                                 <span className="ml-auto shrink-0 text-[10px] tabular-nums text-muted-foreground">{formatJobTime(record.at)}</span>
                                             </div>
                                         );
@@ -4205,7 +4590,7 @@ function DramaStudioInner() {
                         </span>
                         <button type="button" disabled={Boolean(busy)} onClick={() => setEpisodeDraft(null)} className="rounded-md border border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted">取消</button>
                         <button type="button" disabled={Boolean(busy) || episodeSourceCharCount > EPISODE_SOURCE_CHARS} onClick={() => void submitEpisodeDraft()} className="rounded-md bg-foreground px-3 py-1.5 text-xs font-medium text-background disabled:opacity-50" data-studio-episode-submit>
-                            {busy === "add" || busy === "insert" ? "提交中…" : episodeFormat === "storyboard" ? "导入这一集" : episodeDraft?.mode === "insert" ? "插入并开始拆镜" : "添加并开始拆镜"}
+                            {busy === "add" || busy === "insert" ? "提交中…" : source.kind === "folder" ? "保存本集原文" : episodeFormat === "storyboard" ? "导入这一集" : episodeDraft?.mode === "insert" ? "插入并开始拆镜" : "添加并开始拆镜"}
                         </button>
                     </div>
                 }
@@ -4257,13 +4642,15 @@ function DramaStudioInner() {
                 </div>
             </Modal>
 
+            {episodeSplitDraft && <StudioEpisodeSplit key={episodeSplitDraft.id} episode={episodeSplitDraft} onClose={()=>setEpisodeSplitDraft(null)} onChanged={refreshAll} />}
+
             {/* 删集确认：对齐影策 episode-delete-modal.tsx:65-88；客户端初判可快速确认，
                 服务端 409 时动态切成输入「第 N 集」，以服务端 reasons 为准。 */}
             <Modal
-                title={episodeDeleteDraft ? `删除第 ${episodeDeleteDraft.ep.no} 集？` : "删除分集"}
+                title={episodeDeleteDraft ? `${source.kind === "folder" ? "移出" : "删除"}第 ${episodeDeleteDraft.ep.no} 集？` : "删除分集"}
                 open={Boolean(episodeDeleteDraft)}
                 onCancel={() => { if (!busy) { setEpisodeDeleteDraft(null); setEpisodeDeleteTyped(""); } }}
-                okText="删除本集"
+                okText={source.kind === "folder" ? "移出本集" : "删除本集"}
                 okButtonProps={{ danger: true }}
                 cancelText="取消"
                 onOk={confirmEpisodeDelete}
@@ -4272,11 +4659,11 @@ function DramaStudioInner() {
             >
                 {episodeDeleteDraft ? (
                     <div className="space-y-2 py-1 text-xs" data-studio-delete-confirm>
-                        <p>「{episodeDeleteDraft.ep.title}」的剧本、分镜与剧情段会一并删除，后面各集的集号前移一位。本集原文退回「原著章节」，之后可以重新加入制作。</p>
+                        <p>{source.kind === "folder" ? `「${episodeDeleteDraft.ep.title}」移出当前分集列表，原文、分镜、视频和历史目录均保留，可从更多操作恢复。后面集号前移一位。` : `「${episodeDeleteDraft.ep.title}」的剧本、分镜与剧情段会一并删除，后面各集的集号前移一位。本集原文退回「原著章节」，之后可以重新加入制作。`}</p>
                         {episodeDeleteDraft.needsTyped ? (
                             <>
                                 <p className="text-rose-600" role="alert">
-                                    本集{episodeDeleteDraft.reasons.join("、") || "已生成过分镜视频"}，删除后这些视频、成片与历史版本都无法恢复，已花费的积分不会退回。
+                                    {source.kind === "folder" ? "移出前必须结束或核对本集所有原任务；不会删除历史媒体。" : `本集${episodeDeleteDraft.reasons.join("、") || "已生成过分镜视频"}，删除后这些视频、成片与历史版本都无法恢复，已花费的积分不会退回。`}
                                 </p>
                                 <label className="block">
                                     <span>请输入 <b>{episodeDeleteDraft.confirmText}</b> 确认删除</span>
@@ -4292,6 +4679,55 @@ function DramaStudioInner() {
                         ) : null}
                     </div>
                 ) : null}
+            </Modal>
+            {/* 文件工程固定目录入口：所有剧目收在画布数据目录的 folder-projects 下，自动列出。 */}
+            <Modal
+                title="文件工程（画布数据目录）"
+                open={folderOpenModal}
+                onCancel={() => setFolderOpenModal(false)}
+                footer={null}
+                width={560}
+                destroyOnClose
+            >
+                <div className="space-y-3">
+                    <div className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs">
+                        <p className="font-medium">固定剧目目录</p>
+                        <p className="mt-0.5 truncate text-muted-foreground" title={catalog.root}>{catalog.root || "读取中…"}</p>
+                        <p className="mt-1 text-[11px] text-muted-foreground">把剧目文件夹放进此目录（含 project.json），画布数据目录自动识别；文件为正式来源，不写入数据库。</p>
+                    </div>
+                    {catalog.projects.length ? (
+                        <div className="space-y-1">
+                            <p className="text-xs text-muted-foreground">目录内剧目</p>
+                            {catalog.projects.map(row => (
+                                <button key={row.directory} type="button" onClick={() => openFolderDirectory(row.directory)}
+                                    className="flex w-full items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs hover:bg-muted">
+                                    <span className="font-medium">{row.title}</span>
+                                    <span className="text-muted-foreground">{row.episodeCount} 集</span>
+                                </button>
+                            ))}
+                        </div>
+                    ) : null}
+                    <div className="flex gap-2">
+                        <input value={newFolderTitle} onChange={e => setNewFolderTitle(e.target.value)} aria-label="新剧目名称"
+                            onKeyDown={e => { if (e.key === "Enter") void createFolderProject(); }}
+                            placeholder="在固定目录新建剧目，输入剧目名称" className="min-w-0 flex-1 rounded-md border border-border bg-background px-3 py-2 text-xs" />
+                        <button type="button" disabled={!newFolderTitle.trim() || !catalog.root} onClick={() => void createFolderProject()}
+                            className="shrink-0 rounded-md border border-border px-3 py-2 text-xs hover:bg-muted disabled:opacity-50">新建并打开</button>
+                    </div>
+                    {recentFolders.some(row => !catalog.projects.some(p => p.directory === row.directory)) ? (
+                        <div className="space-y-1">
+                            <p className="text-xs text-muted-foreground">固定目录外的最近工程</p>
+                            {recentFolders.filter(row => !catalog.projects.some(p => p.directory === row.directory)).map(row => (
+                                <button key={row.directory} type="button" onClick={() => openFolderDirectory(row.directory)}
+                                    className="flex w-full items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs hover:bg-muted">
+                                    <span className="truncate font-medium">{row.title}</span>
+                                    <span className="truncate text-muted-foreground" title={row.directory}>{row.directory}</span>
+                                </button>
+                            ))}
+                        </div>
+                    ) : null}
+                    {source.folder.error ? <p className="text-xs text-rose-500">{source.folder.error}</p> : null}
+                </div>
             </Modal>
         </div>
     );

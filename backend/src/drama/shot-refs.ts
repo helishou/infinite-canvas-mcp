@@ -34,7 +34,7 @@ export function planNameIndex(assetPlan: unknown): Map<string, string> {
 export function propRefsOf(source: Record<string, any> | null | undefined): NamedRef[] {
     const data = source || {};
     const names = planNameIndex(data.asset_plan);
-    return rows(data.asset_cards)
+    const cards = rows(data.asset_cards)
         .filter(row => text(row.asset_kind ?? row.kind) === "prop")
         .map(row => {
             const id = text(row.id ?? row.asset_id);
@@ -42,6 +42,12 @@ export function propRefsOf(source: Record<string, any> | null | undefined): Name
             return { id, name: name || text(row.prompt).slice(0, 12) || id };
         })
         .filter(item => item.id);
+    const result = new Map(cards.map(item => [item.id, item]));
+    for (const plan of rows(data.asset_plan)) {
+        const id = text(plan.id ?? plan.asset_id);
+        if (text(plan.kind ?? plan.asset_kind) === "prop" && id && !result.has(id)) result.set(id, { id, name: names.get(id) || id });
+    }
+    return [...result.values()];
 }
 
 /** 出场角色引用清单：[{id, name}]，来自 character_registry。名字缺失的条目直接丢弃（模型认不出）。 */

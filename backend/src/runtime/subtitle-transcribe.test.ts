@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test, { after } from "node:test";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
@@ -12,7 +13,7 @@ process.env.INFINITE_CANVAS_MEDIA_DIR = path.join(testRoot, "media");
 after(() => rm(testRoot, { recursive: true, force: true }));
 const { BackendDatabase } = await import("../db.js");
 const { createStores } = await import("../stores/index.js");
-const { SubtitleTranscribeBackend, parseWhisperJson, resolveWhisperRuntime } = await import("./subtitle-transcribe.js");
+const { SubtitleTranscribeBackend, buildWhisperBatchArgs, extractClipTranscriptionAudio, parseWhisperJson, resolveWhisperRuntime } = await import("./subtitle-transcribe.js");
 
 /** Shape observed from a real `python -m whisper --word_timestamps True --output_format json` run. */
 const REAL_WHISPER_JSON = {
@@ -66,6 +67,7 @@ test("parseWhisperJson drops malformed words instead of inventing timestamps", (
         { word: "", start: 2, end: 3 },
         { word: "坏", start: 5, end: 4 },
         { word: "负", start: -1, end: 1 },
+        { word: "没有开始", end: 1 }, { word: "伪零秒", start: null, end: 1 },
     ] }], text: "" });
     assert.equal(parsed.words.length, 1);
     assert.equal(parsed.words[0].word, "好");
@@ -106,6 +108,26 @@ test("an unknown storageKey fails the task with an actionable error and never fa
     } finally { db.close(); }
 });
 
+test("the transcription WAV preserves a late audio track on the Clip playback clock", async () => {
+    const directory = await mkdtemp(path.join(testRoot, "audio-clock-"));
+    const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg";
+    const run = promisify(execFile);
+    for (const [delay, origin] of [[0, 0], [2, 0], [2, 5]]) {
+        const video = path.join(directory, `source-${delay}-${origin}.mkv`);
+        const wav = video + ".wav";
+        await run(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=8:d=4",
+            "-itsoffset", String(delay), "-f", "lavfi", "-i", "sine=sample_rate=16000:duration=1",
+            "-c:v", "ffv1", "-c:a", "pcm_s16le", "-output_ts_offset", String(origin), video]);
+        // Exercise the production extractor, without starting Whisper or guessing a timestamp.
+        await extractClipTranscriptionAudio(video, wav);
+        const { stdout: pcm } = await run(ffmpeg, ["-v", "error", "-i", wav, "-f", "s16le", "pipe:1"], { encoding: "buffer" });
+        let onset = 0;
+        while (onset < pcm.length / 2 && Math.abs(pcm.readInt16LE(onset * 2)) < 100) onset++;
+        assert.ok(onset < pcm.length / 2, "fixture tone must remain audible");
+        assert.ok(Math.abs(onset / 16000 - delay) < 0.01, `expected ${delay}s, got ${onset / 16000}s (container origin ${origin}s)`);
+    }
+});
+
 test("a missing Whisper runtime reports how to configure it, after real ffmpeg audio extraction", { timeout: 60000 }, async () => {
     const { db, stores, backend } = fixture();
     const directory = await mkdtemp(path.join(os.tmpdir(), "canvas-transcribe-fixture-"));
@@ -123,4 +145,62 @@ test("a missing Whisper runtime reports how to configure it, after real ffmpeg a
         db.close();
         await rm(directory, { recursive: true, force: true });
     }
+});
+
+test("one Whisper process receives every WAV in the batch instead of reloading the model per clip", () => {
+    const args = buildWhisperBatchArgs(
+        { pythonPath: "python.exe", model: "base", language: "Chinese", fp16: true },
+        "scripts/whisper_batch.py", ["a.wav", "b.wav", "c.wav"], "tmp",
+    );
+    assert.equal(args[0], "scripts/whisper_batch.py");
+    assert.deepEqual(args.slice(-3), ["a.wav", "b.wav", "c.wav"]);
+    assert.equal(args.filter(item => item === "--model").length, 1, "model is loaded once for all clips");
+});
+
+test("dialogue audits verify the exact bytes before any FFmpeg or Whisper work", async () => {
+    const { db, stores, backend } = fixture();
+    try {
+        const media = stores.media.store(Buffer.from("fixture"), {name:"proof.mp4", mimeType:"video/mp4", category:"output"});
+        const sha = createHash("sha256").update("fixture").digest("hex");
+        await writeFile(media.filePath, "replace");
+        const task = backend.start({storageKeys:[media.storageKey], expectedMediaSha256:{[media.storageKey]:sha}}, "tampered");
+        const result = await settle(stores, task.id);
+        assert.equal(result.status,"failed");
+        assert.match(String(result.error),/对白核对归档内容已变化/);
+        assert.equal(result.result, null);
+        assert.throws(()=>backend.start({storageKeys:[media.storageKey],expectedMediaSha256:{}}, "malformed"), /缺少有效归档摘要/);
+    } finally { db.close(); }
+});
+
+
+test("real video-only archives produce explicit missing-audio evidence without launching Whisper", { timeout: 60000 }, async () => {
+    const { db, stores, backend } = fixture();
+    const directory = await mkdtemp(path.join(testRoot, "video-only-audit-"));
+    try {
+        const video = path.join(directory, "silent.mp4");
+        await promisify(execFile)(process.env.FFMPEG_PATH || "ffmpeg", ["-v","error","-f","lavfi","-i","color=s=32x32:r=8:d=1","-c:v","libx264","-an",video]);
+        const stored = stores.media.store(await readFile(video), {name:"silent.mp4",mimeType:"video/mp4"});
+        const sha = createHash("sha256").update(await readFile(video)).digest("hex");
+        const task = backend.start({storageKeys:[stored.storageKey], expectedMediaSha256:{[stored.storageKey]:sha}, pythonPath:"/never/launch/whisper"}, "video-only");
+        const result = await settle(stores, task.id);
+        assert.equal(result.status,"succeeded");
+        const transcripts = result.result?.transcripts as Array<{storageKey:string; mediaSha256:string; durationSeconds:number; audioTrack:string; words:unknown[]}>;
+        assert.equal(transcripts[0].storageKey,stored.storageKey);
+        assert.equal(transcripts[0].mediaSha256,sha);
+        assert.equal(transcripts[0].audioTrack,"absent");
+        assert.equal(transcripts[0].durationSeconds,1);
+        assert.deepEqual(transcripts[0].words,[]);
+    } finally {
+        db.close();
+        await rm(directory, {recursive:true,force:true});
+    }
+});
+
+test("explicit CPU automatic review cannot use GPU or half precision", () => {
+    const runtime = resolveWhisperRuntime({device:"cpu", fp16:true});
+    assert.equal(runtime.fp16,false);
+    assert.equal(runtime.device,"cpu");
+    const args=buildWhisperBatchArgs(runtime,"whisper_batch.py",["a.wav"],"tmp");
+    assert.equal(args[args.indexOf("--device")+1],"cpu");
+    assert.equal(args[args.indexOf("--fp16")+1],"False");
 });

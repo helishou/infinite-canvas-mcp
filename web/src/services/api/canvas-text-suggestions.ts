@@ -1,3 +1,4 @@
+import { canvasOpsPath, canvasCommandBody, canvasTextPath, canvasProjectPath } from "@basketikun/canvas-agent/collaboration-api";
 import localforage from "localforage";
 import { BackendApiError, getBackendUrl, getCanvasCollaborationClient, getCanvasDraftSessionId, request } from "@/services/backend-api";
 import { canvasTextKey } from "@/lib/canvas/collaborative-text-session";
@@ -10,16 +11,16 @@ const outbox = localforage.createInstance({ name: "infinite-canvas-text-suggesti
 const stores = new Map<string, { backend: string; projectId: string; store: CanvasTextSuggestions; receive: (item: CanvasTextSuggestion) => void }>();
 
 export async function listBackendCanvasTextSuggestions(projectId: string) {
-    const response = await request<{ suggestions: CanvasTextSuggestion[] }>("GET", `/canvas/projects/${encodeURIComponent(projectId)}/text-suggestions`);
+    const response = await request<{ suggestions: CanvasTextSuggestion[] }>("GET", canvasProjectPath(projectId) + "/text-suggestions");
     return response.suggestions;
 }
 
 export async function dismissBackendCanvasTextSuggestion(projectId: string, id: string) {
-    const response = await request<{ revision: number; operations: unknown[]; project: Record<string, unknown> }>("POST", `/canvas/projects/${encodeURIComponent(projectId)}/ops`, {
+    const response = await request<{ revision: number; operations: unknown[]; project: Record<string, unknown> }>("POST", canvasOpsPath(projectId), canvasCommandBody({
         operationId: `suggestion-resolve:${projectId}:${id}:dismiss`,
         source: getCanvasCollaborationClient(),
         operations: [{ type: "resolve_text_suggestion", id, action: "dismiss" }],
-    });
+    }));
     publishCanvasTextCommit(projectId, response);
 }
 
@@ -30,7 +31,6 @@ export function getCanvasTextSuggestions(projectId: string, target: CanvasTextTa
     const key = JSON.stringify([backend, projectId, canvasTextKey(target)]);
     const existing = stores.get(key);
     if (existing) return existing.store;
-    const path = `/canvas/projects/${encodeURIComponent(projectId)}`;
     const listeners = new Set<() => void>();
     const items = new Map<string, CanvasTextSuggestion>();
     const drafts = new Map<string, Draft>();
@@ -54,9 +54,9 @@ export function getCanvasTextSuggestions(projectId: string, target: CanvasTextTa
     } });
     const commit = async (operationId: string, operation: Record<string, unknown>) => {
         assertBackend();
-        const response = await request<{ revision: number; operations: unknown[]; project: Record<string, unknown> }>("POST", path + "/ops", {
+        const response = await request<{ revision: number; operations: unknown[]; project: Record<string, unknown> }>("POST", canvasOpsPath(projectId), canvasCommandBody({
             operationId, source: getCanvasCollaborationClient(), operations: [operation],
-        });
+        }));
         publishCanvasTextCommit(projectId, response);
     };
     const send = async (draft: Draft) => {
@@ -104,7 +104,7 @@ export function getCanvasTextSuggestions(projectId: string, target: CanvasTextTa
                     if (draft.rejected && !retryRejected) continue;
                     await send(draft);
                 }
-                const response = await request<{ suggestions: CanvasTextSuggestion[] }>("GET", path + "/text-suggestions?" + new URLSearchParams(Object.entries(target).filter((entry): entry is [string, string] => typeof entry[1] === "string")));
+                const response = await request<{ suggestions: CanvasTextSuggestion[] }>("GET", canvasTextPath(projectId, target, true));
                 response.suggestions.forEach(receive);
                 emit([...drafts.values()].find((draft) => draft.rejected)?.rejected || "");
             })().catch((error) => { emit(error instanceof Error ? error.message : String(error)); throw error; }).finally(() => { refreshing = undefined; });

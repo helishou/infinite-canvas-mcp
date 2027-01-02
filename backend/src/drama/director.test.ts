@@ -52,6 +52,16 @@ async function publish(service: EpisodeProductionService, director: DirectorProd
     return await service.publish(id, { operationId: `publish-${current.revision}`, expectedRevision: current.revision + 1, stage: "director" });
 }
 
+test("完整分镜发布保留分集钩子，后续改稿不覆盖已发布快照", async t => {
+    const { service } = fixture(t);
+    const beats = { hook: "书页滴水", cliffhanger: "锁门自开" };
+    await service.edit("ep", { operationId: "before-storyboard", ops: [{ type: "set_episode_story_beats", ...beats }] });
+    const published = await publish(service, doc(2));
+    assert.deepEqual(published.published?.storyBeats, beats);
+    await service.edit("ep", { operationId: "after-publish", ops: [{ type: "set_episode_story_beats", hook: "", cliffhanger: "" }] });
+    assert.deepEqual(service.version("ep", published.publishedVersion).snapshot.storyBeats, beats);
+});
+
 test("readiness shares its parsed production across continuity and canvas execution", async t => {
     const { service, db } = fixture(t);
     const director = doc(2);
@@ -316,6 +326,51 @@ test("director source, complete prompt, partial cursor and stable IDs round-trip
     await runner.syncClips("ep", 1);
     assert.equal(((db.getCanvasProject("canvas")!.nodes as any[]).find(n => n.id === group.nodeId)).metadata.segments[0].resultStorageKey, "history");
     assert.equal(service.get("ep").published!.director!.engine.runtimeId, d.engine.runtimeId);
+});
+
+test("syncClips empty published shots: allow flags no-op, no flag throws, version guard never bypassed", async t => {
+    const { stores } = fixture(t);
+    const emptyProd = (publishedVersion: number) => ({
+        revision: publishedVersion,
+        publishedVersion,
+        published: { version: publishedVersion, shots: [], segments: [], clipGroups: [], director: { source: { shots: [], segments: [] } } },
+        draft: { director: { source: { shots: [], segments: [] } } },
+    });
+    const makeRunner = (svc: any) =>
+        new EpisodeProductionRunner(svc as any, stores, {} as CanvasGenerationService);
+
+    // 1) 版本一致 + 空 published + allowEmptySegment -> 安全 no-op，回 empty 回执，不触发 validateExecution。
+    let validateCalls = 0;
+    let runner = makeRunner({ get: () => emptyProd(3), validateExecution: () => { validateCalls++; } });
+    let r = await runner.syncClips("ep", 3, undefined, undefined, false, true);
+    assert.equal((r.syncReceipt as any).empty, true);
+    assert.equal(r.syncReceipt.updated, 0);
+    assert.equal(validateCalls, 0);
+
+    // 2) allowBlocked 单独也足以让结构投影空稿 no-op（syncCanvasDirect 同时带两个 flag）。
+    runner = makeRunner({ get: () => emptyProd(3), validateExecution: () => { validateCalls++; } });
+    r = await runner.syncClips("ep", 3, undefined, undefined, true, false);
+    assert.equal((r.syncReceipt as any).empty, true);
+
+    // 3) 空 published 但无 flag（旧调用方）-> 保留原硬错，保护未改编集。
+    runner = makeRunner({ get: () => emptyProd(3) });
+    await assert.rejects(() => runner.syncClips("ep", 3), /只能同步当前已发布镜头表/);
+
+    // 4) 版本不符即使带 allow 也不 no-op：无 parallelScenes 递归条件时版本守卫直接硬错，flag 不绕过。
+    runner = makeRunner({ get: () => emptyProd(5) });
+    await assert.rejects(() => runner.syncClips("ep", 3, undefined, undefined, true, true), /只能同步当前已发布镜头表/);
+
+    // 5) 版本不符 + parallelScenes+groupIds：保留 453-455 递归语义——先 validateExecution 再以最新
+    //    publishedVersion 递归重试；递归到版本一致的空稿 + allow 才 no-op。证明递归与版本守卫都在。
+    validateCalls = 0;
+    const svc = {
+        get: () => emptyProd(5),
+        validateExecution: (..._args: any[]) => { validateCalls++; },
+    };
+    runner = makeRunner(svc);
+    r = await runner.syncClips("ep", 3, ["g1"], { parallelScenes: true }, true, true);
+    assert.equal((r.syncReceipt as any).empty, true);
+    assert.equal(validateCalls, 1);
 });
 
 test("early Acheng planning drafts save without node bindings and readiness scopes missing compile work", async t => {
@@ -974,7 +1029,8 @@ test("legacy readiness infers a stable presentation without persisting a work fo
     const empty = service.get("ep");
     const uninitialized = service.workflowReadiness("ep").presentation;
     assert.equal(uninitialized?.workspace, "overview");
-    assert.equal(uninitialized?.action, "blocked");
+    assert.equal(uninitialized?.action, "author");
+    assert.equal(uninitialized?.status, "ready");
     assert.equal(uninitialized?.workId, "legacy:ep");
     assert.deepEqual(service.get("ep"), empty);
 

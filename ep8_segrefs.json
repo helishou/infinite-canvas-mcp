@@ -1,0 +1,405 @@
+{
+ "clip-rok3469o3osn": {
+  "seg": "clip-rok3469o3osn",
+  "mode": "Ref2VA",
+  "dur": 6,
+  "shots": [
+   "shot-j2ywc19fs2x9"
+  ],
+  "title": "4-1 · 行至长阶尽头停步",
+  "clipNumber": 8,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-uan060alkm25": {
+  "seg": "clip-uan060alkm25",
+  "mode": "Ref2VA",
+  "dur": 7,
+  "shots": [
+   "shot-1nu6blwieyxy"
+  ],
+  "title": "4-1 · 《万妖图》平面投影",
+  "clipNumber": 9,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-2x6jwn19k5tl": {
+  "seg": "clip-2x6jwn19k5tl",
+  "mode": "Ref2VA",
+  "dur": 5,
+  "shots": [
+   "shot-1y8lmqa1xlv4"
+  ],
+  "title": "4-1 · 慕璃只见他盯着空处",
+  "clipNumber": 10,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "慕璃",
+    "role": "character_identity",
+    "subjectId": "entity-character-627hdo",
+    "purpose": [
+     "identity"
+    ]
+   },
+   {
+    "label": "<Picture 3>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-1ag9qa9o5k4i": {
+  "seg": "clip-1ag9qa9o5k4i",
+  "mode": "Ref2VA",
+  "dur": 7,
+  "shots": [
+   "shot-1optg1i1rh7c"
+  ],
+  "title": "4-2 · 系统播报（1）· 目标与地点",
+  "clipNumber": 11,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-1mvq3re1eaip": {
+  "seg": "clip-1mvq3re1eaip",
+  "mode": "Ref2VA",
+  "dur": 7,
+  "shots": [
+   "shot-1hma5ji1mkwt"
+  ],
+  "title": "4-2 · 系统播报（2）· 面板熄灭画卷隐去",
+  "clipNumber": 12,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-1wfqzfj1ulcu": {
+  "seg": "clip-1wfqzfj1ulcu",
+  "mode": "Ref2VA",
+  "dur": 10,
+  "shots": [
+   "shot-su2uclwa9w2j",
+   "shot-ljhd6jkzsfde"
+  ],
+  "title": "4-2 · 陆沉转头询问 / 4-2 · 慕璃一愣反问",
+  "clipNumber": 13,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   },
+   {
+    "label": "<Picture 3>",
+    "name": "慕璃",
+    "role": "character_identity",
+    "subjectId": "entity-character-627hdo",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-1gmriu91gcd0": {
+  "seg": "clip-1gmriu91gcd0",
+  "mode": "Ref2VA",
+  "dur": 4,
+  "shots": [
+   "shot-inz4412inol6"
+  ],
+  "title": "4-2 · 陆沉平静回答",
+  "clipNumber": 14,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-ak1s6i16v48l": {
+  "seg": "clip-ak1s6i16v48l",
+  "mode": "Ref2VA",
+  "dur": 11,
+  "shots": [
+   "shot-10sphonhtpd0"
+  ],
+  "title": "4-2 · 慕璃评价凤凌霄（1）",
+  "clipNumber": 15,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "慕璃",
+    "role": "character_identity",
+    "subjectId": "entity-character-627hdo",
+    "purpose": [
+     "identity"
+    ]
+   },
+   {
+    "label": "<Picture 3>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-e8vwasjhh411": {
+  "seg": "clip-e8vwasjhh411",
+  "mode": "Ref2VA",
+  "dur": 8,
+  "shots": [
+   "shot-xrapgk1hpxs4"
+  ],
+  "title": "4-2 · 慕璃评价凤凌霄（2）",
+  "clipNumber": 16,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "慕璃",
+    "role": "character_identity",
+    "subjectId": "entity-character-627hdo",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-rjlpnbtqnjzi": {
+  "seg": "clip-rjlpnbtqnjzi",
+  "mode": "Ref2VA",
+  "dur": 8,
+  "shots": [
+   "shot-1tyglabu3pf8",
+   "shot-evy4lg1poroo"
+  ],
+  "title": "4-2 · 陆沉点头记下 / 4-2 · 慕璃补一句",
+  "clipNumber": 17,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   },
+   {
+    "label": "<Picture 3>",
+    "name": "慕璃",
+    "role": "character_identity",
+    "subjectId": "entity-character-627hdo",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ },
+ "clip-ihk8e31vdcxc": {
+  "seg": "clip-ihk8e31vdcxc",
+  "mode": "Ref2VA",
+  "dur": 6,
+  "shots": [
+   "shot-1lmea69obc9r"
+  ],
+  "title": "4-3 · 按住剑柄抬步 · 切黑接第 6 集",
+  "clipNumber": 18,
+  "assoc": "resolved",
+  "refs": [
+   {
+    "label": "<Picture 1>",
+    "name": "悬空长阶尽头",
+    "role": "scene",
+    "subjectId": "env-10xy79t",
+    "purpose": [
+     "environment"
+    ]
+   },
+   {
+    "label": "<Picture 2>",
+    "name": "陆沉",
+    "role": "character_identity",
+    "subjectId": "entity-character-1nu2c62",
+    "purpose": [
+     "identity"
+    ]
+   }
+  ],
+  "promptLen": 0,
+  "targetStatus": [],
+  "nodeId": "production-h3-scene-be118f7364faca108195fad6"
+ }
+}

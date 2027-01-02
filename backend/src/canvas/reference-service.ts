@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { isReferenceNameEcho } from "@basketikun/canvas-agent/plugins/minimax-h3/prompt-rules";
+import { referenceAnalysisSchema } from "@basketikun/canvas-agent/collaboration-api";
 
 import { compileReferenceSubmission, inferReferenceMediaType, inferReferenceRole, referenceCatalogOf, type ProjectReferenceAsset } from "@basketikun/canvas-agent/reference-contract";
 import type { Stores } from "../stores/types.js";
@@ -65,6 +67,11 @@ export class CanvasReferenceService {
             createdAt: existing?.createdAt || now,
             updatedAt: now,
         } as ProjectReferenceAsset;
+        if (input.analysis && typeof input.analysis === "object") {
+            const summary = (input.analysis as { summary?: unknown }).summary;
+            if (typeof summary === "string" && summary && isReferenceNameEcho(summary, [asset.label, asset.id]))
+                throw new Error(`summary 不能是素材名回显（${asset.label}），请写视觉内容摘要`);
+        }
         if (existing && sameReferenceAsset(existing, asset)) {
             this.writeMonitor.record({ projectId, assetId: id, changed: false });
             return { asset: existing, changed: false };
@@ -72,6 +79,23 @@ export class CanvasReferenceService {
         this.writeMonitor.record({ projectId, assetId: id, changed: true });
         return { asset, changed: true };
     }
+
+    analyze(projectId: string, raw: unknown) {
+        const input = referenceAnalysisSchema.parse(raw);
+        const asset = this.list(projectId).find(item => item.id === input.assetId);
+        if (!asset) throw new Error(`参考资产不存在:${input.assetId}`);
+        if (input.summary && isReferenceNameEcho(input.summary, [asset.label, asset.id])) throw new Error(`summary 不能是素材名回显（${asset.label}），请写视觉内容摘要`);
+        const role = inferReferenceRole({ ...asset, role: input.role });
+        const model = input.model || "MCP caller";
+        const previous = asset.analysis;
+        const analysis = { summary: input.summary, suggestedRole: role, suggestedTags: input.tags, model };
+        // Stable replays do not manufacture a new analysis timestamp/revision.
+        const unchanged = previous && previous.summary === analysis.summary && previous.suggestedRole === role
+            && previous.model === model && JSON.stringify(previous.suggestedTags) === JSON.stringify(input.tags);
+        return this.upsert(projectId, { id: asset.id, role, tags: input.tags, analysis: unchanged ? previous : { ...analysis, updatedAt: new Date().toISOString() } });
+    }
+
+    revision(projectId: string) { return Number(this.project(projectId).revision ?? 0); }
 
     monitor(projectId: string) {
         this.project(projectId);

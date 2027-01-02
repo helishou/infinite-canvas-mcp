@@ -1,0 +1,95 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import {randomUUID} from "node:crypto";
+import {initFolderProject,readFolderProject,hashFolderFile} from "./folder-project.js";
+import {folderExecutionHash,folderClipInput,appendFolderHistory,type FolderAttempt,type FolderTake} from "./folder-execution.js";
+import {scanFolderMediaUsage} from "./folder-media-usage.js";
+
+function fixture(t:test.TestContext){
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"folder-space-")),root=path.join(dir,"工程");
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    initFolderProject(root,{id:"project",title:"Project"});
+    const put=(file:string,body:unknown)=>{
+        const target=path.join(root,file);fs.mkdirSync(path.dirname(target),{recursive:true});
+        fs.writeFileSync(target,typeof body==="string"?body:JSON.stringify(body));
+    };
+    put("project.json",{formatVersion:1,id:"project",title:"Project",episodes:["ep"]});
+    put("assets/characters/hero/asset.json",{id:"hero",kind:"character",name:"hero",defaultLook:"day",looks:{day:{portrait:"portrait.png"}}});
+    put("assets/characters/hero/portrait.png","asset portrait");
+    put("episodes/ep/episode.json",{id:"ep",title:"Episode",scenes:["scene"]});
+    put("episodes/ep/script.md","Script");
+    const baseScene={id:"scene",shots:[{id:"shot",duration:5,characters:[{assetId:"hero",presentation:"visible"}]}],clips:[{id:"clip",shotIds:["shot"]}]};
+    put("episodes/ep/scenes/scene.json",baseScene);
+    put("episodes/ep/prompts/clip.md","reference {{character:hero.identity}}");
+    put("media/videos/selected.mp4","selected-video");
+    put("media/videos/history.mp4","historical-video");
+    put("media/videos/retired.mp4","retired-video");
+    put("media/videos/unreferenced.mp4","unreferenced-video");
+    put("media/videos/copy.mp4","selected-video");
+    put("media/final/migrated.mp4","legacy-only");
+    put("exports/export.mp4","export-video");
+    const sha=(file:string)=>hashFolderFile(root,file);
+    const selected="media/videos/selected.mp4",history="media/videos/history.mp4",retired="media/videos/retired.mp4";
+    put("episodes/ep/selections.json",{clip:{file:selected,sha256:sha(selected)}});
+    const takeId=randomUUID();
+    const p=readFolderProject(root);
+    const clip=folderClipInput(p,"ep","clip");
+    const input={clip,model:"model",workflowRevision:"v1:"+"a".repeat(64),engineModel:"model",channelId:"ch",routeHash:"b".repeat(64)};
+    const attempt:FolderAttempt={version:1,kind:"attempt",id:takeId,projectId:"project",scope:"c".repeat(64),taskId:"folder-video-"+"d".repeat(64),createdAt:"2026-01-01",input,inputHash:folderExecutionHash(input)};
+    appendFolderHistory(p,attempt);
+    const take:FolderTake={version:1,kind:"take",id:randomUUID(),projectId:"project",episodeId:"ep",clipId:"clip",createdAt:"2026-01-01",file:history,sha256:sha(history),source:"local"};
+    appendFolderHistory(p,take);
+    // The retired clip record no longer appears in the active manifest.
+    put(".canvas/history/ep/retired/take-"+take.id+".json",{...take,clipId:"retired",file:retired,sha256:sha(retired)});
+    put("episodes/ep/scenes/scene.json",{...baseScene,clipLineage:[{version:1,kind:"split-clip",projectId:"project",episodeId:"ep",sceneId:"scene",sourceClip:{id:"retired"},selection:{file:retired,sha256:sha(retired)},takes:[]}]});
+    const migration={formatVersion:1,mode:"independent-copy",files:{"media/final/migrated.mp4":sha("media/final/migrated.mp4")}};
+    put("migration.json",{...migration,receiptHash:folderExecutionHash(migration)});
+    return {root,dir,put,selected,history,retired,sha};
+}
+test("read-only media inventory protects selections, asset looks, all history including retired, frozen refs and migrated/export files; content copies stay distinct",t=>{
+    const f=fixture(t);
+    const link="media/videos/selected-link.mp4";
+    fs.linkSync(path.join(f.root,f.selected),path.join(f.root,link));
+    const report=scanFolderMediaUsage(f.root);
+    assert.equal(report.readOnly,true);
+    assert.equal(report.deletedFiles,0);
+    assert.equal(report.summary.releasableBytes,0);
+    const roles=(file:string)=>report.files.find(x=>x.path===file)?.references.map(r=>r.role);
+    assert.deepEqual(roles(f.selected),["current-selection"]);
+    assert.deepEqual(roles("assets/characters/hero/portrait.png"),["asset-look","attempt-reference"]);
+    assert.deepEqual(roles(f.history),["historical-take"]);
+    assert.deepEqual(roles(f.retired),["retired-lineage","historical-take"]);
+    assert.deepEqual(roles("media/final/migrated.mp4"),["migration-manifest"]);
+    assert.deepEqual(roles("exports/export.mp4"),["export-artifact"]);
+    assert.equal(report.files.find(x=>x.path===link)?.classification,"protected");
+    assert.equal(report.summary.files,9);
+    assert.equal(report.summary.physicalFiles,8);
+    assert.equal(report.summary.logicalBytes-report.summary.uniqueFileBytes,Buffer.byteLength("selected-video"));
+    assert.equal(report.duplicates.find(x=>x.paths.includes(f.selected))?.distinctPhysicalFiles,2);
+    assert.equal(report.hardlinks.find(x=>x.paths.includes(link))?.paths.length,2);
+    assert.equal(report.candidates.every(x=>!x.releasable),true);
+    assert.equal(report.candidates.some(x=>x.path==="media/videos/unreferenced.mp4"),true);
+    assert.deepEqual(scanFolderMediaUsage(f.root),report);
+});
+test("missing or malformed proof, and symlink to another directory are diagnosed without following or removing anything",t=>{
+    const f=fixture(t);
+    f.put(f.history,"changed bytes");
+    f.put(".canvas/history/ep/clip/take-"+randomUUID()+".json","{broken");
+    const outside=path.join(f.dir,"outside");fs.mkdirSync(outside);fs.writeFileSync(path.join(outside,"private.mp4"),"outside");
+    const link=path.join(f.root,"media","linked");
+    let linked=false;
+    try{fs.symlinkSync(outside,link,process.platform==="win32"?"junction":"dir");linked=true;}catch(err){if(process.platform!=="win32")throw err;}
+    const report=scanFolderMediaUsage(f.root);
+    assert.equal(report.proofComplete,false);
+    assert.equal(report.releaseProofComplete,false);
+    assert.equal(report.findings.some(x=>x.path===f.history&&/digest mismatch/.test(x.reason)),true);
+    assert.equal(report.findings.some(x=>/Unreadable metadata/.test(x.reason)),true);
+    if(linked)assert.equal(report.findings.some(x=>x.path==="media/linked"&&/Symbolic link/.test(x.reason)),true);
+    assert.equal(report.files.some(x=>x.path.includes("private.mp4")),false);
+    assert.equal(report.summary.releasableBytes,0);
+    assert.equal(fs.readFileSync(path.join(outside,"private.mp4"),"utf8"),"outside");
+    assert.equal(fs.readFileSync(path.join(f.root,f.history),"utf8"),"changed bytes");
+});

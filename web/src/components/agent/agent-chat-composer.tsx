@@ -77,8 +77,8 @@ export function AgentChatComposer({
         }
     };
     return (
-        <div className={`px-4 pb-3 pt-1.5 ${className || ""}`} onWheelCapture={(event) => event.stopPropagation()}>
-            <div className="rounded-2xl border bg-muted/50 p-2.5 shadow-sm" style={{ borderColor: theme.node.stroke }}>
+        <div className={`px-3 pb-2.5 pt-1 ${className || ""}`} onWheelCapture={(event) => event.stopPropagation()}>
+            <div className="rounded-xl border bg-muted/40 p-2" style={{ borderColor: theme.node.stroke }}>
                 {attachments.length ? (
                     <div className="thin-scrollbar mb-2 flex gap-2 overflow-x-auto pb-1">
                         {attachments.map((item) => (
@@ -98,8 +98,8 @@ export function AgentChatComposer({
                     </div>
                 ) : null}
                 <AgentChatPromptInput value={prompt} disabled={disabled || sending} placeholder={placeholder} theme={theme} onChange={onPromptChange} onSubmit={submit} onAddFiles={onAddFiles} />
-                <div className="@container mt-2 flex items-center justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-2">
+                <div className="@container mt-1 flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1">
                         {onAddFiles ? (
                             <>
                                 <input ref={fileInputRef} hidden type="file" accept="image/*,video/*" multiple onChange={(event) => {

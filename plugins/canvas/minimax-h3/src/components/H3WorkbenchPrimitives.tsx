@@ -36,7 +36,7 @@ export function H3StatusBadge({ status, error, failureLayer, onRetry }: { status
     const [copiedError, setCopiedError] = useState(false);
     if (!status || status === "idle") return null;
     const layerTag = status === "error" && failureLayer ? `[${FAILURE_LAYER_LABELS[failureLayer] || failureLayer}] ` : "";
-    const label = status === "preparing" ? "正在检查输入并提交…" : status === "queued" ? "排队中…" : status === "loading" ? "生成中…" : status === "awaiting_confirmation" ? "一采待确认" : status === "success" ? "已完成" : status === "cancelled" ? "已取消" : status === "error" ? `失败${layerTag ? " " + layerTag : "："}${error || "未知错误"}` : status;
+    const label = status === "preparing" ? "正在检查输入并提交…" : status === "queued" ? "排队中…" : status === "loading" ? "生成中…" : status === "awaiting_confirmation" ? "一采待确认" : status === "success" ? "生成任务已完成" : status === "cancelled" ? "已取消" : status === "error" ? `失败${layerTag ? " " + layerTag : "："}${error || "未知错误"}` : status;
     const copyError = async () => {
         const text = error || "未知错误";
         let copied = false;
@@ -759,7 +759,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
         event.dataTransfer.setData("text/plain", payload);
     };
     if (!url) return <div ref={playerContentRef} className="minimax-player-content"><div className="minimax-player-empty">连接视频和角色参考图</div>{aspectGuide}</div>;
-    if (kind === "image") return <div ref={playerContentRef} className="minimax-player-content minimax-player-image" draggable onDragStart={handleDragStart}><img src={url} alt="H3 reference" draggable={false} onLoad={(event) => setMediaResolution({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />{aspectGuide}{mediaResolution ? <div className="minimax-player-resolution">{mediaResolution.width} × {mediaResolution.height}</div> : null}</div>;
+    if (kind === "image") return <div ref={playerContentRef} className="minimax-player-content minimax-player-image" draggable={!livePreview} onDragStart={livePreview ? undefined : handleDragStart}><img src={url} alt="H3 reference" draggable={false} onLoad={(event) => setMediaResolution({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} />{aspectGuide}{mediaResolution ? <div className="minimax-player-resolution">{mediaResolution.width} × {mediaResolution.height}</div> : null}</div>;
     if (kind === "audio") return <div className="minimax-player-content" draggable onDragStart={handleDragStart}><div className="minimax-player-empty"><audio loop={false} ref={(node) => { videosRef.current[0] = node; }} src={url} controls preload="metadata" draggable={false} onPause={(event) => { const m = event.currentTarget; const localTime = Math.max(0, Math.min(Number(m.currentTime || 0), Number(m.duration || Infinity))); ctx.updateMetadata({ playhead: timelineOffset + localTime }); }} /></div></div>;
     // 视频：双槽交叉淡入续播。两个 video 绝对叠放，active 槽可见且有 controls，另一槽透明且不接收事件；
     // 下一段已在 inactive 槽预载就绪，ended 时切换 active 即可即时续播，无 src 重载间隙。
@@ -772,7 +772,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
             ref={playerContentRef}
             className="minimax-player-content"
             onContextMenu={(event) => {
-                if (kind !== "video") return;
+                if (kind !== "video" || livePreview) return;
                 event.preventDefault();
                 event.stopPropagation();
                 const host = event.currentTarget.getBoundingClientRect();
@@ -798,11 +798,11 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
                     ref={bindVideoSlots[slot]}
                     // 连播交接先切换当前 Clip，活动槽尚未提交时也不能拿掉该 Clip 的 src。
                     src={slotSrc[slot] && (slot === active || slotSrc[slot] === url || livePreview || preloadNext && Boolean(nextUrl) || preloadIntentUrl === slotSrc[slot]) ? videoSource(slotSrc[slot], retryNonce[slot]) : undefined}
-                    controls={active === slot}
+                    controls={!livePreview && active === slot}
                     // 只有生成中的实时视频自动循环；普通成片仍由用户起播，播完停帧或续播下一段。
                     autoPlay={livePreview && active === slot}
                     loop={livePreview && active === slot}
-                    muted={isMuted}
+                    muted={livePreview || isMuted}
                     playsInline
                     preload={livePreview || preloadNext && (slot === active || Boolean(nextUrl)) || preloadIntentUrl === slotSrc[slot] ? "auto" : slot === active ? "metadata" : "none"}
                     draggable={false}

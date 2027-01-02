@@ -2,6 +2,9 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App, ConfigProvider } from "antd";
 import { MemoryRouter } from "react-router-dom";
+import { getAntThemeConfig } from "../src/lib/app-theme";
+import "antd/dist/reset.css";
+import "@fontsource-variable/noto-sans-sc";
 import "../src/styles/globals.css";
 import i18n from "../src/i18n";
 
@@ -89,8 +92,10 @@ const fixture = {
     },
 };
 Object.assign(window, { __hermesTest: fixture });
-createRoot(document.getElementById("root")!).render(
-    <StrictMode><ConfigProvider><App><MemoryRouter initialEntries={["/canvas/test"]}>
+function FixturePanel() {
+    const dark = useThemeStore(state => state.theme === "dark");
+    return <ConfigProvider theme={getAntThemeConfig(dark)}><App><MemoryRouter initialEntries={["/canvas/test"]}>
         <AgentPanel />
-    </MemoryRouter></App></ConfigProvider></StrictMode>,
-);
+    </MemoryRouter></App></ConfigProvider>;
+}
+createRoot(document.getElementById("root")!).render(<StrictMode><FixturePanel /></StrictMode>);

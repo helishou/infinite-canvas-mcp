@@ -35,6 +35,9 @@ export function h3ClipCacheFingerprint(input: {
     compiledPrompt: string;
     previousFingerprint?: string;
     styleTemplates?: unknown;
+    /** Effective selected audio, separate from raw enabled references. */
+    audioSelectionHash?: string;
+    referenceArchiveHash?: string;
 }) {
     const { segment, params, references, compiledPrompt, previousFingerprint, styleTemplates } = input;
     const dependency = h3ClipDependsOnPrevious(segment, params) ? String(previousFingerprint || "missing") : "independent";
@@ -50,7 +53,7 @@ export function h3ClipCacheFingerprint(input: {
     const styleTemplate = styleTemplateText(styleTemplateId as string | null, styleTemplates) || undefined;
     // Older tail-frame runs replaced opening keyframes/storyboards. The appended
     // reference semantics and authoritative opening state require a new fingerprint.
-    return stableH3Fingerprint({ version: segment.previousTailFrameContinuation === true ? 5 : 2, segment: segmentInputs, params: fingerprintParams, references, compiledPrompt, dependency, styleTemplate });
+    return stableH3Fingerprint({ version: segment.previousTailFrameContinuation === true ? 5 : 2, segment: segmentInputs, params: fingerprintParams, references, compiledPrompt, dependency, styleTemplate, ...(input.audioSelectionHash ? { audioSelectionHash: input.audioSelectionHash } : {}), ...(input.referenceArchiveHash ? { referenceArchiveHash: input.referenceArchiveHash } : {}) });
 }
 
 /** 仅用于恢复升级前已暂停的一采任务；新任务一律使用 v2 实际输入指纹。 */
@@ -61,7 +64,7 @@ export function h3ClipCacheFingerprintV1(input: {
     const dependency = h3ClipDependsOnPrevious(segment, params) ? String(previousFingerprint || "missing") : "independent";
     const segmentInputs = Object.fromEntries(Object.entries(segment).filter(([key]) => ![
         "result", "resultStorageKey", "results", "status", "progress", "runtimeTaskId", "errorDetails",
-        "cacheFingerprint", "firstPassFingerprint", "firstPassReady", "firstPassResult", "firstPassStorageKey", "autoAcceptConfirmation",
+        "cacheFingerprint", "firstPassFingerprint", "firstPassReady", "firstPassResult", "firstPassStorageKey", "autoAcceptConfirmation", "outputConfirmation",
     ].includes(key)));
     const fingerprintParams = Object.fromEntries(Object.entries(params).filter(([key]) => !["confirmSecondPass", "postGenerationOnly", "previousVideoAsReference", "autoAcceptConfirmation"].includes(key)));
     return stableH3Fingerprint({ version: 1, segment: segmentInputs, params: fingerprintParams, references, compiledPrompt, dependency });

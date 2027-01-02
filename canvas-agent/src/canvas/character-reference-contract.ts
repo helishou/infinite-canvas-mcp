@@ -1,3 +1,5 @@
+import { h3CharacterSourceFromNode, h3OutfitMediaKey, type H3CharacterOutfitSource } from "./character-image-selection.js";
+
 export type CharacterGroupValidationIssue = {
     severity: "error" | "warning";
     code: string;
@@ -6,31 +8,13 @@ export type CharacterGroupValidationIssue = {
     characterNodeId?: string;
     outfitKey?: string;
     bindingId?: string;
+    path?: string;
 };
 
 type JsonRecord = Record<string, unknown>;
-const CHARACTER_IMAGE_ROLES = new Set(["character_identity", "character_turnaround", "storyboard", "scene", "blocking", "keyframe", "motion_reference", "style", "palette", "prop", "other"]);
 
 function recordOf(value: unknown): JsonRecord {
     return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {};
-}
-
-function arrayOf(value: unknown): JsonRecord[] {
-    return Array.isArray(value) ? value.filter((item): item is JsonRecord => Boolean(item) && typeof item === "object" && !Array.isArray(item)) : [];
-}
-
-function mediaKey(value: JsonRecord) {
-    const key = String(value.storageKey || value.url || "").trim();
-    return key || undefined;
-}
-
-function characterImageRole(image: JsonRecord | undefined) {
-    const role = String(image?.role || "");
-    return CHARACTER_IMAGE_ROLES.has(role) ? role : "character_turnaround";
-}
-
-function nodeMetadata(node: JsonRecord) {
-    return recordOf(node.metadata);
 }
 
 function issue(code: string, message: string, extra: Partial<CharacterGroupValidationIssue> = {}): CharacterGroupValidationIssue {
@@ -38,92 +22,94 @@ function issue(code: string, message: string, extra: Partial<CharacterGroupValid
 }
 
 /**
- * 验证 H3 角色组的来源、完整目录和派生引用关系。
- *
- * 角色组的 outfits 是完整源目录；enabled 只表示当前 Clip 的选择。
- * 这里故意不按 enabled 过滤源目录，因此“只剩一套”的数据会在生成前明确失败。
+ * Execution validates the Clip's authored selection, not the cached catalog's completeness.
+ * Deliberately auditing a complete catalog is separate from deciding whether a Clip can run.
  */
-export function validateH3CharacterGroups(project: Record<string, unknown>, segment: Record<string, unknown>): CharacterGroupValidationIssue[] {
+export function validateH3CharacterGroups(project: JsonRecord, segment: JsonRecord,
+    { requireCompleteCatalog = false }: { requireCompleteCatalog?: boolean } = {}): CharacterGroupValidationIssue[] {
     const groups = recordOf(segment.h3CharacterGroups);
-    const nodes = arrayOf(project.nodes);
+    const nodes = Array.isArray(project.nodes) ? project.nodes.map(recordOf) : [];
     const nodeById = new Map(nodes.map((node) => [String(node.id || ""), node]));
     const issues: CharacterGroupValidationIssue[] = [];
 
     for (const [groupKey, rawGroup] of Object.entries(groups)) {
         const group = recordOf(rawGroup);
+        const outfits = Array.isArray(group.outfits) ? group.outfits : [];
+        // A formal Subject can use a non-character image as its stable identity
+        // source. Older projections keep an inactive group-shaped display snapshot
+        // for it. Never make that dormant snapshot a requirement for this Clip.
+        const selectsImage = group.outfitEnabled !== false && outfits.some(raw => recordOf(raw).enabled !== false);
+        const voice = recordOf(group.voice);
+        const selectsVoice = group.voiceEnabled === true && Boolean(voice.storageKey || voice.url);
+        if (!requireCompleteCatalog && !selectsImage && !selectsVoice) continue;
         const groupId = String(group.id || groupKey);
         const characterNodeId = String(group.characterNodeId || "").trim();
-        if (!characterNodeId) {
-            issues.push(issue("character_group_source_missing", `角色组“${String(group.characterName || groupId)}”没有 characterNodeId`, { groupId }));
-            continue;
-        }
+        const name = `角色组“${String(group.characterName || groupId)}”`;
+        const groupPath = `h3CharacterGroups[${JSON.stringify(groupKey)}]`;
+        const context = { groupId, characterNodeId };
         const sourceNode = nodeById.get(characterNodeId);
-        if (!sourceNode) {
-            issues.push(issue("character_group_source_missing", `角色组“${String(group.characterName || groupId)}”找不到源角色节点：${characterNodeId}`, { groupId, characterNodeId }));
+        if (!characterNodeId || !sourceNode) {
+            issues.push(issue("character_group_source_missing", characterNodeId ? `${name}找不到源角色节点：${characterNodeId}` : `${name}没有 characterNodeId`,
+                { ...context, path: `${groupPath}.characterNodeId` }));
             continue;
         }
-        if (String(sourceNode.type || "") !== "character") {
-            issues.push(issue("character_group_source_not_character", `角色组“${String(group.characterName || groupId)}”的源节点不是 character：${characterNodeId}`, { groupId, characterNodeId }));
+        const source = h3CharacterSourceFromNode(sourceNode);
+        if (!source) {
+            issues.push(issue("character_group_source_not_character", `${name}的源节点不是 character：${characterNodeId}`, { ...context, path: `${groupPath}.characterNodeId` }));
             continue;
         }
 
-        const sourceMetadata = nodeMetadata(sourceNode);
-        const sourceAssetId = String(sourceMetadata.characterAssetId || "").trim();
         const groupAssetId = String(group.characterAssetId || "").trim();
         if (!groupAssetId) {
-            issues.push(issue("character_group_asset_missing", `角色组“${String(group.characterName || groupId)}”没有 characterAssetId`, { groupId, characterNodeId }));
-        }
-        if (groupAssetId && sourceAssetId && groupAssetId !== sourceAssetId) {
-            issues.push(issue("character_group_asset_mismatch", `角色组“${String(group.characterName || groupId)}”的 characterAssetId 与源节点不一致`, { groupId, characterNodeId }));
+            issues.push(issue("character_group_asset_missing", `${name}没有 characterAssetId`, { ...context, path: `${groupPath}.characterAssetId` }));
+        } else if (source.characterAssetId && groupAssetId !== source.characterAssetId.trim()) {
+            issues.push(issue("character_group_asset_mismatch", `${name}的 characterAssetId 与源节点不一致`, { ...context, path: `${groupPath}.characterAssetId` }));
         }
 
-        const sourceImages = arrayOf(sourceMetadata.characterImages);
-        const sourceKeys = sourceImages.map(mediaKey).filter((key): key is string => Boolean(key));
-        const sourceImagesByKey = new Map<string, JsonRecord>();
-        sourceImages.forEach((image) => {
-            const key = mediaKey(image);
-            if (key) sourceImagesByKey.set(key, image);
-        });
-        const outfitItems = arrayOf(group.outfits);
-        const outfitsByKey = new Map<string, JsonRecord>();
-        for (const outfit of outfitItems) {
-            const key = mediaKey(outfit);
+        const sourceByKey = new Map<string, H3CharacterOutfitSource>();
+        for (const image of source.outfits) sourceByKey.set(h3OutfitMediaKey(image), image);
+        const outfitKeys = new Set<string>();
+        const outfitIds = new Set<string>();
+        for (const [index, rawOutfit] of outfits.entries()) {
+            const outfit = recordOf(rawOutfit);
+            const selected = group.outfitEnabled !== false && outfit.enabled !== false;
+            if (!selected && !requireCompleteCatalog) continue;
+            const path = `${groupPath}.outfits[${index}]`;
+            const key = h3OutfitMediaKey(outfit);
             if (!key) {
-                issues.push(issue("character_group_outfit_media_missing", `角色组“${String(group.characterName || groupId)}”有服装缺少 url/storageKey`, { groupId, characterNodeId }));
+                issues.push(issue("character_group_outfit_media_missing", `${name}的服装缺少 url/storageKey（${path}）`, { ...context, path }));
                 continue;
             }
-            if (outfitsByKey.has(key)) {
-                issues.push(issue("character_group_outfit_duplicate", `角色组“${String(group.characterName || groupId)}”重复服装：${key}`, { groupId, characterNodeId, outfitKey: key }));
+            const detail = { ...context, outfitKey: key, path };
+            const id = String(outfit.id || "").trim();
+            if (selected && (!id || outfitIds.has(id))) {
+                issues.push(issue("character_group_outfit_id_invalid", `${name}启用的服装缺少唯一槽位 ID：${key}（${path}）`, { ...detail, path: `${path}.id` }));
             }
-            outfitsByKey.set(key, outfit);
+            if (selected) outfitIds.add(id);
+            if (outfitKeys.has(key)) {
+                issues.push(issue("character_group_outfit_duplicate", `${name}重复服装：${key}（${path}）`, detail));
+            }
+            outfitKeys.add(key);
             if (!String(outfit.url || "").trim()) {
-                issues.push(issue("character_group_preview_url_missing", `角色组“${String(group.characterName || groupId)}”服装缺少预览 URL：${key}`, { groupId, characterNodeId, outfitKey: key }));
+                issues.push(issue("character_group_preview_url_missing", `${name}服装缺少预览 URL：${key}（${path}）`, { ...detail, path: `${path}.url` }));
             }
-        }
-        for (const key of sourceKeys) {
-            if (!outfitsByKey.has(key)) {
-                issues.push(issue("character_group_outfit_missing", `角色组“${String(group.characterName || groupId)}”缺少源节点服装：${key}`, { groupId, characterNodeId, outfitKey: key }));
-            }
-        }
 
-        const expectedSubjectId = String(group.subjectId || "").trim() || characterNodeId;
-        // 总开关关闭时保留完整服装目录，但当前 Clip 不再要求这些图片的派生 binding。
-        // referenceBindings 里的角色组行是 h3CharacterGroups 的派生视图（由编译器现场生成），
-        // 缺行、多行、sourceNodeId 不符都属于快照漂移，不是真数据错误；真正被校验的是
-        // 角色组本体：源节点、完整服装目录、职责与 subjectId 与源节点一致。
-        const enabledOutfits = group.outfitEnabled === false ? [] : outfitItems.filter((outfit) => outfit.enabled !== false);
-        for (const outfit of enabledOutfits) {
-            const key = mediaKey(outfit);
-            if (!key) continue;
-            const expectedRole = characterImageRole(sourceImagesByKey.get(key));
-            if (String(outfit.role || "character_turnaround") !== expectedRole) {
-                issues.push(issue("character_group_outfit_role_mismatch", `角色组“${String(group.characterName || groupId)}”的图片职责与源角色节点不一致`, { groupId, characterNodeId, outfitKey: key }));
+            if (!selected) continue;
+            const sourceOutfit = sourceByKey.get(key);
+            if (!sourceOutfit) {
+                issues.push(issue("character_group_selected_outfit_missing",
+                    `${name}已选服装 ${key} 不在源角色节点 ${characterNodeId} 的服装目录中（${path}）；请在本段重新选择服装或恢复原图。`, detail));
+                continue;
             }
-            if (String(group.subjectId || "").trim() && String(group.subjectId).trim() !== expectedSubjectId) {
-                issues.push(issue("character_group_subject_mismatch", `角色组“${String(group.characterName || groupId)}”的 subjectId 无效`, { groupId, characterNodeId, outfitKey: key }));
+            if (String(outfit.role || "character_turnaround") !== sourceOutfit.role) {
+                issues.push(issue("character_group_outfit_role_mismatch", `${name}的图片职责与源角色节点不一致：${key}（${path}）`, { ...detail, path: `${path}.role` }));
+            }
+        }
+        if (requireCompleteCatalog) for (const key of sourceByKey.keys()) {
+            if (!outfitKeys.has(key)) {
+                issues.push(issue("character_group_outfit_missing", `${name}缺少源节点服装：${key}`, { ...context, outfitKey: key, path: `${groupPath}.outfits` }));
             }
         }
     }
-
     return issues;
 }

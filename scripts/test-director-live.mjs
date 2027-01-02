@@ -113,7 +113,7 @@ try {
     assert.equal(stores.tasks.list().some(item => item.kind !== 'director-subagent'), false);
     report.director = { passed: true, model: providers.find(provider => provider.id === task.model)?.name || task.model, workerTurns: resumeRoot ? task.result.artifacts.length : workerTurns, adoptionRevision: task.result.adoption.revision, continuationReceipts: task.result.commands, toolTrace: trace };
 
-    const image = path.join(repo, '.agents/skills/acheng-director/modules/assets/scene-design/external/assets/case-studies/cloud-song-archive-final.png');
+    const image = path.join(repo, '.agents/runtime/acheng-director/modules/assets/scene-design/external/assets/case-studies/cloud-song-archive-final.png');
     const schema = { type: 'object', additionalProperties: false, properties: { peopleCount: { type: 'integer' }, outdoorFeature: { type: 'string' }, lighting: { type: 'string' } }, required: ['peopleCount', 'outdoorFeature', 'lighting'] };
     const imageRequest = { cwd: repo, prompt: '只根据传入图片观察：画面可见人物数量、室外主要自然景象、室内灯光色调。不要猜文件名或读取其他文件。严格返回 peopleCount/outdoorFeature/lighting。', schema, images: [image], onThread: () => {} };
     const apiImage = await worker.structured({ ...imageRequest, model: apiModel.id });

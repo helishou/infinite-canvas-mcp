@@ -70,7 +70,8 @@ test("poster requests return a compact WebP; playback range and missing/corrupt 
     assert.equal(a.status, 200);
     assert.equal(a.headers.get("content-type"), "image/webp");
     const image = Buffer.from(await a.arrayBuffer());
-    assert.equal((await sharp(image).metadata()).width, 384);
+    const poster = await sharp(image).metadata();
+    assert.deepEqual([poster.format, poster.width, poster.height], ["webp", 384, 216]);
     assert.deepEqual(Buffer.from(await (await requestPoster()).arrayBuffer()), image);
     const later = await fetch(base + "/clip?poster=1&at=1000");
     assert.equal(later.status, 200);

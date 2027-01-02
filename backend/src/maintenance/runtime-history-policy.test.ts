@@ -249,3 +249,39 @@ test("schema 低于策略要求时拒绝", (t: TestContext) => {
     db.db.prepare("DELETE FROM schema_migrations WHERE version > 30").run();
     assert.throws(() => evaluateRetention(db.db, baseConfig), /低于策略最低要求/);
 });
+
+test("a locally terminal video still awaiting request evidence cannot be pruned", t => {
+    const db = makeDb(t);
+    makeTask(db, "held-parent", "failed");
+    makeTask(db, "held-child", "cancelled", OLD, { parentTaskId: "held-parent" });
+    makeTask(db, "resolved-video", "failed");
+    db.db.prepare("UPDATE tasks SET kind = 'canvas-video', result_json = ? WHERE id = 'held-child'")
+        .run(JSON.stringify({ engineSubmissionPending: true }));
+    db.db.prepare("UPDATE tasks SET kind = 'canvas-video' WHERE id = 'resolved-video'").run();
+    const report = evaluateRetention(db.db, baseConfig);
+    assert.equal(isProtected(report, "task", "held-parent"), true);
+    assert.ok(report.taskCandidates.find(task => task.id === "held-child")?.reasons.includes("submission-reconciliation-pending"));
+    assert.equal(isProtected(report, "task", "resolved-video"), false);
+});
+
+test("folder capture intents keep original task evidence through pending and captured states",t=>{
+    const db=makeDb(t);
+    for(const id of ["pending","captured","terminal"]){
+        makeTask(db,id,"succeeded");
+        db.reserveFolderCaptureIntent({taskId:id,root:"/fixture",projectId:"project",episodeId:"episode",clipId:id,attemptId:id,scope:"sha",inputHash:"hash"});
+    }
+    db.settleFolderCaptureIntent("captured","captured");
+    db.settleFolderCaptureIntent("terminal","terminal");
+    const report=evaluateRetention(db.db,baseConfig);
+    assert.equal(isProtected(report,"task","pending"),true);
+    assert.equal(isProtected(report,"task","captured"),true);
+    assert.equal(isProtected(report,"task","terminal"),false);
+});
+
+test("unattended production original task receipt remains protected",t=>{
+    const db=makeDb(t);makeTask(db,"production-task","succeeded");
+    db.createFolderProductionRun({planId:"plan",root:"/fixture",scope:"scope",projectId:"project",plan:{fixture:true},targets:[{attemptId:"attempt",state:"pending"}]});
+    assert.equal(db.updateFolderProductionTarget("plan",0,"pending",{state:"completed",taskId:"production-task"}),true);
+    db.finishFolderProductionRun("plan");
+    assert.equal(isProtected(evaluateRetention(db.db,baseConfig),"task","production-task"),true);
+});

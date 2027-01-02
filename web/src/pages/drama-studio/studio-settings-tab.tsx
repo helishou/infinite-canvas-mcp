@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { Music2, Sparkles, Wand2, Rows3, Gauge, Save, Plus, Trash2, Mic2, Film, Eye, Play, Image as ImageIcon, BookOpen, RotateCcw, Check } from "lucide-react";
+import { Sparkles, Wand2, Rows3, Gauge, Save, Film, Eye, Play, Image as ImageIcon, BookOpen, RotateCcw, Check } from "lucide-react";
 
 import {
     modelOptionLabel,
@@ -9,6 +9,7 @@ import {
     encodeChannelModel,
     setModelMaxVideoSeconds,
     setModelPromptMaxChars,
+    isConfiguredModelExact,
     useConfigStore,
     type ReasoningEffort,
 } from "@/stores/use-config-store";
@@ -16,7 +17,7 @@ import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { applyDramaEpisodeGrouping, autoPlanDramaEpisodeGrouping, fetchBackendAssets, patchDramaPlanningMode, previewDramaEpisodeGrouping, fetchBackendDramaEpisodes, fetchEpisodeProduction, editEpisodeProduction, regenerateDramaAssetReference, type DramaEpisodeGroupingPreview } from "@/services/backend-api";
 import { fetchSkillDetail } from "@/services/api/skill-market";
 import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
-import { TOPIC_OPTIONS } from "@basketikun/canvas-agent/drama/topic-options";
+import { StudioWorkDetails } from "./studio-work-details";
 import { ASSET_KIND_SKILL, ASSET_PROMPT_FALLBACK_TEMPLATE, ASSET_PROMPT_VARIABLES, ASSET_SCHEMES, defaultAssetPromptTemplate, defaultSchemeFor, renderAssetPromptWithTemplate, schemeAppliesTo, type AssetSchemeId, type AssetSpecKind } from "@basketikun/canvas-agent/drama/asset-spec";
 import type { DirectorReviewPolicy } from "@basketikun/canvas-agent/drama/production-contract";
 import { DRAMA_VIDEO_ASPECT_RATIOS } from "@basketikun/canvas-agent/drama/video-resolution";
@@ -244,7 +245,9 @@ function TickSlider({ value, labels, tickValues, min, max, onValue, readout, bub
     );
 }
 
-export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset, saving, studioInfo, onRedoRefs, onEpisodesChanged, onPlanningChanged }: {
+export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSave, onReset, saving, studioInfo, onRedoRefs, onEpisodesChanged, onPlanningChanged, formalRules }: {
+    formalRules?: React.ReactNode;
+    editWork?: boolean;
     dramaId: string | null;
     settings: StudioProductionSettings;
     onChange: (next: StudioProductionSettings) => void;
@@ -276,6 +279,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     const replaceConfig = useConfigStore((state) => state.replaceConfig);
     const navigate = useNavigate();
     const folders = useCanvasStore((state) => state.folders);
+    const workFolder = folders.find(folder => folder.id === dramaId);
     const patch = <K extends keyof StudioProductionSettings>(key: K, value: StudioProductionSettings[K]) =>
         onChange({ ...settings, [key]: value });
 
@@ -658,6 +662,10 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     }, [settings.videoModel, registeredPromptMaxChars]);
 
     const commitPromptMaxChars = (raw: string) => {
+        if (!isConfiguredModelExact(useConfigStore.getState().config, settings.videoModel)) {
+            setPromptMaxCharsError("原模型或渠道已不存在，或名称有歧义，请重新选择模型");
+            return;
+        }
         const text = raw.trim();
         if (!text) {
             setPromptMaxCharsDraft("");
@@ -698,6 +706,10 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     const commitMaxVideoSeconds = async (raw: string) => {
         const model = maxVideoSecondsModel;
         if (!model || maxVideoSecondsSaving) return;
+        if (!isConfiguredModelExact(useConfigStore.getState().config, model)) {
+            setMaxVideoSecondsError("原模型或渠道已不存在，或名称有歧义，请重新选择模型");
+            return;
+        }
         const text = raw.trim();
         let seconds: number | undefined;
         if (text) {
@@ -913,7 +925,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         )}
                                     </Section>
 
-                    <Section marker="storyboard-rules" icon={<Rows3 className="size-4" />} title="分镜规则" aside="对之后改编的集生效；已改编的集可在剧本页“重新改编”">
+                    {formalRules ?? <Section marker="storyboard-rules" icon={<Rows3 className="size-4" />} title="分镜规则" aside="对之后改编的集生效；已改编的集可在剧本页“重新改编”">
                                         {/* 影策顺序：单集时长 → 剧情段 → 镜头节奏 → 对白密度 → 表演强度 → 运镜动感 → 转场 → 转场时长 → 摘要。 */}
                                         <Field label="单集时长">
                                             <input type="text" inputMode="text" value={episodeSecondsDraft} placeholder="如 90、5分钟、2:30"
@@ -1071,9 +1083,9 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 {modelLabel}单次最长 {maxVideoSeconds} 秒，剧情段上限按 {maxVideoSeconds} 秒执行。
                                             </p>
                                         ) : null}
-                                    </Section>
+                                    </Section>}
 
-                    <Section marker="text-steps" icon={<Wand2 className="size-4" />} title="文字步骤" shortDesc="每步可单独设置思考意图、文本模型和写作技能；对之后执行的步骤生效。" desc="每步可选文本模型 + 思考等级 + 技能。文字模型优先列出本地 Hermes 引擎，其余模型保留作回退。技能留空则默认用 Acheng 导演对应模块（分集规划→story、资产提取→assets、分镜拆分→shots、视频提示词→model，后两步叠加 continuity 连续性约束）；选中技能后其方法要点会注入改编请求。">
+                    <Section marker="text-steps" icon={<Wand2 className="size-4" />} title="文字步骤" shortDesc="每步可单独设置思考意图、文本模型和写作技能；对之后执行的步骤生效。" desc="每步可选文本模型 + 思考等级 + 技能。文字模型优先列出本地 Hermes 引擎，其余模型保留作回退。技能留空则使用各环节内置导演方法（分集规划→story、资产提取→assets、分镜拆分→shots、视频提示词→model，后两步叠加 continuity 连续性约束）；选中技能后其方法要点会注入改编请求。">
                                         {([
                                             { key: "plan", label: "分集规划", hint: "小说自动分集时把章节组织为连续剧集", modelKey: "planModel" as const, thinkKey: "plan" as const, skillKey: "plan" as const },
                                             { key: "extract", label: "资产提取", hint: "从原文提取角色、道具、场景与全剧画面规则", modelKey: "assetExtractModel" as const, thinkKey: "extract" as const, skillKey: "extract" as const },
@@ -1096,7 +1108,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 </Field>
                                                 { row.skillKey ? (
                                                     <div className="mt-2 flex items-start gap-2">
-                                                        <span className="w-11 shrink-0 pt-0.5 text-[11px] font-semibold text-foreground/55 @xl:w-28" title={`留空默认：acheng/${ { plan: "story", extract: "assets", storyboard: "shots", prompt: "model" }[row.skillKey] }`}>技能</span>
+                                                        <span className="w-11 shrink-0 pt-0.5 text-[11px] font-semibold text-foreground/55 @xl:w-28" title={`留空使用内置技能槽：${ { plan: "story", extract: "assets", storyboard: "shots", prompt: "model" }[row.skillKey] }`}>技能</span>
                                                         <SkillPickerField step={row.skillKey}
                                                             value={settings.textSkills[row.skillKey]}
                                                             onChange={(ref) => patch("textSkills", { ...settings.textSkills, [row.skillKey]: ref })} />
@@ -1393,29 +1405,6 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             className="h-[34px] min-w-0 flex-1 rounded-[12px] border border-foreground/10 bg-card px-3 text-[13px] outline-none focus:border-primary" /></Field>
                                     </Section>
 
-                    <Section marker="voice-library" icon={<Music2 className="size-4" />} title="音色库" desc="影策 voice-profiles：登记音色档案与声音样本 storageKey。这里登记后，在「项目资产 → 角色 → 声音样本」的下拉里即可选中该档案；选中立即真写进对应角色的 character.voice（含 storageKey），随角色开口段发送，不是只存本地的下拉装饰。">
-                                        <p className="text-[10px] leading-relaxed text-muted-foreground">样本需是素材库中真实存在的音频；音色描述会写回该角色的 voice_description。</p>
-                                        <div className="space-y-2">
-                                            {settings.voiceProfiles.map((vp, index) => (
-                                                <div key={vp.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-md border border-border bg-background/40 p-2 @xl:flex @max-xl:[&>input]:h-9">
-                                                    <Mic2 className="size-3.5 shrink-0 text-muted-foreground" />
-                                                    <input value={vp.name} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, name: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="音色名称" className="h-7 min-w-0 @xl:w-32 rounded border border-border bg-background px-2 text-xs outline-none" />
-                                                    <input value={vp.description} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, description: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="音色描述" className="col-span-full h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none" />
-                                                    <input value={vp.sampleRef} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, sampleRef: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="样本 storageKey" className="col-span-full h-7 min-w-0 @xl:w-40 rounded border border-border bg-background px-2 text-[11px] outline-none" />
-                                                    <button type="button" onClick={() => patch("voiceProfiles", settings.voiceProfiles.filter((_, i) => i !== index))}
-                                                        aria-label="移除音色" className="col-start-3 row-start-1 grid place-items-center text-muted-foreground hover:text-rose-500 @max-xl:size-9"><Trash2 className="size-3.5" /></button>
-                                                </div>
-                                            ))}
-                                            <button type="button" onClick={() => patch("voiceProfiles", [...settings.voiceProfiles, { id: `vp-${Date.now()}`, name: "", description: "", sampleRef: "" }])}
-                                                className="flex items-center gap-1.5 rounded-md border border-dashed border-border px-3 py-1.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground">
-                                                <Plus className="size-3.5" /> 添加音色
-                                            </button>
-                                        </div>
-                                    </Section>
-
                     <Section marker="review-policy" icon={<Eye className="size-4" />} title="审阅策略（导演审阅闸门 · reviewPolicy）" desc="production-contract 的 directorReviewPolicySchema：控制导演产物里「共享资产」与「场次」两个审核点是自动通过还是需人工审阅。选择后真写进当前集制作稿 settings.reviewPolicy（set_settings op），不是只读 schema 展示。">
                                         <div className="grid gap-1.5" data-studio-review-policy>
                                             {REVIEW_POLICY_MODES.map((mode) => (
@@ -1456,13 +1445,14 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
 
                 </div>
                 <aside className="space-y-3 lg:sticky lg:top-4">
-                    <Section marker="work" icon={<BookOpen className="size-4" />} title="作品" desc="影策记为“开工时确定”，只读展示当前剧目的真实信息。">
+                    <Section marker="work" icon={<BookOpen className="size-4" />} title="作品" desc="作品资料与新分集的默认设置。">
                                         <dl className="grid grid-cols-[5rem_1fr] gap-x-3 gap-y-1.5 text-xs">
                                             <dt className="text-muted-foreground">画幅</dt><dd className="text-right" title="画幅真值取自「视频 · 画幅」：资产参考图与成片都按同一画幅出片">{settings.videoAspectRatio === "9:16" ? "9:16（竖版）" : "16:9（横版）"}</dd>
-                                            <dt className="text-muted-foreground">视觉风格</dt><dd className="truncate text-right">{artStyle || <span className="text-muted-foreground">剧目规划未设置</span>}</dd>
-                                            <dt className="text-muted-foreground">对白语言</dt><dd className="text-right">{dialogueLanguage || <span className="text-muted-foreground">剧目规划未设置</span>}
-                                                <span className="ml-1 text-[10px] text-muted-foreground/70">（可选：{TOPIC_OPTIONS.language.join(" / ")}）</span></dd>
+                                            <dt className="text-muted-foreground">视觉风格</dt><dd className="truncate text-right">{artStyle || <span className="text-muted-foreground">未设置</span>}</dd>
+                                            <dt className="text-muted-foreground">对白语言</dt><dd className="text-right">{dialogueLanguage || <span className="text-muted-foreground">未设置</span>}
+                                                </dd>
                                         </dl>
+                                        {workFolder && <StudioWorkDetails key={workFolder.id + String(Boolean(editWork))} folder={workFolder} editing={editWork} />}
                                     </Section>
 
                     <Section icon={<Eye className="size-4" />} title="审阅方式" aside="只在关键点打断你" desc="影策 reviewMode：只在关键点打断你。保存后启动流水线时真实下发到服务端闸门（sample=第1集成片后确认 / every=每集视频前审阅 / auto=不打断）。">

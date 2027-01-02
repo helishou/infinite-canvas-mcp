@@ -206,6 +206,24 @@ export class CharacterGroupParseError extends Error {
     }
 }
 
+const H3_REFERENCE_SOURCE = "application/x-infinite-canvas-ref-origin";
+
+export function writeH3ReferenceOrigin(transfer: Pick<DataTransfer, "setData">, origin: {
+    projectId: string; nodeId: string; segmentId: string; bindingId: string;
+}) {
+    transfer.setData(H3_REFERENCE_SOURCE, JSON.stringify(origin));
+}
+
+export function readH3ReferenceOrigin(transfer: Pick<DataTransfer, "getData">, projectId: string, nodeId: string) {
+    try {
+        const origin = JSON.parse(transfer.getData(H3_REFERENCE_SOURCE)) as Record<string, unknown> | null;
+        if (origin?.projectId !== projectId || origin?.nodeId !== nodeId
+            || typeof origin.segmentId !== "string" || !origin.segmentId
+            || typeof origin.bindingId !== "string" || !origin.bindingId) return undefined;
+        return { segmentId: origin.segmentId, bindingId: origin.bindingId };
+    } catch { return undefined; }
+}
+
 export function normalizeDroppedH3Ref(event: React.DragEvent<HTMLElement>): H3Ref | null {
     const encoded = event.dataTransfer.getData("application/x-infinite-canvas-ref");
     const fallback = event.dataTransfer.getData("text/uri-list").split(/\r?\n/).find((line) => line && !line.startsWith("#")) || event.dataTransfer.getData("text/plain");
@@ -225,6 +243,9 @@ export function normalizeDroppedH3Ref(event: React.DragEvent<HTMLElement>): H3Re
         storageKey,
         mimeType: String(value.mimeType || "") || undefined,
         ...(role ? { role } : {}),
+        ...(typeof value.nodeId === "string" && value.nodeId ? { nodeId: value.nodeId } : {}),
+        ...((value.usage === "first_frame" || value.usage === "last_frame" || value.usage === "reference") ? { usage: value.usage } : {}),
+        ...(Array.isArray(value.storyboardSubjectIds) ? { storyboardSubjectIds: value.storyboardSubjectIds.filter((id): id is string => typeof id === "string") } : {}),
         ...(value.subjectId ? { subjectId: String(value.subjectId) } : {}),
         ...(Number.isFinite(Number(value.order)) ? { order: Number(value.order) } : {}),
     };

@@ -3,7 +3,7 @@
 // Fast Refresh 会沿用旧 fiber 的 hook 链，让 CanvasSurface 后续的 useState 拿到错位槽位并抛
 // "Should have a queue"。此指令让本模块更新时强制重挂载所有使用者，而不是就地刷新。
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
-import { previewH3Generation, fetchProductionClipNumbers, fetchProductionReadiness, fetchBackendH3Defaults, saveBackendH3Defaults, resetBackendH3Defaults } from '@/services/backend-api';
+import { fetchSelectedClipOutputs, type SelectedClipOutputState, previewH3Generation, fetchProductionClipNumbers, fetchProductionReadiness, fetchBackendH3Defaults, saveBackendH3Defaults, resetBackendH3Defaults } from '@/services/backend-api';
 import { productionReadinessStore, computeNodeReadinessRollup, type ClipReadinessState } from "@/stores/canvas/production-readiness";
 import { useTranslation } from "react-i18next";
 
@@ -17,7 +17,8 @@ import { fetchComfyModels } from "@/services/api/canvas-agent";
 import { applyBackendCanvasOperations, backendMediaUrl, createBackendGenerationLog, deleteBackendGenerationLogs, fetchBackendGenerationLogs, getBackendUrl, resolveBackendH3Confirmation, startCanvasGeneration, updateBackendGenerationLog } from "@/services/backend-api";
 import { observeCanvasGenerationTask } from "@/services/api/canvas-generation-task";
 import { getBackendTokenShared } from "@/lib/backend-token";
-import { canvasTaskActionPath, canvasTaskPath } from "@basketikun/canvas-agent/generation-api";
+import { canvasH3TaskControl } from "@/services/api/canvas-h3-task-control";
+import { canvasTaskPath } from "@basketikun/canvas-agent/generation-api";
 import { decodeChannelModel, modelOptionLabel, resolveModelWorkflow, resolveModelWorkflowParams, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
 import { createCanvasReferenceService } from "@/lib/canvas/reference-service";
@@ -29,7 +30,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import type { CanvasAssetPickerImage, CanvasGenerationCommand, CanvasGenerationLogs, CanvasMediaPreview, CanvasNodeToolbarItem, CanvasPluginAi, CanvasPluginHost, CanvasReferenceService, CanvasVideoModelField, CanvasVideoModelSchema } from "@/types/canvas-plugin";
 import type { CanvasAgentOp } from "@/lib/canvas/canvas-agent-ops";
 import type { CanvasConnection, CanvasNodeData, ViewportTransform } from "@/types/canvas";
-import { flushCanvasProjectBeforeGeneration, useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { applyBackendCanvasEvent, flushCanvasProjectBeforeGeneration, useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import type { CanvasGraphIndex } from "@/lib/canvas/canvas-graph-index";
 import { createPluginGraphAccess } from "./plugin-graph-access";
 import { requestFormalH3OutputSelection } from "@/lib/canvas/h3-output-restore";
@@ -81,6 +82,35 @@ export function usePluginHost(params: PluginHostParams) {
     const [clipNumbers, setClipNumbers] = useState<Record<string, number>>({});
     const [clipReadiness, setClipReadiness] = useState<Record<string, ClipReadinessState>>({});
     const productionOwners = [...new Set(nodes.filter(node => node.metadata?.productionOwnerId).map(node => String(node.metadata?.productionOwnerId)))].sort().join("|");
+    const revision = useCanvasStore(s => s.backendRevisions[projectId] ?? s.projects.find(p => p.id === projectId)?.revision);
+    const hasOutput = nodes.some(n => !n.metadata?.productionArchiveLabel && Array.isArray(n.metadata?.segments)
+        && n.metadata.segments.some(s => s.resultStorageKey || (Array.isArray(s.results) && s.results.length)));
+    const [outputEvidence, setEvidence] = useState<{ projectId: string; revision: number; states: Record<string, SelectedClipOutputState> }>();
+    useEffect(() => {
+        if (!hasOutput || revision === undefined) return;
+        let latest = 0;
+        const controller = new AbortController();
+        const refresh = async () => {
+            const request = ++latest;
+            try {
+                const result = await fetchSelectedClipOutputs(projectId, controller.signal);
+                if (!controller.signal.aborted && request === latest && result.revision === revision) {
+                    setEvidence({ projectId: result.projectId, revision, states: Object.fromEntries(
+                        result.selectedOutputs.map(row => [JSON.stringify([row.nodeId, row.segmentId]), row.state])) });
+                }
+            } catch { if (!controller.signal.aborted && request === latest) setEvidence(undefined); }
+        };
+        const onSettings = (event: Event) => {
+            const value = (event as CustomEvent).detail;
+            if ((value?.type === "drama-production.updated" && [projectId, ...productionOwners.split("|")].includes(value.entityId))
+                || (value?.type === "settings.updated" && value.entityId === "plugin:minimax-h3:defaults:v1")) { setEvidence(undefined); void refresh(); }
+        };
+        void refresh();
+        window.addEventListener("backend-event", onSettings);
+        window.addEventListener("backend-connected", refresh);
+        return () => { controller.abort(); window.removeEventListener("backend-event", onSettings); window.removeEventListener("backend-connected", refresh); };
+    }, [projectId, hasOutput, revision, productionOwners]);
+    const clipOutputStates = hasOutput && outputEvidence?.projectId === projectId && outputEvidence?.revision === revision ? outputEvidence.states : undefined;
     // 片段目标集合（新增、删除或重投影 Clip）变化时重新拉取编号；不参与清空判断，避免整排卡片先闪 "?"。
     const productionTargets = [...new Set(nodes.flatMap(node => Array.isArray(node.metadata?.segments)
         ? node.metadata.segments.map(segment => String((segment?.productionClipProjection as { targetId?: string } | undefined)?.targetId || "")).filter(Boolean)
@@ -258,22 +288,11 @@ export function usePluginHost(params: PluginHostParams) {
             },
             getCanvasH3Task: async (taskId) => {
                 const response = await fetch(`${getBackendUrl()}${canvasTaskPath(taskId)}?token=${encodeURIComponent(getBackendTokenShared())}`);
-                const data = await response.json() as { task?: import("@/types/canvas-plugin").LocalH3Task; error?: string };
+                const data = await response.json() as { task?: import("@/types/canvas-plugin").LocalH3Task; preview?: import("@/types/canvas-plugin").LocalH3Preview | null; error?: string };
                 if (!response.ok || !data.task) throw new Error(data.error || `读取 H3 运行失败（HTTP ${response.status}）`);
-                return data.task;
+                return { ...data.task, preview: data.preview ?? null };
             },
-            getCanvasH3TaskStatus: async (taskId) => {
-                const response = await fetch(`${getBackendUrl()}${canvasTaskPath(taskId)}/status?token=${encodeURIComponent(getBackendTokenShared())}`);
-                const data = await response.json() as { task?: { status?: string }; error?: string };
-                if (!response.ok || !data.task) throw new Error(data.error || `读取 H3 运行状态失败（HTTP ${response.status}）`);
-                return { status: String(data.task.status || "") };
-            },
-            cancelCanvasH3Task: async (taskId) => {
-                const response = await fetch(`${getBackendUrl()}${canvasTaskActionPath(taskId, "cancel")}?token=${encodeURIComponent(getBackendTokenShared())}`, { method: "POST" });
-                const data = await response.json() as { task?: Pick<import("@/types/canvas-plugin").LocalH3Task, "id" | "status">; error?: string };
-                if (!response.ok || !data.task) throw new Error(data.error || `取消 H3 运行失败（HTTP ${response.status}）`);
-                return data.task;
-            },
+            ...canvasH3TaskControl(projectId),
             restoreH3Output: async (input) => {
                 const project = getProject();
                 if (!project) throw new Error("画布已关闭，无法还原历史输出");
@@ -308,15 +327,19 @@ export function usePluginHost(params: PluginHostParams) {
                 let engineFields: CanvasVideoModelField[] = [];
                 let presetFieldIds: { width?: string; height?: string; seconds?: string } | undefined;
                 try {
-                    let detail = await fetchChannelModelDetail(model);
+                    let detail = await fetchChannelModelDetail(model, true);
                     if (!detail.fields.length && bareModelName && bareModelName !== model) {
-                        detail = await fetchChannelModelDetail(bareModelName);
+                        detail = await fetchChannelModelDetail(bareModelName, true);
                     }
                     if (Array.isArray(detail.fields) && detail.fields.length) {
                         engineFields = detail.fields as CanvasVideoModelField[];
                         presetFieldIds = resolvePresetFieldIds(engineFields, detail.standardParams);
                     }
                 } catch { /* 引擎不可达时按原逻辑降级 */ }
+                // A configured engine alias is the actual submission model.
+                // Do not hold its native fields under an old local workflow key.
+                if (engineFields.length && declaration?.engineModel?.trim()) return { model, kind: "workflow", workflow: declaration.engineModel.trim(), supported: true, fields: engineFields,
+                    defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
                 if (resolved) {
                     const detail = await fetchWorkflowDetail(resolved);
                     return { model, kind: "workflow", workflow: resolved, supported: true, fields: engineFields.length ? engineFields : (detail.config?.fields || []), defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(engineFields.length && presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
@@ -328,7 +351,7 @@ export function usePluginHost(params: PluginHostParams) {
                 }
                 // 引擎模型即使 ai.config 没绑本地工作流，也要暴露引擎里的真实字段；
                 // 只有引擎确实没返回字段时才退回写死的常用参数。
-                if (engineFields.length) return { model, kind: "workflow", workflow: modelName, supported: true, fields: engineFields, defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
+                if (engineFields.length) return { model, kind: "workflow", workflow: declaration?.engineModel?.trim() || modelName, supported: true, fields: engineFields, defaultValues: resolveModelWorkflowParams(effectiveConfig, model, referenceCount), ...(presetFieldIds && Object.keys(presetFieldIds).length ? { presetFieldIds } : {}) };
                 if (channel?.kind !== "comfyui" && declaration?.capability === "video") return {
                     model, kind: "direct", supported: true, fields: [
                         { id: "seconds", name: "时长（秒）", type: "number", default: 6, min: 1, max: 20, step: 1 },
@@ -374,9 +397,11 @@ export function usePluginHost(params: PluginHostParams) {
             openAssetPicker,
             openMediaPreview,
             generationLogs,
-            production: { ...createProductionEditing(projectId, graphAccess.getNode, () => flushCanvasProjectBeforeGeneration(projectId)), clipNumbers, clipReadiness },
+            production: { ...createProductionEditing(projectId, graphAccess.getNode, () => flushCanvasProjectBeforeGeneration(projectId), project => {
+                if (project.id === projectId) applyBackendCanvasEvent({ type: "canvas.updated", entityId: projectId, revision: project.revision, payload: project }, true);
+            }), clipNumbers, clipReadiness, clipOutputStates },
         }),
-        [applyAgentOps, generationLogs, graphAccess, h3Defaults, openAssetPicker, openMediaPreview, pluginAi, projectId, references, setNodes, clipNumbers, clipReadiness],
+        [applyAgentOps, generationLogs, graphAccess, h3Defaults, openAssetPicker, openMediaPreview, pluginAi, projectId, references, setNodes, clipNumbers, clipReadiness, clipOutputStates],
     );
 
     const renderPluginPanel = useCallback(

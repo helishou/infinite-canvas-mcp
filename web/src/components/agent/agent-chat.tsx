@@ -1,6 +1,6 @@
 import { AgentSubagents } from "./agent-subagents";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { motion, useSpring, useTransform } from "motion/react";
+import { ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes } from "@/lib/canvas-theme";
@@ -198,25 +198,15 @@ function isCommandMessage(item: AgentChatItem) {
 export function AgentUsageBar({ usage, theme }: { usage: AgentTokenUsage; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
     const { t } = useTranslation();
     return (
-        <div className="flex items-center justify-center gap-4 px-4 pt-1 text-[11px] tabular-nums" style={{ color: theme.node.muted }}>
-            <span className="opacity-70">{t("agent.chat.latestCall")}</span>
-            <UsageNumber label={t("agent.chat.input")} value={usage.input} color={theme.node.text} />
-            <UsageNumber label={t("agent.chat.cached")} value={usage.cached} color={theme.node.text} />
-            <UsageNumber label={t("agent.chat.output")} value={usage.output} color={theme.node.text} />
-        </div>
-    );
-}
-
-function UsageNumber({ label, value, color }: { label: string; value: number; color: string }) {
-    const spring = useSpring(value, { stiffness: 110, damping: 24, mass: 0.7 });
-    const text = useTransform(spring, (current) => Math.round(current).toLocaleString());
-    useEffect(() => spring.set(value), [spring, value]);
-    return (
-        <span className="inline-flex items-baseline gap-1" aria-label={`${label} ${value.toLocaleString()}`}>
-            <span>{label}</span>
-            <motion.span aria-hidden className="font-medium" style={{ color }}>
-                {text}
-            </motion.span>
-        </span>
+        <details className="group/usage mx-3 shrink-0 text-[11px] tabular-nums" style={{ color: theme.node.muted }}>
+            <summary className="ml-auto w-fit cursor-pointer list-none rounded focus-visible:outline-2 focus-visible:outline-current [&::-webkit-details-marker]:hidden">
+                <span className="inline-flex min-h-6 items-center gap-1 px-1">{t("agent.chat.tokenUsage")}<ChevronDown aria-hidden className="size-3 transition-transform group-open/usage:rotate-180" /></span>
+            </summary>
+            <dl className="m-0 flex flex-wrap justify-end gap-x-3 gap-y-1 pb-1">
+                {(["input", "cached", "output"] as const).map(key => <div key={key} className="flex items-baseline gap-1">
+                    <dt>{t(`agent.chat.${key}`)}</dt><dd className="m-0" style={{ color: theme.node.text }}>{usage[key].toLocaleString()}</dd>
+                </div>)}
+            </dl>
+        </details>
     );
 }

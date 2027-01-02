@@ -3,7 +3,8 @@ import type { H3Ref, H3Segment, H3StoryboardShot } from "../types";
 import { readH3PromptSection, replaceH3PromptSection } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
 import type { H3PromptSection } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
 import { stripDuplicateTransition } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-rules";
-import { orderStoryboardReferencesFirst, remapPictureTags } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
+import { orderStoryboardReferencesFirst } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
+import { isClipStoryboardFrame } from "../../../../../canvas-agent/src/canvas/reference-contract";
 import { sameRef } from "./h3-compatibility";
 import { storyboardShotLabelMarkers } from "./h3-storyboard-markers";
 import { inferReferenceRole, refsForSegment, refsForSubmission, withSegmentRefs } from "./h3-data";
@@ -31,10 +32,15 @@ export function isStoryboardModeEnabled(segment: H3Segment) {
     return segment.storyboardModeEnabled ?? (segment.storyboardShots !== undefined || storyboardRefsForSegment(segment).length > 0);
 }
 
-export function storyboardTrackItems(segment: H3Segment) {
-    const refs = storyboardRefsForSegment(segment);
-    const refsByBindingId = new Map(refs.flatMap((ref) => ref.bindingId ? [[ref.bindingId, ref] as const] : []));
-    const shots: H3StoryboardShot[] = segment.storyboardShots ?? refs.map((ref, index) => ({
+const isTrackFrame = (ref: H3Ref) => ref.enabled !== false && ref.type === "image"
+    && ["storyboard", "keyframe"].includes(inferReferenceRole(ref));
+
+export function storyboardTrackItems(segment: H3Segment, allRefs = refsForSegment(segment)) {
+    const frames = allRefs.filter(isTrackFrame);
+    const refsByBindingId = new Map(frames.flatMap((ref) => ref.bindingId ? [[ref.bindingId, ref] as const] : []));
+    // Only historical storyboard-role refs imply a legacy slot. A Clip keyframe must
+    // have an explicit Shot binding to enter the timed lane, even when it is a first/last frame.
+    const shots: H3StoryboardShot[] = segment.storyboardShots ?? frames.filter(ref => inferReferenceRole(ref) === "storyboard").map((ref, index) => ({
         id: ref.bindingId || `legacy-storyboard-${index}`,
         referenceBindingId: ref.bindingId,
         duration: segment.storyboardDurations?.[ref.bindingId || ""],
@@ -59,6 +65,18 @@ export function storyboardTrackItems(segment: H3Segment) {
         start += duration;
         return item;
     });
+}
+
+/** Clip-wide frame references are editable previews, not timed Shots or new runtime inputs. */
+export function unboundClipFrames(refs: H3Ref[], items: ReturnType<typeof storyboardTrackItems>) {
+    const occupied = new Set(items.flatMap(item => item.referenceBindingId ? [item.referenceBindingId] : []));
+    return refs.filter(ref => ref.enabled !== false && !occupied.has(ref.bindingId || "")
+        && isClipStoryboardFrame({ mediaType: ref.type, role: inferReferenceRole(ref), usage: ref.usage }));
+}
+
+export function clipFrameAnchorLabel(ref: H3Ref) {
+    return ref.usage === "first_frame" ? "Clip 首帧" : ref.usage === "last_frame" ? "Clip 尾帧"
+        : inferReferenceRole(ref) === "storyboard" ? "Clip 分镜参考" : "Clip 关键帧";
 }
 
 function shotsFromItems(items: ReturnType<typeof storyboardTrackItems>): H3StoryboardShot[] {
@@ -134,7 +152,7 @@ export function rebindStoryboardShot(segment: H3Segment, oldBindingId: string | 
 export function dropUnboundStoryboardReferences(segment: H3Segment): H3Segment {
     const shots = segment.storyboardShots;
     if (!shots?.length) return segment;
-    const ids = new Set(storyboardRefsForSegment(segment).flatMap((ref) => ref.bindingId ? [ref.bindingId] : []));
+    const ids = new Set(refsForSegment(segment).filter(isTrackFrame).flatMap((ref) => ref.bindingId ? [ref.bindingId] : []));
     if (!shots.some((shot) => shot.referenceBindingId && !ids.has(shot.referenceBindingId))) return segment;
     return {
         ...segment,
@@ -144,22 +162,27 @@ export function dropUnboundStoryboardReferences(segment: H3Segment): H3Segment {
     };
 }
 
-export function removeStoryboardImageReference(segment: H3Segment, reference: H3Ref) {
-    if (reference.type !== "image" || inferReferenceRole(reference) !== "storyboard") return segment;
+export function removeStoryboardImageReference(segment: H3Segment, reference: H3Ref, shotId?: string) {
+    if (!isTrackFrame(reference) || (inferReferenceRole(reference) !== "storyboard" && !shotId)) return segment;
     const refs = refsForSegment(segment);
-    const target = refs.find((ref) => reference.bindingId ? ref.bindingId === reference.bindingId : sameRef(ref, reference));
-    if (!target) return segment;
-    const storyboardShots = segment.storyboardShots
-        ? segment.storyboardShots.map((shot) => shot.referenceBindingId === target.bindingId
-            ? { id: shot.id, duration: shot.duration }
-            : { ...shot })
-        : storyboardTrackItems(segment).filter((item) => !item.ref || !sameRef(item.ref, target)).map(({ id, ref, duration }) => ({
-            id, duration, ...(ref?.bindingId ? { referenceBindingId: ref.bindingId } : {}),
-        }));
+    // A single archive can fill several independent slots. Select a binding, not every use of its media.
+    const candidates = refs.filter(ref => isTrackFrame(ref) && inferReferenceRole(ref) === inferReferenceRole(reference)
+        && (reference.bindingId ? ref.bindingId === reference.bindingId : sameRef(ref, reference)));
+    if (candidates.length !== 1) return segment;
+    const target = candidates[0];
+    // Materialize legacy, reference-derived slots before clearing the image; the Shot must survive.
+    const shots = segment.storyboardShots ?? shotsFromItems(storyboardTrackItems(segment));
+    if (shotId && !shots.some(shot => shot.id === shotId && shot.referenceBindingId === target.bindingId)) return segment;
+    const storyboardShots = shots.map(shot => (!shotId || shot.id === shotId) && shot.referenceBindingId === target.bindingId
+        ? { id: shot.id, duration: shot.duration ?? segment.storyboardDurations?.[target.bindingId!] }
+        : shot);
+    // When opened from a Shot, another slot may still own the very same binding.
+    if (storyboardShots.some(shot => shot.referenceBindingId === target.bindingId))
+        return { ...segment, storyboardShots };
     const storyboardDurations = { ...(segment.storyboardDurations || {}) };
     if (target.bindingId) delete storyboardDurations[target.bindingId];
-    const updated = withSegmentRefs({ ...segment, storyboardDurations }, refs.filter((ref) => !sameRef(ref, target)));
-    return { ...updated, storyboardModeEnabled: true, storyboardShots };
+    const updated = withSegmentRefs(segment, refs.filter(ref => ref !== target));
+    return { ...updated, storyboardDurations, storyboardModeEnabled: true, storyboardShots };
 }
 
 export function setStoryboardMode(segment: H3Segment, enabled: boolean) {
@@ -223,17 +246,26 @@ export function swapStoryboardReferences(segment: H3Segment, sourceBindingId: st
     return { ...segment, storyboardShots: shotsFromItems(swapped) };
 }
 
-// 给空分镜绑定一张参考图：图片记为 storyboard 职责并补 bindingId，分镜记下 referenceBindingId。
-// 同一素材已在本 Clip 其它参考里时直接改绑复用，不重复添加。
+// Bind an image to the exact Shot. A normal Clip reference or another Shot's
+// binding is not its writable slot, even if the archived bytes are identical.
 export function assignStoryboardShotRef(segment: H3Segment, shotId: string, ref: H3Ref) {
     const items = storyboardTrackItems(segment);
-    if (!items.some((item) => item.id === shotId)) return segment;
+    const target = items.find(item => item.id === shotId);
+    if (!target || ref.type !== "image" || (!ref.url && !ref.storageKey)) return segment;
+    if (target.ref && sameRef(target.ref, ref)) return segment;
     const refs = refsForSegment(segment);
-    const existing = refs.find((item) => item.type === "image" && (ref.bindingId ? item.bindingId === ref.bindingId : item.url === ref.url));
+    const oldId = target.referenceBindingId;
+    const existing = oldId && !items.some(item => item.id !== shotId && item.referenceBindingId === oldId)
+        ? refs.find(item => item.bindingId === oldId && item.role === "storyboard" && !item.groupId) : undefined;
     const bindingId = existing?.bindingId || `binding-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+    // Only copy media identity, not character ownership, a Clip-wide first/last
+    // anchor, or any other purpose attached to the source image.
+    const picture: H3Ref = { type: "image", role: "storyboard", usage: "reference", bindingId,
+        name: ref.name, url: ref.url, storageKey: ref.storageKey, mimeType: ref.mimeType,
+        nodeId: ref.nodeId, storyboardSubjectIds: ref.storyboardSubjectIds };
     const nextRefs = existing
-        ? refs.map((item) => item === existing ? { ...item, role: "storyboard" as const, ...(item.bindingId ? {} : { bindingId }) } : item)
-        : [...refs, { ...ref, type: "image" as const, role: "storyboard" as const, bindingId }];
+        ? refs.map(item => item === existing ? picture : item)
+        : [...refs, picture];
     const storyboardShots = items.map((item) => item.id === shotId
         ? { id: item.id, duration: item.duration, referenceBindingId: bindingId }
         : { id: item.id, duration: item.duration, ...(item.ref?.bindingId ? { referenceBindingId: item.ref.bindingId } : {}) });
@@ -502,40 +534,24 @@ function enqueueStoryboardPromptSync(ctx: CanvasNodeContext, segmentId: string, 
     return operation;
 }
 
-export function syncStoryboardPrompt(ctx: CanvasNodeContext, segment: H3Segment, previous?: H3Segment): Promise<boolean> {
-    if (!segment.id) return Promise.resolve(false);
+// Updating a reference is a data edit, never permission to rewrite the author's
+// text. Standalone canvas Clips use this path too; their prompt is a live text
+// document independent of the segment metadata. Keep timing-only Shot edits.
+export function syncStoryboardPrompt(ctx: CanvasNodeContext, segment: H3Segment, previous: H3Segment): Promise<boolean> {
+    if (!segment.id || segment.productionClipProjection || previous.productionClipProjection) return Promise.resolve(true);
+    const timing = (clip: H3Segment) => JSON.stringify([clip.duration, clip.taskMode || clip.mode,
+        isStoryboardModeEnabled(clip), storyboardTrackItems(clip).map(shot => [shot.id, shot.duration])]);
+    if (timing(previous) === timing(segment)) return Promise.resolve(true);
+    const uses = (clip: H3Segment) => JSON.stringify([
+        refsForSubmission(clip).map(ref => [ref.bindingId, ref.storageKey || ref.url, ref.assetId, ref.nodeId,
+            ref.role, ref.usage, ref.subjectId, ref.pictureBindingId, ref.groupId, ref.outfitId]),
+        (clip.storyboardShots || []).filter(shot => shot.referenceBindingId).map(shot => [shot.id, shot.referenceBindingId]),
+    ]);
+    if (uses(previous) !== uses(segment)) return Promise.resolve(true);
     return enqueueStoryboardPromptSync(ctx, segment.id, () => syncStoryboardPromptNow(ctx, segment, previous));
 }
 
-/** Remap prompt Picture ordinals when a formal storyboard edit changes submission order. */
-export function syncStoryboardPictureOrder(ctx: CanvasNodeContext, previous: H3Segment, updated: H3Segment): Promise<boolean> {
-    if (!updated.id) return Promise.resolve(false);
-    return enqueueStoryboardPromptSync(ctx, updated.id, async () => {
-        const previousPictures = refsForSubmission(previous).filter((ref) => ref.type === "image");
-        const updatedPictures = refsForSubmission(updated).filter((ref) => ref.type === "image");
-        if (previousPictures.length === updatedPictures.length
-            && previousPictures.every((ref, index) => ref.bindingId === updatedPictures[index]?.bindingId)) return true;
-        const target = { nodeId: ctx.node.id, segmentId: updated.id, field: "prompt" as const };
-        try {
-            const document = ctx.textDocument(target);
-            await document.flush();
-            const snapshot = document.getSnapshot();
-            if (!snapshot.ready || snapshot.blocked) return false;
-            const next = remapPictureTags(snapshot.text, previousPictures, updatedPictures,
-                (ref) => ref.bindingId, (ref) => ref.type === "image");
-            if (next === snapshot.text) return true;
-            return await ctx.replaceText(target, document.getDocumentId(), snapshot.text, next);
-        } catch (error) {
-            console.warn("H3 分镜图片顺序同步失败", error);
-            return false;
-        }
-    });
-}
-
-async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segment, previous?: H3Segment): Promise<boolean> {
-    if (!segment.id) return false;
-    // 无 before 的调用来自自动归一化；正式稿只在显式编辑后同步。
-    if (segment.productionClipProjection && !previous) return true;
+async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segment, previous: H3Segment): Promise<boolean> {
     const target = { nodeId: ctx.node.id, segmentId: segment.id, field: "prompt" as const };
     const document = ctx.textDocument(target);
     try {
@@ -543,10 +559,7 @@ async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segmen
         const snapshot = document.getSnapshot();
         if (!snapshot.ready || snapshot.blocked) return false;
         const currentRefs = refsForSubmission(segment);
-        const previousPrompt = previous ? removeLegacyTimelineSection(snapshot.text) : undefined;
-        const prompt = removeLegacyTimelineSection(previous
-            ? remapPictureTags(snapshot.text, refsForSubmission(previous), currentRefs, (ref) => ref.bindingId, (ref) => ref.type === "image")
-            : snapshot.text);
+        const prompt = removeLegacyTimelineSection(snapshot.text);
         const enabled = supportsStoryboardTrack(segment) && isStoryboardModeEnabled(segment) && storyboardTrackItems(segment).length > 0;
         const mode = String(segment.taskMode || segment.mode || "ref2va");
         const section = (mode === "ref2va" ? "detailed_description" : "integrated_multimodal_description") as H3PromptSection;
@@ -555,10 +568,10 @@ async function syncStoryboardPromptNow(ctx: CanvasNodeContext, segment: H3Segmen
         const imageRefs = refs.filter((ref) => ref.type === "image");
         const normalizedSection = normalizeLegacyPictureTokens(sectionText, imageRefs);
         const activeItems = enabled ? storyboardTrackItems(segment) : [];
-        const previousSectionText = previousPrompt ? readH3PromptSection(previousPrompt, section) : normalizedSection;
-        const previousImageRefs = refsForSubmission(previous || segment).filter((ref) => ref.type === "image");
+        const previousSectionText = sectionText;
+        const previousImageRefs = refsForSubmission(previous).filter((ref) => ref.type === "image");
         const normalizedPreviousSection = normalizeLegacyPictureTokens(previousSectionText, previousImageRefs);
-        const syncedSection = syncPromptShots(normalizedSection, segment, activeItems, normalizedPreviousSection, previous || segment);
+        const syncedSection = syncPromptShots(normalizedSection, segment, activeItems, normalizedPreviousSection, previous);
         const next = replaceH3PromptSection(prompt, section, syncedSection, mode);
         if (next === snapshot.text) return true;
         return await ctx.replaceText(target, document.getDocumentId(), snapshot.text, next);

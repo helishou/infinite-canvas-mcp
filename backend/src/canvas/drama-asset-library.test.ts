@@ -1,3 +1,4 @@
+import {resolveExactSharedIdentity} from "../drama/shared-identity.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import fs from "node:fs";
@@ -174,14 +175,14 @@ test("episode canvas can reference a canonical shared asset from another drama",
         assert.deepEqual(referenced.metadata.sharedAssetReference, source);
     } finally { db.close(); }
 });
-test("orphaned shared-asset records auto-purge when unreferenced, stay while referenced, and surface as placeholders until swept", () => {
+test("listing never deletes orphaned shared records, including after the last consumer is unbound", () => {
     const { db, asset } = fixture();
     try {
         db.upsertAssetRecord(asset);
         const orphan = (id: string, sourceProjectId: string, sourceNodeId: string): Asset => ({
             ...asset, id, data: {}, metadata: { sharedAssetSource: { dramaId: "drama", assetId: id, sourceProjectId, sourceNodeId } },
         });
-        // missing-project: source canvas hard-deleted, nobody references it -> auto-purged on read.
+        // Missing source canvas; even an apparently unused pointer can have archived consumers.
         db.upsertAssetRecord(orphan("missing-project", "deleted-project", "deleted-node"));
         // missing-node: built the real way — valid source first, live reference added, then the
         // whole source canvas disappears (the path that leaves dangling consumers behind).
@@ -195,8 +196,8 @@ test("orphaned shared-asset records auto-purge when unreferenced, stay while ref
         try { db.db.prepare("DELETE FROM canvas_projects WHERE id = ?").run(shared.project.id); } finally { db.db.exec("PRAGMA foreign_keys=ON"); }
 
         const listed = db.listAssets();
-        assert.equal(listed.some(item => item.id === "missing-project"), false, "unreferenced orphan is purged automatically");
-        assert.equal(db.getAssetRecord("missing-project"), null);
+        assert.equal(listed.some(item => item.id === "missing-project"), true, "unreferenced orphan remains available for explicit reconciliation");
+        assert.ok(db.getAssetRecord("missing-project"));
         const kept = listed.find(item => item.id === "missing-node")!;
         assert.ok(kept, "referenced orphan survives the sweep");
         assert.equal(kept.metadata.sharedAssetMissing, true);
@@ -205,7 +206,7 @@ test("orphaned shared-asset records auto-purge when unreferenced, stay while ref
         assert.equal(db.getAssetRecord("missing-node")!.metadata.sharedAssetMissing, undefined, "projection does not rewrite the stored record");
 
         db.applyCanvasProjectOperations("b", undefined, [{ type: "delete_node", id: "live-ref" }]);
-        assert.equal(db.listAssets().some(item => item.id === "missing-node"), false, "next read purges once the last reference is gone");
+        assert.equal(db.listAssets().some(item => item.id === "missing-node"), true, "removing the last current consumer does not erase historical records");
         assert.ok(db.getAssetRecord("asset"), "surviving records are untouched");
     } finally { db.close(); }
 });
@@ -406,11 +407,51 @@ test("HTTP and MCP share identity, compact replay receipts, reference reads and 
     const patch = { operationId: "http-update", data: { ...promoted.asset.data, description: "接口更新" }, assetBase: { title: promoted.asset.title, data: promoted.asset.data } };
     assert.equal((await http("PATCH", `/canvas/assets/${asset.id}`, patch)).status, 200);
     assert.equal((await (await http("PATCH", `/canvas/assets/${asset.id}`, patch)).json() as any).replayed, true);
+    const writeEvents = events.since().filter(e=>e.type==="asset.updated").length;
+    const later = { operationId: "http-update-later", tags: ["new-tag"] };
+    assert.equal((await http("PATCH", `/canvas/assets/${asset.id}`, later)).status, 200);
+    const originalReplay = await (await http("PATCH", `/canvas/assets/${asset.id}`, patch)).json() as any;
+    assert.equal(originalReplay.replayed, true);
+    assert.deepEqual(originalReplay.asset.tags,["new-tag"]);
+    assert.equal(events.since().filter(e=>e.type==="asset.updated").length,writeEvents+1,"replay must not publish a second write");
     const snapshot = await (await http("GET", "/canvas/projects/a?view=nodes&nodeIds=%5B%22character%22%5D")).json() as any;
     assert.equal(snapshot.project.nodes[0].metadata.characterDescription, "接口更新");
     assert.ok(events.since().some(e => e.type === "canvas.updated" && e.entityId === "a"));
     await client.connect(new StreamableHTTPClientTransport(new URL(config.url + "/mcp"), { requestInit: { headers: { Authorization: "Bearer shared-library-test" } } }));
     const tools = await client.listTools();
+    const plain = {...asset,id:"plain",dramaId:null,kind:"text",data:{content:"original"},operationId:"plain-create"};
+    const created=await http("POST","/canvas/assets",plain); assert.equal(created.status,201);
+    const mcpPatch={id:"plain",operationId:"plain-patch",patch:{title:"MCP title"}};
+    const patched:any=await client.callTool({name:"assets_patch",arguments:mcpPatch});
+    assert.equal(patched.isError,undefined,JSON.stringify(patched));
+    assert.equal(db.getAsset("plain")!.title,"MCP title");
+    assert.equal((await http("POST","/canvas/assets/folders",{id:"root-folder",name:"A",parentId:null,createdAt:"2026-01-01"})).status,201);
+    const concurrent = {operationId:"plain-concurrent",title:"stale browser title",expectedFields:{title:plain.title}};
+    const conflict=await http("PATCH","/canvas/assets/plain",concurrent);
+    assert.equal(conflict.status,409);assert.equal((await conflict.json() as any).code,"FIELD_CONFLICT");
+    assert.equal((await http("PATCH","/canvas/assets/plain",{operationId:"plain-folder",folderId:"root-folder",expectedFields:{folderId:null}})).status,200);
+    assert.equal(db.getAsset("plain")!.title,"MCP title");
+    assert.equal((await http("POST","/canvas/assets",{...plain,operationId:"duplicate-create",createOnly:true})).status,409);
+    assert.equal((await http("POST","/canvas/assets/folders",{id:"root-folder",name:"B",parentId:null,createdAt:"2026-01-01",expectedName:"A"})).status,201);
+    assert.equal((await http("POST","/canvas/assets/folders",{id:"root-folder",name:"C",parentId:null,createdAt:"2026-01-01",expectedName:"A"})).status,409);
+    assert.equal((await http("POST","/canvas/assets/folders",{id:"child-folder",name:"child",parentId:"root-folder",createdAt:"2026-01-01"})).status,201);
+    assert.equal((await http("POST","/canvas/assets/folders",{id:"grandchild-folder",name:"grandchild",parentId:"child-folder",createdAt:"2026-01-01"})).status,201);
+    assert.equal((await http("DELETE","/canvas/assets/folders/root-folder")).status,200);
+    assert.equal(db.listAssetFolders().find(folder=>folder.id==="grandchild-folder")?.parentId,null);
+    assert.equal(db.listAssetFolders().some(folder=>folder.id==="child-folder"),false);
+    assert.equal(db.getAsset("plain")!.folderId,null);
+    assert.equal(db.getAsset("plain")!.title,"MCP title");
+    const replayedPatch=await (await http("PATCH","/canvas/assets/plain",{operationId:mcpPatch.operationId,...mcpPatch.patch})).json() as any;
+    assert.equal(replayedPatch.replayed,true);
+    assert.equal((await http("PATCH","/canvas/assets/plain",{operationId:mcpPatch.operationId,title:"other"})).status,409);
+    assert.equal((await http("POST","/canvas/assets",plain)).status,201);
+    assert.equal(db.getAsset("plain")!.title,"MCP title","original replay does not overwrite a newer edit");
+    assert.equal((await http("DELETE","/canvas/assets/plain")).status,200);
+    const deletedReplay=await http("POST","/canvas/assets",plain);assert.equal(deletedReplay.status,410);
+    assert.equal(db.getAsset("plain"),null);
+    const receiptResult:any=await client.callTool({name:"assets_get_write_receipt",arguments:{operationId:"plain-create"}});
+    const writeReceipt=JSON.parse(receiptResult.content[0].text);assert.equal(writeReceipt.committed,true);assert.equal(writeReceipt.currentTargetExists,false);
+    assert.equal(writeReceipt.assetId,"plain");
     const schema: any = tools.tools.find(tool => tool.name === "assets_upsert_batch")!.inputSchema;
     assert.ok(schema.properties.items.items.properties.canvasSource);
     const args = { operationId: "mcp-library", items: [{ id: "mcp-text", kind: "text", dramaId: "drama", title: "MCP共享文本", data: { content: "大正文".repeat(5000) } }] };
@@ -505,6 +546,12 @@ test("共享画布 production 为空时登记正式实体自动初始化且重�
         const repeated = await canvasService.edit(sharedId, { operationId: "register-fenglingxiao-shared-2", expectedRevision: current.revision, ops: [operation] });
         assert.equal((repeated.draft.director!.source.asset_plan as any[]).filter((p: any) => p.id === newAsset.id).length, 1, "重复登记不建第二份 asset_plan");
         assert.equal((db.getCanvasProject(sharedId)!.nodes as any[]).filter((n: any) => n.id === source.sourceNodeId).length, 1, "canonical 仍只有一份");
+        const physical=(db.getCanvasProject(sharedId)!.nodes as any[]).filter(n=>n.type==="character");
+        assert.deepEqual(physical.map(n=>n.id),[source.sourceNodeId],"formal layout keeps original card as the only physical source");
+        assert.deepEqual(db.listSharedAssetRecordsForProject(sharedId).map(a=>a.id),[newAsset.id],"no hash shadow directory");
+        assert.equal(physical[0].metadata.productionEntity.entityId,"CHAR_MANUAL_FENG2");
+        const byEntity=resolveExactSharedIdentity(db,{consumerOwner:{kind:"canvas",id:sharedId},kind:"character",entityRef:{kind:"character",id:"CHAR_MANUAL_FENG2"},assetId:newAsset.id});
+        assert.equal(byEntity.status,"resolved"); if(byEntity.status==="resolved")assert.deepEqual(byEntity.canonical,source);
         assert.equal(episodeService.get("episode-a").archivedAt, archived.archivedAt, "第1集归档不变");
     } finally { db.close(); }
 });
@@ -639,4 +686,45 @@ test("adding an empty gallery ignores stale previews; legacy and promoted image-
         assert.equal(cleared.storageKey, undefined);
         assert.equal(promoted.characterImages[0].storageKey, preview.storageKey);
     } finally { db.close(); }
+});
+
+test("ordinary writes are atomic and replay never moves an asset back into its former shared owner", () => {
+    const {db,asset}=fixture();
+    try {
+        const ordinary={...asset,id:"ordinary",dramaId:null,kind:"text",data:{content:"A"}};
+        db.db.exec("CREATE TEMP TRIGGER refuse_library_receipt BEFORE INSERT ON shared_library_receipts BEGIN SELECT RAISE(ABORT,'receipt fail'); END");
+        assert.throws(()=>db.upsertAsset(ordinary,{operationId:"original"}),/receipt fail/);
+        assert.equal(db.getAsset(ordinary.id),null);
+        db.db.exec("DROP TRIGGER refuse_library_receipt");
+        db.upsertAsset(ordinary,{operationId:"original"});
+        const shared={...ordinary,dramaId:"drama",data:{content:"B"}};
+        const promoted=db.upsertAsset(shared,{operationId:"promote"});
+        assert.ok(sourceOf(promoted));
+        assert.equal(db.upsertAsset(ordinary,{operationId:"original"}).dramaId,"drama");
+        const move={...promoted,dramaId:null};
+        const relocated=db.upsertAsset(move,{operationId:"relocate"});
+        assert.equal(relocated.dramaId,null);
+        assert.equal(db.upsertAsset(shared,{operationId:"promote"}).dramaId,null);
+        assert.equal(db.upsertAsset(move,{operationId:"relocate"}).dramaId,null);
+        assert.equal(db.db.prepare("SELECT count(*) n FROM shared_library_receipts WHERE operation_id IN ('original','promote','relocate')").get()!.n,3);
+        db.deleteAsset(ordinary.id);
+        assert.throws(()=>db.upsertAsset(ordinary,{operationId:"original"}),/原素材写入已提交/);
+        assert.equal(db.getAsset(ordinary.id),null);
+    }finally{db.close();}
+});
+
+test("asset deletion checks the target's current task, not an unrelated task or stale card status", () => {
+    const {db} = fixture();
+    try {
+        for (const kind of ["scene", "prop"]) db.applyCanvasProjectOperations("a", undefined, [
+            {type:"add_node",id:"target-"+kind,nodeType:kind,title:kind,metadata:{status:"loading"}},
+        ]);
+        const task = db.createTask("active-asset", "canvas-image", {projectId:"a",nodeId:"target-scene"}, {});
+        assert.throws(()=>db.applyCanvasProjectOperations("a",undefined,[{type:"delete_node",id:"target-scene"}]), /仍有生成任务/);
+        db.applyCanvasProjectOperations("a",undefined,[{type:"delete_node",id:"target-prop"}]);
+        assert.equal((db.getCanvasProject("a")!.nodes as any[]).some(n=>n.id==="target-prop"),false);
+        db.updateTask(task.id,{status:"cancelled"});
+        db.applyCanvasProjectOperations("a",undefined,[{type:"delete_node",id:"target-scene"}]);
+        assert.equal((db.getCanvasProject("a")!.nodes as any[]).some(n=>n.id==="target-scene"),false);
+    } finally {db.close();}
 });

@@ -8,8 +8,10 @@ import {
     applyBackendCanvasOperations,
     createBackendDramaEpisode,
     ensureSharedAssetCanvas,
+    patchDramaPlanningSource,
     startCanvasGeneration,
     upsertBackendCanvasFolder,
+    type DramaSourceFormat,
 } from "@/services/backend-api";
 import { uploadImage, type UploadedImage } from "@/services/image-storage";
 import { useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
@@ -35,11 +37,15 @@ export type DramaCreationSession = {
     mode: NewDramaStyleMode;
     prompt: string;
     plan: DramaProductionPlan;
+    folderSaved?: boolean;
+    sourceImported?: boolean;
+    sourceFormat?: DramaSourceFormat;
 };
 
 export type CreateDramaProjectInput = {
     name: string;
     plan: DramaProductionPlan;
+    sourceFormat?: DramaSourceFormat;
     styleMode: NewDramaStyleMode;
     styleImageFile?: File;
     stylePrompt: string;
@@ -64,7 +70,7 @@ export type CreateDramaProjectInput = {
 
 export type CreateDramaProjectResult = { folderId: string; destination: string };
 
-/** 建剧并返回要落的地址；有原文落到「原剧本」页签，勾了交导演落到规划页。 */
+/** 建剧并返回要落的地址；创建后直接进入新版制作台。 */
 export async function createDramaProject(input: CreateDramaProjectInput): Promise<CreateDramaProjectResult> {
     const { name, plan, styleMode, styleImageFile, stylePrompt, autoEpisodes, handoff, search = "", t, message } = input;
     const sessionRef = input.session ?? {};
@@ -76,18 +82,28 @@ export async function createDramaProject(input: CreateDramaProjectInput): Promis
             ...plan,
             ...(imageNodeId ? { styleAnchorNodeId: imageNodeId } : {}),
         } as DramaProductionPlan;
-        const folderId = useCanvasStore.getState().createFolder(name, true, creationPlan);
-        session = { folderId, image: uploaded, imageNodeId, operationId: nanoid(), taskKey: nanoid(), mode: styleMode, prompt: stylePrompt.trim(), plan: creationPlan };
+        const folderId = useCanvasStore.getState().createFolder(name, true, { ...creationPlan, sourceScript: "" }, { sync: false });
+        session = { folderId, image: uploaded, imageNodeId, operationId: nanoid(), taskKey: nanoid(), mode: styleMode, prompt: stylePrompt.trim(), plan: creationPlan, sourceFormat: input.sourceFormat };
         sessionRef.current = session;
     }
 
     const folder = useCanvasStore.getState().folders.find(item => item.id === session!.folderId);
     if (!folder) throw new Error("新剧目已创建，但读取不到本地剧目信息");
-    const saved = await upsertBackendCanvasFolder(folder as unknown as Record<string, unknown>);
-    if (saved.folder) {
-        useCanvasStore.setState(state => ({
-            folders: state.folders.map(item => item.id === session!.folderId ? saved.folder as unknown as CanvasFolder : item),
-        }));
+    if (!session.folderSaved) {
+        const saved = await upsertBackendCanvasFolder(folder as unknown as Record<string, unknown>);
+        if (saved.folder) {
+            useCanvasStore.setState(state => ({
+                folders: state.folders.map(item => item.id === session!.folderId ? saved.folder as unknown as CanvasFolder : item),
+            }));
+        }
+        session.folderSaved = true;
+    }
+
+    const split = splitSourceIntoEpisodes(session.plan.sourceScript || "", session.plan.sourceSplit);
+    if (!session.sourceImported && split.groups.length) {
+        const imported = await patchDramaPlanningSource(session.folderId, session.plan.sourceScript, undefined, session.sourceFormat);
+        if (!imported.chapters) throw new Error("原文没有保存为可用章节，请检查原文和拆集设置");
+        session.sourceImported = true;
     }
 
     // 共享资产画布是新制作台资产库的真值容器：无论有没有风格图都必须建（styleMode=none 也要），
@@ -106,8 +122,7 @@ export async function createDramaProject(input: CreateDramaProjectInput): Promis
 
     const episodeCount = autoEpisodes ? Number(session.plan.topic?.episodes || 0) : 0;
     // 原文拆集不在建剧时做：原文与分集口径只进规划契约，建集统一在
-    // 「剧目规划 · 原剧本」点「批量建集」，用的是同一份拆章结果，不做第二套。
-    const split = splitSourceIntoEpisodes(session.plan.sourceScript || "", session.plan.sourceSplit);
+    // 新版制作台点「按原文批量建集」，用的是同一份拆章结果，不做第二套。
     if (!split.groups.length) {
         for (let number = 1; number <= episodeCount; number += 1) {
             try {
@@ -135,19 +150,8 @@ export async function createDramaProject(input: CreateDramaProjectInput): Promis
         }
     }
 
-    // 新建页就在新制作台下，创建完直接进新制作台；有原文时落到「原剧本」页签，
-    // 勾了交导演落到规划页——与旧弹窗在制作台内创建后的落点一致。
     const query = new URLSearchParams(search);
+    for (const key of ["episodeId", "new", "workspace", "seriesView", "seriesTab", "studioTab", "studioSection", "target", "nodeId", "segmentId", "workId", "runId"]) query.delete(key);
     query.set("dramaId", session.folderId);
-    query.delete("episodeId");
-    query.delete("new");
-    if (split.groups.length) {
-        query.set("workspace", "series");
-        query.set("seriesView", "planning");
-        query.set("seriesTab", "source");
-    } else if (handoff) {
-        query.set("workspace", "series");
-        query.set("seriesView", "planning");
-    }
-    return { folderId: session.folderId, destination: `/drama-studio?${query.toString()}` };
+    return { folderId: session.folderId, destination: `/drama-studio?${query}` };
 }

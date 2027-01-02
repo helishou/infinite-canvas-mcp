@@ -41,6 +41,7 @@ export type RetentionReason =
     | "referenced-by-preparation"
     | "referenced-by-history-batch"
     | "has-active-family-member"
+    | "submission-reconciliation-pending"
     | "unknown-status"
     | "invalid-time"
     | "unparseable-json"
@@ -277,11 +278,48 @@ export function evaluateRetention(db: DatabaseSync, config: HistoryPolicyConfig)
         addReason(id, "unparseable-json");
     }
 
+    // A locally stopped task is not safe to prune while its remote request
+    // remains unresolved. Its identity also guards against a duplicate POST.
+    if (rawTasks.some(row => row.kind === "canvas-video" || row.kind === "canvas-h3-run")) {
+        for (const row of db.prepare(`SELECT id FROM tasks
+            WHERE kind IN ('canvas-video','canvas-h3-run') AND json_valid(result_json)
+            AND (json_extract(result_json, '$.engineSubmissionPending') = 1
+              OR json_type(result_json, '$.submissionReviewChildTaskId') = 'text')`).all() as Array<{ id: string }>) {
+            protectedTasks.add(row.id);
+            addReason(row.id, "submission-reconciliation-pending");
+        }
+    }
+
     // 4a. production_task_bindings（所有状态）
     if (tableExists(db, "production_task_bindings")) {
         for (const row of db.prepare("SELECT task_id FROM production_task_bindings").all() as Array<{ task_id: string }>) {
             protectedTasks.add(row.task_id);
             addReason(row.task_id, "has-production-binding");
+        }
+    }
+
+    // Durable cross-episode receipts authorize exact original generation evidence.
+    // Keep the original child and log even after its original Clip/node is moved.
+    if (tableExists(db, "clip_media_inheritances")) {
+        for (const row of db.prepare("SELECT source_task_id,generation_log_id FROM clip_media_inheritances").all() as Array<{source_task_id:string;generation_log_id:string}>) {
+            if (taskIds.has(row.source_task_id)) { protectedTasks.add(row.source_task_id); addReason(row.source_task_id,"referenced-by-production-record"); }
+            if (logIds.has(row.generation_log_id)) { protectedLogs.add(row.generation_log_id); addReason(row.generation_log_id,"referenced-by-production-record"); }
+        }
+    }
+
+    // Folder capture receipts depend on original archived task evidence.
+    // Preserve pending/blocked captures and provenance for completed takes.
+    if (tableExists(db, "folder_capture_intents")) {
+        for (const row of db.prepare("SELECT task_id FROM folder_capture_intents WHERE state!='terminal'").all() as Array<{task_id:string}>) {
+            if(taskIds.has(row.task_id)){protectedTasks.add(row.task_id);addReason(row.task_id,"referenced-by-production-record");}
+        }
+    }
+
+    // Durable unattended plans retain the exact original task even if a
+    // capture is blocked or a user cancels the remaining targets.
+    if (tableExists(db, "folder_production_targets")) {
+        for (const row of db.prepare("SELECT task_id FROM folder_production_targets WHERE task_id IS NOT NULL").all() as Array<{task_id:string}>) {
+            if(taskIds.has(row.task_id)){protectedTasks.add(row.task_id);addReason(row.task_id,"referenced-by-production-record");}
         }
     }
 

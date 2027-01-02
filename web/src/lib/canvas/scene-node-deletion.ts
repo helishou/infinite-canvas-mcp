@@ -25,3 +25,8 @@ export function isEmptySceneBoundH3Node(node: CanvasNodeData | undefined | null,
 export function isProtectedSceneBoundH3Node(node: CanvasNodeData | undefined | null, connections: readonly CanvasConnection[]): boolean {
     return isSceneBoundH3Node(node) && !isEmptySceneBoundH3Node(node, connections);
 }
+
+/** Both scene-bound H3 and explicitly preserved historical shared nodes are protected. */
+export function isProtectedCanvasNode(node: CanvasNodeData | undefined | null, connections: readonly CanvasConnection[]): boolean {
+    return Boolean(node?.metadata?.sharedAssetHistoricalAlias) || isProtectedSceneBoundH3Node(node, connections);
+}

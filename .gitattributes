@@ -1,2 +1,7 @@
 # Model weights must remain byte-for-byte binary assets.
 *.onnx binary
+
+# Preserve the pinned licensed validator dependency bytes across Windows checkouts.
+canvas-agent/native-validator/vendor/continuity_v2.py -text
+canvas-agent/native-validator/vendor/LICENSE -text
+canvas-agent/native-validator/vendor/NOTICE -text

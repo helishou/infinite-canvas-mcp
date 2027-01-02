@@ -1,4 +1,4 @@
-import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { validateH3SixSectionPrompt, validH3Condensation } from "@basketikun/canvas-agent/drama/segment-writer";
 
 /**
  * 段提示词写回画布的 patch 构造与阶段错误（手动保存与 LLM 撰写共用同一条链）。
@@ -44,7 +44,7 @@ export type SegmentPromptWrite = { promptWriteTaskId: string; sourceHash: string
 
 /** A failed, incomplete or longer optional condensation does not replace the validated draft. */
 export function selectCondensedSegmentPrompt(original: string, candidate: string): string {
-    return Array.from(candidate).length < Array.from(original).length && validateH3SixSectionPrompt(candidate).ok
+    return Array.from(candidate).length < Array.from(original).length && validH3Condensation(original, candidate)
         ? candidate : original;
 }
 
@@ -76,9 +76,19 @@ export function segmentPromptFailureLabel(error: unknown): string {
  * 写回失败时正文的留存策略：能拿到正文就返回 {segmentId, promptText} 供「重试写回」，
  * 拿不到（手动保存失败由编辑框保留原文）返回 null。重试写回不重新调用模型。
  */
-export function segmentPromptWritebackRetry<T extends { segmentId: string; promptText: string }>(error: unknown, fallback?: T): (T & { write?: SegmentPromptWrite }) | null {
+export function segmentPromptWritebackRetry(error: unknown, segmentId: string): { segmentId: string; promptText: string; write?: SegmentPromptWrite } | null {
     if (isSegmentPromptWritebackError(error) && error.promptText.trim()) {
-        return { ...fallback, segmentId: fallback?.segmentId || "", promptText: error.promptText } as T;
+        return { segmentId, promptText: error.promptText, ...(error.write ? { write: error.write } : {}) };
     }
     return null;
+}
+
+
+/** A revision can advance for unrelated work. Only reject when the actual edited text changed;
+ * the subsequent strict canvas operation guards the window between this comparison and commit. */
+export class StudioPromptConflict extends Error {
+    constructor(readonly current: string) { super("本段提示词已被修改，编辑框中的内容尚未保存"); }
+}
+export function assertStudioPromptBaseline(baseline: string | undefined, current: string) {
+    if (baseline === undefined || baseline !== current) throw new StudioPromptConflict(current);
 }

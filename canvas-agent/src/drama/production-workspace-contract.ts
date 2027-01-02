@@ -1,3 +1,4 @@
+import { productionOwnerPath, PRODUCTION_EDIT_SUFFIX, PRODUCTION_PUBLISH_SUFFIX, PRODUCTION_RESTORE_SUFFIX } from "./production-owner.js";
 import { z } from "zod";
 import { productionReadSchema, productionReadQuery } from "./production-read.js";
 const id = z.string().trim().min(1);
@@ -53,8 +54,8 @@ export const productionWorkspaceToolNames = Object.keys(productionWorkspaceSchem
 const productionWorkspaceDescriptionsAll = {
     production_hash_source: "仅在首次或明确整稿替换、准备提交新的完整 source 对象时计算 canonical sourceHash；同一候选对象复用已算哈希。读取已保存源稿使用返回的 sourceHash；局部修改用 production_edit 的源字段与对应版本台账条目操作，新合同用 edit_director_continuity，由 Backend 重算，不回读整稿逐次哈希。只读，不保存、发布或生成。",
     production_start_shared_review: "启动当前就绪共同资产或完整共同基础的自动审核；沿用生产代理池，不提交图片或视频，不自动重生成。",
-    production_get_scene_work: "默认读取场次工作状态、审核输入哈希和媒体计数摘要；传 view='full' 才内联场次源稿与媒体清单。只读，不启动代理、编译或生成。",
-    production_start_scene_work: "先用 production_list_scenes 读取场次目录，sceneIds 必须使用其返回的场次实例 id；environmentId/scene_registry id 不是 sceneId。启动选定正式场次的隔离代理制作；generateMedia 显式授权这些场次的媒体生成，false 只制作源稿。默认三代理与三编译任务并行。",
+    production_get_scene_work: "默认读取场次工作状态、审核输入哈希和媒体计数摘要；传 view='full' 才内联场次源稿与媒体清单。只读，不启动代理或生成。",
+    production_start_scene_work: "先用 production_list_scenes 读取场次目录，sceneIds 必须使用其返回的场次实例 id；environmentId/scene_registry id 不是 sceneId。启动选定正式场次的隔离代理制作；generateMedia 显式授权这些场次的媒体生成，false 只制作源稿。默认三代理并行；旧编译阶段已归档，不再派发编译任务。",
     production_resume_scene_work: "核对原工作版本后恢复场次制作；不会重复提交已有媒体任务或自动重做失败目标。",
     production_pause_scene_work: "在当前工作边界暂停场次制作；先用 production_get_scene_work 核对 workId 和状态。暂停不取消已经提交的媒体任务。",
     production_review_scene_work: "审核共同基础或指定场次；inputHash 绑定实际输入，证据与真实媒体由 Backend 核对后保存。",
@@ -84,11 +85,11 @@ export function productionWorkspaceRequest(name: string, raw: unknown) {
     if (name === "production_list_scenes") return { method: "GET" as const, path: `/dramas/${encodeURIComponent(input.dramaId)}/scenes?${new URLSearchParams({ ...(input.episodeId ? { episodeId: input.episodeId } : {}), ...(input.includeOrphaned ? { includeOrphaned: "true" } : {}), page: String(input.page), pageSize: String(input.pageSize) })}` };
     if (name === "production_get_scene") return { method: "GET" as const, path: `/drama/scenes/${encodeURIComponent(input.sceneId)}` };
     if (name === "production_sync_scenes") {
-        const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production` : `/drama/episodes/${encodeURIComponent(input.id)}/production`;
+        const base = productionOwnerPath({ kind: input.kind, id: input.id });
         return { method: "POST" as const, path: `${base}/sync-scenes`, body: { expectedRevision: input.expectedRevision, operationId: input.operationId } };
     }
     if (["production_get_continuity", "production_check_continuity"].includes(name)) {
-        const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production` : input.kind === "scene" ? `/drama/scenes/${encodeURIComponent(input.id)}/production` : `/drama/episodes/${encodeURIComponent(input.id)}/production`;
+        const base = productionOwnerPath({ kind: input.kind, id: input.id });
         if (name === "production_get_continuity") {
             const { kind: _kind, id: _id, ...query } = input;
             return { method: "GET" as const, path: `${base}/continuity?${new URLSearchParams(Object.fromEntries(Object.entries(query).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])))}` };
@@ -96,23 +97,21 @@ export function productionWorkspaceRequest(name: string, raw: unknown) {
         const { kind: _kind, id: _id, ...body } = input;
         return { method: "POST" as const, path: `${base}/continuity/check`, body };
     }
-    const sceneProductionBase = `/drama/scenes/${encodeURIComponent(input.sceneId)}/production`;
+    const sceneProductionBase = input.sceneId ? productionOwnerPath({ kind: "scene", id: input.sceneId }) : "";
     if (name === "production_get_scene_production") return { method: "GET" as const, path: `${sceneProductionBase}${productionReadQuery(input)}` };
-    if (name === "production_edit_scene_production") { const { sceneId: _sceneId, ...body } = input; return { method: "POST" as const, path: `${sceneProductionBase}/ops`, body }; }
-    if (name === "production_publish_scene_production") { const { sceneId: _sceneId, ...body } = input; return { method: "POST" as const, path: `${sceneProductionBase}/publish`, body }; }
+    if (name === "production_edit_scene_production") { const { sceneId: _sceneId, ...body } = input; return { method: "POST" as const, path: sceneProductionBase + PRODUCTION_EDIT_SUFFIX, body }; }
+    if (name === "production_publish_scene_production") { const { sceneId: _sceneId, ...body } = input; return { method: "POST" as const, path: sceneProductionBase + PRODUCTION_PUBLISH_SUFFIX, body }; }
     if (name === "production_get_scene_readiness") return { method: "GET" as const, path: `${sceneProductionBase}/readiness${input.source ? `?source=${input.source}` : ""}` };
     if (name === "production_list_scene_versions") return { method: "GET" as const, path: `${sceneProductionBase}/versions` };
     if (name === "production_get_scene_version") return { method: "GET" as const, path: `${sceneProductionBase}/versions/${input.version}${productionReadQuery(input)}` };
-    if (name === "production_restore_scene_production") { const { sceneId: _sceneId, ...body } = input; return { method: "POST" as const, path: `${sceneProductionBase}/restore`, body }; }
+    if (name === "production_restore_scene_production") { const { sceneId: _sceneId, ...body } = input; return { method: "POST" as const, path: sceneProductionBase + PRODUCTION_RESTORE_SUFFIX, body }; }
     if (name === "production_ensure_canvas") {
         if (input.kind === "scene") return { method: "POST" as const, path: `/drama/scenes/${encodeURIComponent(input.id)}/canvas/ensure`, body: {} };
         return { method: "POST" as const, path: input.kind === "episode" ? `/drama/episodes/${encodeURIComponent(input.id)}/canvas/ensure` : `/drama/projects/${encodeURIComponent(input.id)}/asset-canvas/ensure`, body: {} };
     }
     const { kind, id: ownerId, ...body } = input;
     // Scene production routes keep reads and edits under the scene owner namespace; media generation remains blocked until its runner is integrated.
-    const base = kind === "canvas" ? `/canvas/projects/${encodeURIComponent(ownerId)}/production`
-        : kind === "scene" ? `/drama/scenes/${encodeURIComponent(ownerId)}/production`
-        : `/drama/episodes/${encodeURIComponent(ownerId)}/production`;
+    const base = productionOwnerPath({ kind, id: ownerId });
     if (name === "production_start_shared_review") return { method: "POST" as const, path: `${base}/scene-work/shared-review`, body };
     if (name === "production_get_scene_work") return { method: "GET" as const, path: `${base}/scene-work?view=${input.view}` };
     if (name.startsWith("production_") && name.endsWith("scene_work")) {

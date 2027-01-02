@@ -3,7 +3,7 @@ name: Tests
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, dot/canvas-next]
 
 permissions:
   contents: read
@@ -13,10 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Main-repo checks consume the pinned public compiler, not the private,
-      # separately deployed ComfyUI engine. Keep private credentials out of PR jobs.
-      - name: Fetch pinned Acheng test source
-        run: git submodule update --init --depth=1 -- .agents/skills/acheng-director
       - uses: pnpm/action-setup@v4
         with:
           run_install: false
@@ -33,13 +29,13 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: pnpm --filter @basketikun/canvas-agent run build
-      - name: Build pinned Acheng test runtime
-        run: pnpm run acheng:vendor
       - run: pnpm --filter @basketikun/media-engine run build
       - name: Test Media Engine
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/media-engine run test
       - run: pnpm --filter infinite-canvas run typecheck
-      - run: pnpm --filter @helishou/infinite-canvas-backend run build
+      - name: Build Backend
+        id: backend_build
+        run: pnpm --filter @helishou/infinite-canvas-backend run build
       - name: Build Web
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run build
       - run: pnpm --filter canvas-plugin-minimax-h3 run typecheck
@@ -50,11 +46,23 @@ jobs:
       - name: Verify Studio previews and canvas drag release
         working-directory: web
         run: |
+          node tests/folder-project-browser.mjs
+          node tests/folder-project-browser.mjs --dark
+          node tests/folder-project-review-stream.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs ../scripts/test-folder-canvas-browser.mts
           node tests/studio-refresh.mjs --covers
+          node tests/studio-refresh.mjs --covers --dark
           node tests/studio-refresh.mjs --final-covers
           node tests/studio-refresh.mjs --final-covers --dark
+          node tests/studio-refresh.mjs --final
+          node ../scripts/test-jianying-delivery-browser.mjs
+          node ../scripts/test-studio-quality-review-browser.mjs
+          node tests/studio-dialogue-playback.mjs
+          node tests/canvas-historical-shared-node.mjs
           node tests/studio-refresh.mjs --settings
           node tests/studio-refresh.mjs --settings --dark
+          node tests/studio-refresh.mjs --voice
+          node tests/studio-refresh.mjs --voice --dark
           node tests/studio-refresh.mjs --script-perf
           node tests/canvas-minimap-performance.mjs
           CANVAS_TEST_VITE_CACHE="$RUNNER_TEMP/canvas-workbench-back-vite" node tests/workbench-back.mjs
@@ -62,14 +70,27 @@ jobs:
           node tests/studio-inbox-recovery.mjs
           node tests/studio-inbox-retry.mjs
           node tests/director-studio-navigation.mjs
+          node tests/agent-panel-activity.mjs
+          node tests/agent-skill-demand-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-scene-dispatch.mjs
+          node tests/studio-scene-reference.mjs
           node tests/continuity-workbench-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/continuity-sqlite-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-shot-references.mjs
           node tests/studio-owner-cache.mjs
           node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs
+          node tests/studio-episode-review.mjs
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs --real-route --sqlite
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-script-asset-extraction.mjs --real-route --adoption
+          STUDIO_PRODUCTION_DIST=dist node tests/studio-import-source-browser.mjs --real-route
           node tests/studio-exact-cancel.mjs
+          node tests/studio-queue-stop.mjs
+          node tests/studio-status-summary.mjs --real-route
+          node tests/studio-refresh.mjs --scheduler-summary
+          node tests/studio-refresh.mjs --scheduler-summary --dark
+          node tests/studio-command-header.mjs
           node tests/web-entrypoints.mjs
           node tests/canvas-task-result-query.mjs
           node tests/canvas-drag-release.mjs
@@ -77,14 +98,26 @@ jobs:
           node tests/canvas-touch.mjs --h3 --desktop
           node tests/h3-playback.mjs
           node tests/studio-refresh.mjs --segment-models
+          node tests/studio-refresh.mjs --batch-generation
+          node tests/studio-progress.mjs
           node tests/studio-clip-boundary.mjs
           node tests/h3-quality-presets-check.mjs
           node tests/h3-storyboard-boundary.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs --surface=standalone
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-quality-workbench-check.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-tela-live-preview.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-video-live-state.mjs --production
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-draft-mode-check.mjs
+      - name: Verify folder Studio title, saved model and cross-shot dialogue
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        working-directory: web
+        run: node tests/folder-project-browser.mjs --speech
+      - name: Verify file Studio original Canvas refinement switch and adoption
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: STUDIO_REFINEMENT_ONLY=1 node --import ./backend/node_modules/tsx/dist/loader.mjs scripts/test-folder-canvas-browser.mts
       - name: Test Backend
+        if: ${{ !cancelled() && steps.backend_build.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent
         if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
@@ -98,8 +131,60 @@ jobs:
         run: node scripts/run-canvas-browser-tests.mjs usability
       - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs new-drama
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: browser-test-evidence
           path: artifacts/browser-tests
+
+  folder-windows:
+    name: Folder project (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Configure isolated test directories
+        shell: pwsh
+        run: |
+          "INFINITE_CANVAS_DATA_DIR=$env:RUNNER_TEMP\folder-unit-data" >> $env:GITHUB_ENV
+          "INFINITE_CANVAS_MEDIA_DIR=$env:RUNNER_TEMP\folder-unit-media" >> $env:GITHUB_ENV
+          "INFINITE_CANVAS_AGENT_CONFIG_DIR=$env:RUNNER_TEMP\folder-unit-agent" >> $env:GITHUB_ENV
+          "CODEX_HOME=$env:RUNNER_TEMP\folder-unit-codex" >> $env:GITHUB_ENV
+      - name: Install and verify real media tools
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $bin = Join-Path $env:ChocolateyInstall "bin"
+          $env:PATH = "$bin;$env:PATH"
+          $bin >> $env:GITHUB_PATH
+          ffmpeg -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ffprobe -version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @basketikun/canvas-agent run build
+      - run: pnpm --filter @basketikun/media-engine run build
+      - name: Test portable source edits, links, references and takes
+        working-directory: canvas-agent
+        shell: pwsh
+        run: |
+          $tests = Get-ChildItem src/drama/folder-*.test.ts | ForEach-Object { $_.FullName }
+          node --import ../backend/node_modules/tsx/dist/loader.mjs --test $tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test local HTTP, execution, migration and CLI
+        working-directory: backend
+        run: node --import tsx --test src/server/folder-execution-routes.test.ts src/server/folder-migration-routes.test.ts src/server/folder-project-routes.test.ts src/server/folder-media-pressure.test.ts src/server/folder-input-outdated-pressure.test.ts src/server/folder-production-orchestrator.test.ts src/drama/folder-final-export.test.ts
+      - name: Preserve all established routes plus Folder project
+        working-directory: web
+        run: node --import ../backend/node_modules/tsx/dist/loader.mjs --test src/pages/projects/directory-data.test.ts

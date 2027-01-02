@@ -2,11 +2,15 @@ import crypto from "node:crypto";
 import { isH3CanvasNode } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 export { isH3CanvasNode };
 import { compactH3SegmentStarts } from "@basketikun/canvas-agent/runtime-fields";
-import { characterReferenceUpdates, h3CharacterSourceFromNode, referenceBindingsOf, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
+import { characterReferenceUpdates, h3CharacterSourceFromNode, storyboardCuesForAuthoredEdit, referenceBindingsOf, referencePromptCorrectionPatch, referencePromptEditPatch, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
 import { entityImageField, ENTITY_IMAGE_PROJECTION_FIELDS, normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
 import { canvasNodeDefaultSize } from "@basketikun/canvas-agent/canvas/node-sizes";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { archivedSegmentError, enforceSegmentLockOnPatch, isSegmentInputLocked, protectLockedSegmentsInReplacement } from "./segment-input-lock.js";
+
+const H3_REFERENCE_EDIT_FIELDS = ["referenceBindings", "referenceOrder", "h3CharacterGroups", "storyboardShots",
+    "refItems", "refs", "storyboardModeEnabled", "storyboardCompositeEnabled"] as const;
 
 export type CanvasOperation = Record<string, unknown> & { type: string };
 
@@ -47,6 +51,40 @@ export function promptIncompleteSixSectionError(detail: {
     });
 }
 
+/** Client-authored reference and prompt changes are saved together. Runtime
+ * writebacks and committed replay already carry their own authoritative fields. */
+function reconcileClientReferenceEdit(project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>) {
+    const refsChanged = H3_REFERENCE_EDIT_FIELDS.some(field => !sameValue(previous[field], next[field]));
+    const promptChanged = next.prompt !== previous.prompt;
+    const deferred = refsChanged ? referencePromptEditPatch(project, previous, { ...next, prompt: previous.prompt }) : {};
+    if (!promptChanged) return deferred;
+    // Apply a correction only to the actual client-authored prose, not to a
+    // synthetic rewrite of the old prompt from the reference-only half.
+    const changes = {
+        ...deferred,
+        ...referencePromptCorrectionPatch(project, { ...next, ...deferred, prompt: previous.prompt },
+            typeof next.prompt === "string" ? next.prompt : ""),
+    };
+    delete changes.prompt;
+    if (refsChanged) {
+        delete changes.storyboardPromptCues;
+        Object.assign(changes, storyboardCuesForAuthoredEdit(project, previous, next, String(next.prompt || "")));
+    }
+    return changes;
+}
+
+function reconcileClientReferenceRows(project: Record<string, unknown>, previousById: Map<string, Record<string, unknown>>, segments: Array<Record<string, unknown>>) {
+    const edits = new Map<string, ReturnType<typeof reconcileClientReferenceEdit>>();
+    for (const segment of segments) {
+        const id = String(segment.id || "");
+        const previous = previousById.get(id);
+        if (!previous) continue; // imports/new rows have no earlier citation intent to preserve
+        const patch = reconcileClientReferenceEdit(project, previous, segment);
+        if (Object.keys(patch).length) edits.set(id, patch);
+    }
+    return edits;
+}
+
 /** 从节点 metadata 中拿到 segments 数组（不修改原对象）。 */
 function segmentsOf(node: Record<string, unknown>): Array<Record<string, unknown>> {
     const metadata = recordOf(node.metadata);
@@ -83,7 +121,7 @@ function assertFullSegmentsReplacement(node: Record<string, unknown>, incomingSe
     }
 }
 
-export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean } = {}) {
+export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean; trackDraftReferenceEdits?: boolean; protectedPictureBindingIds?: readonly string[]; archivedBoundaryEdit?: boolean } = {}) {
     const nodes = nodesOf(project);
     const connections = connectionsOf(project);
     const results: CanvasOperationResult[] = [];
@@ -91,6 +129,10 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
     // operation. Keep the first few probes linear so small changes do not pay
     // for indexing a large canvas. Never retain indexes between snapshots.
     const lookup = new BatchLookup(nodes, connections);
+    const trackReferenceEdits = options.trackDraftReferenceEdits && !options.committedReplay;
+    const protectedPictures = new Set(options.protectedPictureBindingIds || []);
+    const isPinned = (item: Record<string,unknown>) => protectedPictures.has(String(item.pictureBindingId || ""))
+        || recordOf(item.resultSelectionPolicy).mode === "selected_result";
     const previousH3Segments = new Map<string, Map<string, Record<string, unknown>>>();
     for (const operation of operations) {
         const touchesReferences = operation.type === "update_h3_segment" && Object.hasOwn(recordOf(operation.patch), "referenceBindings")
@@ -182,9 +224,20 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                     if (!isH3CanvasNode(node)) {
                         throw new Error("只有 H3 节点的 metadata.segments 允许在 update_node 中出现");
                     }
-                    const incomingSegments = Array.isArray(metadataPatch.segments) ? metadataPatch.segments as Array<Record<string, unknown>> : [];
+                    let incomingSegments = Array.isArray(metadataPatch.segments) ? metadataPatch.segments as Array<Record<string, unknown>> : [];
                     assertFullSegmentsReplacement(node, incomingSegments);
+                    if (trackReferenceEdits) {
+                        const previousById = new Map(segmentsOf(previousNode).map(segment => [String(segment.id), segment]));
+                        const edits = reconcileClientReferenceRows(project, previousById, incomingSegments);
+                        if (edits.size) {
+                            incomingSegments = incomingSegments.map(segment => ({ ...segment, ...edits.get(String(segment.id)) }));
+                            operation.metadata = { ...metadataPatch, segments: incomingSegments };
+                        }
+                    }
+                    // 段输入锁：metadata.segments 整段替换同样不能改写已锁定段的创作输入（显式解锁除外）。
+                    protectLockedSegmentsInReplacement(segmentsOf(node), incomingSegments, !options.committedReplay);
                     metadataPatch = { ...metadataPatch, segments: incomingSegments };
+                    if(!options.committedReplay&&segmentsOf(node).some(s=>s.archived===true))operation.metadata=metadataPatch;
                 }
                 const imageField = entityImageField(String(node.type));
                 if (imageField) {
@@ -246,12 +299,32 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                         const segments = segmentsOf(target);
                         let changed = false;
                         for (const segment of segments) {
+                            // 段输入锁：角色源节点同步不得改写锁定段的角色组/造型。
+                            if (isSegmentInputLocked(segment) || segment.archived===true) continue;
                             const groups = recordOf(segment.h3CharacterGroups);
                             let nextGroups: Record<string, unknown> | undefined;
                             for (const [groupId, rawGroup] of Object.entries(groups)) {
                                 const group = recordOf(rawGroup);
                                 if (group.characterNodeId !== source.characterNodeId) continue;
-                                const nextGroup = syncH3CharacterGroupSource(group as Parameters<typeof syncH3CharacterGroupSource>[0], source);
+                                let nextGroup = syncH3CharacterGroupSource(group as Parameters<typeof syncH3CharacterGroupSource>[0], source);
+                                // A formal pinned outfit is not a catalog-following slot. Generic
+                                // gallery updates run before the production-specific Clip ops.
+                                const priorOutfits = Array.isArray(group.outfits) ? group.outfits.map(recordOf) : [];
+                                const refs = Array.isArray(segment.referenceBindings) ? segment.referenceBindings.map(recordOf) : [];
+                                const pinned = priorOutfits.filter(outfit => isPinned(outfit) || refs.some(ref => String(ref.groupId || "") === groupId
+                                    && String(ref.outfitId || "") === String(outfit.id || "") && isPinned(ref)));
+                                if (pinned.length) {
+                                    const merged = recordOf(nextGroup || group);
+                                    const nextOutfits = Array.isArray(merged.outfits) ? merged.outfits.map(recordOf) : [];
+                                    // Restore exact pinned slots and retain the original relative order
+                                    // of enabled outfits without dropping newly added disabled catalog rows.
+                                    for (const pin of pinned) {
+                                        const idx = nextOutfits.findIndex(outfit => outfit.id === pin.id);
+                                        if (idx >= 0) nextOutfits[idx] = pin;
+                                        else nextOutfits.splice(Math.max(0,priorOutfits.indexOf(pin)),0,pin);
+                                    }
+                                    nextGroup = { ...merged, outfits: nextOutfits } as unknown as typeof nextGroup;
+                                }
                                 if (nextGroup === group) continue;
                                 nextGroups ||= { ...groups };
                                 if (nextGroup) nextGroups[groupId] = nextGroup;
@@ -282,6 +355,10 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const segments = segmentsOf(node);
             const index = findSegmentIndex(segments, segmentId);
             if (index < 0) throw new Error(`节点 ${nodeId} 上找不到 segment ${segmentId}`);
+            // 段输入锁：锁定段的创作输入与自动脏标在合并前剥离（显式解锁 op 放行全部字段）。
+            const lockPatchDelete = Array.isArray(operation.patchDelete) ? operation.patchDelete as unknown[] : undefined;
+            enforceSegmentLockOnPatch(segments[index], patch, lockPatchDelete, !options.committedReplay, options.archivedBoundaryEdit === true);
+            operation.patch = patch;
             if (Object.hasOwn(patch, "taskMode") || Object.hasOwn(patch, "mode")) {
                 const mode = canonicalH3TaskMode(Object.hasOwn(patch, "taskMode") ? patch.taskMode : patch.mode);
                 if (!["t2v", "i2v", "fl2v", "l2v", "ref2va"].includes(mode)) throw new Error(`H3 Clip 模式无效：${mode}`);
@@ -334,6 +411,13 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const nextSegment: Record<string, unknown> = { ...segments[index], ...patch };
             if (Array.isArray(operation.patchDelete)) {
                 for (const key of (operation.patchDelete as unknown[]).map(String)) delete nextSegment[key];
+            }
+            if (trackReferenceEdits) {
+                const changes = reconcileClientReferenceEdit(project, segments[index], nextSegment);
+                if (Object.keys(changes).length) {
+                    Object.assign(nextSegment, changes);
+                    operation.patch = { ...patch, ...changes };
+                }
             }
             segments[index] = nextSegment;
             const metadata = recordOf(node.metadata);
@@ -406,7 +490,25 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const previousById = new Map(previousSegments.map((segment) => [String(segment.id || ""), segment]));
             // replace_h3_segments 替换段数组的顺序和成员；同 ID 段按字段合并，省略字段继承旧值，
             // 只有调用方明确传入字段（例如 []）时才覆盖旧值。
-            metadata.segments = incoming.map((segment) => ({ ...(previousById.get(String(segment.id || "")) || {}), ...segment }));
+            const merged = incoming.map((segment) => ({ ...(previousById.get(String(segment.id || "")) || {}), ...segment }));
+            if (trackReferenceEdits) {
+                const edits = reconcileClientReferenceRows(project, previousById, merged);
+                if (edits.size) {
+                    // Persist only the requested fields plus the derived authoring patch.
+                    // Other fields continue to inherit from the same ID on history replay.
+                    operation.segments = incoming.map(segment => ({ ...segment, ...edits.get(String(segment.id)) }));
+                    for (const segment of merged) Object.assign(segment, edits.get(String(segment.id)));
+                }
+            }
+            // 段输入锁：replace_h3_segments 虽按 id 合并、省略字段继承旧值，但显式投影字段
+            // 仍会覆盖锁定段；在参考行 reconcile 之后统一用旧输入兜底，并延续锁/归档控制位。
+            if (!options.committedReplay) {
+                const removed=previousSegments.find(s=>s.archived===true&&!incomingIds.includes(String(s.id)));
+                if(removed)throw archivedSegmentError(removed.id);
+            }
+            protectLockedSegmentsInReplacement(previousSegments, merged, !options.committedReplay);
+            if(!options.committedReplay&&previousSegments.some(s=>s.archived===true))operation.segments=merged;
+            metadata.segments = merged;
             node.metadata = metadata;
         } else if (operation.type === "delete_h3_segment") {
             const nodeId = String(operation.nodeId || "");
@@ -421,6 +523,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             if (index < 0) {
                 result.skipped = true;
             } else {
+                if(!options.committedReplay&&segments[index].archived===true)throw archivedSegmentError(segmentId);
                 segments.splice(index, 1);
                 const metadata = recordOf(node.metadata);
                 metadata.segments = segments;
@@ -442,6 +545,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const segments = segmentsOf(node);
             const fromIndex = findSegmentIndex(segments, segmentId);
             if (fromIndex < 0) throw new Error(`节点 ${nodeId} 上找不到 segment ${segmentId}`);
+            if(!options.committedReplay&&segments[fromIndex].archived===true)throw archivedSegmentError(segmentId);
             const [segment] = segments.splice(fromIndex, 1);
             let toIndex = segments.length;
             if (beforeSegmentId) {
@@ -465,6 +569,8 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
         } else if (operation.type === "delete_node") {
             const ids = new Set(Array.isArray(operation.ids) ? operation.ids.map(String) : [String(operation.id || "")]);
             if (!ids.size || ids.has("")) throw new Error("delete_node 需要提供 id 或 ids");
+            const protectedNode=!options.committedReplay&&nodes.find(n=>ids.has(String(n.id))&&isH3CanvasNode(n)&&segmentsOf(n).some(s=>s.archived===true));
+            if(protectedNode)throw archivedSegmentError(protectedNode.id);
             const deletedNodeIds = nodes.filter((node) => ids.has(String(node.id))).map((node) => String(node.id));
             for (let index = nodes.length - 1; index >= 0; index--) if (ids.has(String(nodes[index].id))) nodes.splice(index, 1);
             for (let index = connections.length - 1; index >= 0; index--) {

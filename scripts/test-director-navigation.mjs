@@ -21,7 +21,7 @@ await new Promise((resolve, reject) => portProbe.close(error => error ? reject(e
 const server = await createServer({ root: path.join(root, 'web'), configFile: path.join(root, 'web/vite.config.ts'), server: { port: testPort, strictPort: true, host: '127.0.0.1' }, cacheDir: cache });
 let browser, page;
 const projects = [{ id: 'standalone', title: '独立角色制作', nodes: [], connections: [], updatedAt: '2026-10-01T00:00:00Z' }, { id: 'linked', title: '分集画布', nodes: [], connections: [], updatedAt: '2026-10-02T00:00:00Z' }];
-const episode = { id: 'ep', title: '第一集', episodeNumber: 1, canvasId: 'linked' };
+const episode = { dramaId: 'fixture-drama', id: 'ep', title: '第一集', episodeNumber: 1, canvasId: 'linked' };
 projects.push({ id: 'retry', title: '重试画布', nodes: [], connections: [], updatedAt: '2026-10-01T00:00:00Z' });
 const records = new Map(); const requests = []; const turnRequests = []; const runStarts = []; const runRecords = new Map(); let creationCount = 0; let loseCreationResponse = true; let loseRunStartResponse = true; let failRead = true;
 let recoveredTurnFixture = "";
@@ -33,7 +33,7 @@ const record = id => {
     return records.get(owner);
 };
 try {
-    await server.listen(); browser = await chromium.launch({ headless: true }); page = await browser.newPage(); page.setDefaultTimeout(10000);
+    await server.listen(); browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH }); page = await browser.newPage(); page.setDefaultTimeout(10000);
     const errors = []; page.on('pageerror', e => { errors.push(e.message); console.error(e.stack); });
     await page.addInitScript(() => {
         sessionStorage.setItem('backend-connection', JSON.stringify({ url: 'http://127.0.0.1:17370', token: 'fixture' }));
@@ -211,83 +211,10 @@ try {
         await verifyRuntimeSync(); assert.deepEqual(errors, []);
         console.log(JSON.stringify({ passed: true, scope: 'authoritative runtime snapshot, lost completion, stale old turn, heartbeat and active HTTP reconciliation, failed checks preserve running state; no model requests' }));
     } else {
-    await page.goto(`http://127.0.0.1:${testPort}/tests/director-navigation.html?start=%2Fproduction`, { waitUntil: 'domcontentloaded', timeout: 30000 });
-    await page.getByRole('heading', { name: '制作工作室', exact: true }).waitFor();
-    assert.ok(await page.getByRole('link', { name: '制作', exact: true }).count());
-    assert.equal(await page.locator('[data-testid="production-home"] textarea').count(), 0);
-    assert.equal(turnRequests.length, 0);
-    await page.getByRole('button', { name: '今天想创作什么？', exact: true }).click();
-    await page.getByRole('heading', { name: '今天想创作什么？', exact: true }).waitFor();
-    await page.getByRole('button', { name: '从一句故事开始', exact: true }).click();
-    assert.equal(turnRequests.length, 0, 'selecting a creative example only fills the draft');
-    await page.getByRole('textbox', { name: '创意描述', exact: true }).fill('保留的创意草稿');
-    await page.getByRole('button', { name: '收起 Agent 面板', exact: true }).click();
-    await page.locator('#canvas-director-dialog').waitFor({ state: 'hidden' });
-    await page.getByRole('button', { name: '与导演对话', exact: true }).click();
-    assert.equal(await page.getByRole('textbox', { name: '创意描述', exact: true }).inputValue(), '保留的创意草稿');
-    await page.getByRole('textbox', { name: '创意描述', exact: true }).fill('雨夜机械师：先设计角色、场景与制作对象。');
-    const creativeTurnResponse = page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/agent/codex/turn');
-    await page.evaluate(async () => {
-        const { useAgentStore } = await import('/src/stores/use-agent-store.ts');
-        const agent = useAgentStore.getState();
-        agent.setAgentState({
-            url: 'http://127.0.0.1:17370/agent', token: 'fixture', enabled: false, connected: false,
-            sending: false, waiting: false, loadingThreads: false,
-            conversation: { revision: 0, conversationId: '', threadId: '', status: 'idle', mcpStatuses: {} },
-        });
-        document.querySelector('[aria-labelledby="production-creative-title"] form').requestSubmit();
-    });
-    const creativeResponse = await creativeTurnResponse;
-    const creativeRequest = creativeResponse.request();
-    assert.equal(creativeResponse.ok(), true);
-    const creativePrompt = creativeRequest.postDataJSON().prompt;
-    assert.equal(creativeRequest.postDataJSON().skill.name, 'acheng-director');
-    assert.match(creativeRequest.postDataJSON().skill.path, /\.agents\/skills\/acheng-director\/SKILL\.md$/);
-    assert.match(creativePrompt, /雨夜机械师/);
-    assert.match(creativePrompt, /制作中心创意入口/);
-    assert.match(creativePrompt, /\$acheng-director/);
-    assert.match(creativePrompt, /制作语言默认简体中文/);
-    assert.match(creativePrompt, /display_summary/);
-    assert.match(creativePrompt, /视频制作启动时的必确认项/);
-    assert.match(creativePrompt, /videoAspectRatioConfirmed=true/);
-    assert.match(creativePrompt, /set_settings/);
-    assert.match(creativePrompt, /纯独立资产包且不交付视频时不问视频画幅/);
-    assert.match(creativePrompt, /canvas-video-production-sop/);
-    assert.match(creativePrompt, /workflow\.currentWork/);
-    assert.match(creativePrompt, /site_navigate\(\{production:/);
-    assert.match(creativePrompt, /凭聊天内容自行拼路由/);
-    assert.match(creativePrompt, /具体制作默认进入固定画布/);
-    assert.equal(turnRequests.length, 1, 'one creative-entry submission connects Agent and dispatches the prompt');
-    await page.waitForFunction(async () => {
-        const { useAgentStore } = await import('/src/stores/use-agent-store.ts');
-        return useAgentStore.getState().connected && !useAgentStore.getState().creativeLaunch;
-    });
-    assert.equal(await page.locator('[data-director-creative-entry] textarea').inputValue(), '');
-    await page.evaluate(async () => {
-        const { useAgentStore } = await import('/src/stores/use-agent-store.ts');
-        window.__directorTestEventSource.dispatchEvent({ type: 'codex_state', data: JSON.stringify({ threadId: 'creative-thread', turnId: 'creative-turn', busy: false }) });
-        useAgentStore.getState().disconnectAgent({ token: '', prompt: '', attachments: [], canvasReferences: [], creativeLaunch: null, sending: false, waiting: false, panelOpen: false });
-    });
-    await page.waitForFunction(async () => {
-        const { useAgentStore } = await import('/src/stores/use-agent-store.ts');
-        return !useAgentStore.getState().connected && !useAgentStore.getState().sending;
-    });
-    await page.getByRole('button', { name: 'test canvas library', exact: true }).click();
-    await page.getByRole('heading', { name: '无限画布', exact: true }).waitFor();
-    assert.equal(await page.getByRole('heading', { name: '今天想创作什么？', exact: true }).count(), 0);
-    await page.getByRole('button', { name: 'test production hub', exact: true }).click();
-    await page.getByRole('heading', { name: '制作工作室', exact: true }).waitFor();
-    assert.equal(await page.locator('[data-testid="production-home"] textarea').count(), 0);
-    assert.equal(await page.getByRole('tab', { name: '独立制作', exact: true }).count(), 0);
-    await page.getByRole('heading', { name: '全部剧目', exact: true }).waitFor();
-    await page.getByRole('button', { name: 'test old drama route', exact: true }).click();
-    await page.getByRole('heading', { name: '全部剧目', exact: true }).waitFor();
-    await page.getByRole('button', { name: 'test legacy projects', exact: true }).click();
-    await page.getByRole('heading', { name: '继续制作', exact: true }).waitFor();
+    await page.goto(`http://127.0.0.1:${testPort}/tests/director-navigation.html?start=%2Fdirector%2Fstandalone`, { waitUntil: 'domcontentloaded', timeout: 30000 });
+    await page.getByRole('heading', { name: '独立角色制作', exact: true }).waitFor();
     const artifacts = path.join(cache, 'artifacts'); fs.mkdirSync(artifacts, { recursive: true });
     await page.screenshot({ path: path.join(artifacts, 'desktop.png'), fullPage: true });
-    await page.getByRole('link').filter({ hasText: '独立角色制作' }).click();
-    await page.getByRole('heading', { name: '独立角色制作', exact: true }).waitFor();
     const openEditor = async (workspace = 'overview') => {
         if (await page.locator('[data-production-tasks-panel]').isVisible()) await page.locator('[data-production-tasks-panel]').getByRole('button', { name: /^(高级与历史|Advanced and history)$/ }).click();
         const label = await page.evaluate(async key => (await import('/src/i18n')).default.t(`director.workspace.tab.${key}`), workspace);
@@ -334,7 +261,7 @@ try {
     await openEditor();
     assert.equal(await page.getByLabel('agent draft').textContent(), '保留的聊天草稿');
     assert.deepEqual(JSON.parse(await page.getByLabel('agent preservation').textContent()), { prompt: '保留的聊天草稿', attachmentCount: 1, referenceCount: 1 });
-    assert.equal(turnRequests.length, 1, "only the single automatic creative-entry request was dispatched; an offline scoped request must stop without retry");
+    assert.equal(turnRequests.length, 0, "an offline scoped request must stop without retry");
     const standaloneProduction = records.get('canvas:standalone') || records.get('standalone');
     assert.match(String(standaloneProduction?.draft.director?.source.brief), /第二段需求写回 Backend/);
     await page.getByRole('button', { name: '生成与交付', exact: true }).click();
@@ -346,10 +273,6 @@ try {
     await page.waitForTimeout(250);
     const lostRunId = runStarts[0].runId;
     await page.reload();
-    await page.getByRole('heading', { name: '全部剧目', exact: true }).waitFor();
-    await page.getByRole('button', { name: 'test legacy projects', exact: true }).click();
-    await page.getByRole('heading', { name: '继续制作', exact: true }).waitFor();
-    await page.getByRole('link').filter({ hasText: '独立角色制作' }).click();
     await page.getByRole('heading', { name: '独立角色制作', exact: true }).waitFor();
     await openEditor('production');
     await page.getByText(lostRunId, { exact: false }).first().waitFor();
@@ -370,7 +293,7 @@ try {
     await page.getByRole('heading', { name: '重试画布', exact: true }).waitFor();
     await page.waitForFunction(() => !document.querySelector('textarea')?.disabled);
     await closeEditor();
-    await page.getByRole('button', { name: 'test episode', exact: true }).click();
+    await page.getByRole('button', { name: 'test linked canvas', exact: true }).click();
     await page.getByRole('heading', { name: '第一集', exact: true }).waitFor();
     await openEditor();
     await page.waitForFunction(() => !document.querySelector('textarea')?.disabled);
@@ -386,14 +309,6 @@ try {
     await openEditor();
     await page.getByRole('heading', { name: '独立角色制作', exact: true }).waitFor();
     await closeEditor();
-    await page.getByRole('button', { name: 'test legacy projects', exact: true }).click();
-    await page.getByRole('button', { name: '新建空白项目', exact: true }).click();
-    await page.getByRole('textbox', { name: '制作名称', exact: true }).fill('新短片');
-    await page.locator('.ant-modal-footer button.ant-btn-primary').click();
-    await page.getByText(/无法连接 Backend.*POST/).first().waitFor();
-    await page.waitForFunction(() => Array.from(document.querySelectorAll('.ant-modal-footer button')).some(button => button.textContent?.includes('创建并进入') && !button.disabled && !button.classList.contains('ant-btn-loading')));
-    await page.locator('.ant-modal-footer button.ant-btn-primary').click();
-    await page.getByRole('heading', { name: '新短片', exact: true }).waitFor(); assert.equal(creationCount, 1);
     assert.equal(requests.some(r => /generate|h3-run|chat\/send/.test(r.pathname)), false);
     assert.equal(requests.some(r => r.pathname === '/drama/episodes/standalone'), false);
     await page.getByRole('button', { name: 'test language', exact: true }).click();
@@ -401,12 +316,12 @@ try {
     await page.mouse.move(900, 650);
     await page.waitForFunction(() => document.querySelectorAll('.ant-message-notice').length === 0);
     await page.getByRole('button', { name: 'test production hub', exact: true }).click();
-    await page.getByRole('heading', { name: 'Production studio', exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector('output[aria-label="location"]')?.textContent?.startsWith('/drama-studio'));
     await page.setViewportSize({ width: 390, height: 844 });
     await page.keyboard.press('Escape');
     await page.getByRole('button', { name: 'Open navigation menu', exact: true }).click();
     await page.getByRole('dialog').getByRole('link', { name: 'Production', exact: true }).click();
-    await page.getByRole('heading', { name: 'Production studio', exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector('output[aria-label="location"]')?.textContent?.startsWith('/drama-studio'));
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
     await page.screenshot({ path: path.join(artifacts, 'mobile.png'), fullPage: true });
     await page.setViewportSize({ width: 1440, height: 960 });
@@ -431,7 +346,7 @@ try {
     assert.equal(await page.locator('output[aria-label="location"]').textContent().then(value => value.includes('workspace=assets')), true);
     await closeEditor();
     await page.getByRole('button', { name: 'test production hub', exact: true }).click();
-    await page.getByRole('heading', { name: 'Production studio', exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector('output[aria-label="location"]')?.textContent?.startsWith('/drama-studio'));
     await page.waitForFunction(async () => !(await import('/src/stores/use-production-follow-store.ts')).useProductionFollowStore.getState().following);
     await page.evaluate(async () => {
         const [{ fetchEpisodeProduction, editEpisodeProduction }, { useProductionFollowStore }] = await Promise.all([
@@ -444,7 +359,7 @@ try {
         window.dispatchEvent(new CustomEvent('backend-event', { detail: { type: 'drama-production.updated', entityId: 'standalone' } }));
     });
     await page.waitForTimeout(150);
-    assert.ok((await page.getByLabel('location').textContent())?.startsWith('/production'), 'manual page navigation pauses automatic following');
+    assert.ok((await page.getByLabel('location').textContent())?.startsWith('/drama-studio'), 'manual page navigation pauses automatic following');
     const returnToProduction = page.getByRole('button', { name: 'Return to current production', exact: true });
     assert.equal(await returnToProduction.count(), 1, 'collapsed Agent controls stay out of the accessibility tree');
     await returnToProduction.click();
@@ -452,6 +367,6 @@ try {
     assert.equal(await page.locator('#canvas-director-dialog').isVisible(), false, 'resuming focus does not open the conversation');
     await verifyRuntimeSync();
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, creationCount, scope: 'unified production entry and object views, creative entry handoff, legacy routes, independent canvas, episode alias, shared draft, canvas shortcut, new production, Agent disconnected draft protection, runId receipt recovery, active-target duplicate prevention, follow presentation, manual pause and return, mobile navigation, no media generation' }));
+    console.log(JSON.stringify({ passed: true, scope: 'canvas inspection, shared draft, Agent disconnected draft protection, run receipt recovery, follow presentation, mobile navigation; fake API only' }));
     }
 } catch (error) { console.error("Agent state:", await page?.evaluate(async () => { const s = (await import('/src/stores/use-agent-store.ts')).useAgentStore.getState(); return { url: s.url, enabled: s.enabled, connected: s.connected, waiting: s.waiting, activeTurnId: s.activeTurnId, conversation: s.conversation, error: s.connectError }; })); console.error("Agent requests:", JSON.stringify(requests.filter(item => /codex/.test(item.pathname)).slice(-20))); console.error("Production requests:", JSON.stringify(requests.filter(item => /production/.test(item.pathname)))); console.error("Rendered page:", await page?.locator("body").innerText()); throw error; } finally { await browser?.close(); await server.close(); if (path.dirname(cache) === os.tmpdir() && path.basename(cache).startsWith('director-entry-')) fs.rmSync(cache, { recursive: true, force: true }); }

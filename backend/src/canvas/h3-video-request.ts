@@ -1,9 +1,13 @@
+import { FORMAL_CLIP_MAX_SECONDS } from "../drama/clip-timing.js";
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { mapH3PromptOutsideDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { hasH3WorkflowOutputOverride } from "./h3-run-input.js";
-import { dramaVideoPixels, dramaVideoResolutionToH3, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
+import { H3_WORKFLOW_RESOLUTION_TIER, H3_WORKFLOW_RESOLUTION_RATIO, dramaVideoPixels, dramaVideoResolutionToH3, isDramaVideoResolutionTier, parseVideoPixelSize, savedH3ResolutionTier } from "@basketikun/canvas-agent/drama/video-resolution";
 import { voiceSkipNotesFromRefs, mergeVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToRefs } from "../drama/auto-voice.js";
 import { capAudioReferences, effectiveAudioLimit, resolveModelMaxAudios } from "./model-audio-capability.js";
 import { estimateH3Dimensions } from "./h3-params.js";
-import { recordOf, type H3Ref, type H3Plan, type H3Segment } from "./h3-run-input.js";
+import { H3_DEFAULT_SELECTED_VIDEO_MODEL, recordOf, type H3Ref, type H3Plan, type H3Segment } from "./h3-run-input.js";
+import { stableH3Fingerprint } from "./h3-cache.js";
 import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 
 /** Choose references before any media is read. Only the caller persists voice diagnostics. */
@@ -57,11 +61,24 @@ export function selectH3References(segment: H3Segment, refs: H3Ref[], taskMode: 
     };
 }
 
-export function limitH3Images(actualReferences: Record<string, unknown>[], referenceLimit: number, previousPath: string) {
-    // 制作设置「每段最多参考图」：在尾帧路由之前按人物优先收窄图片参考，
-    // 超出的设定仍留在 compiledPrompt 文字描述里（不丢信息）。0 或不传=按模型上限。
-    // 尾帧续写场景（previousPath）依赖参考图编号对齐潜变量，跳过截断避免破坏一致性。
-    if (referenceLimit > 0 && !previousPath) {
+/** Keep the accepted voice selection and cache comparison on the same facts. */
+export function h3AudioModel(params: Record<string, unknown>, aiConfig: unknown) {
+    return String(params.selectedVideoModel || "").trim()
+        || String(recordOf(aiConfig).videoModel || "").trim()
+        || H3_DEFAULT_SELECTED_VIDEO_MODEL;
+}
+
+export function h3AudioSelectionHash(model: string, audioRefs: H3Ref[], params: Record<string, unknown>) {
+    return stableH3Fingerprint({
+        model,
+        references: audioRefs.map(ref => [ref.id || ref.bindingId, ref.storageKey || ref.url]),
+        driver: params.audioDrive === true ? String(params.audioDriveFile || "") : null,
+    });
+}
+
+function limitH3Images<T extends H3Ref>(actualReferences: T[], referenceLimit: number) {
+    // 在同一份提交投影里按人物优先缩减普通参考；保留图之间的相对顺序。
+    if (referenceLimit > 0) {
         const roleRank = (ref: Record<string, unknown>) => {
             const role = String(ref.role || "");
             if (/identity|character|人物|角色/.test(role)) return 0;
@@ -78,6 +95,74 @@ export function limitH3Images(actualReferences: Record<string, unknown>[], refer
     return actualReferences;
 }
 
+/**
+ * Apply the optional Ref2VA cap to the same numbered image list the compiler used.
+ * A named, removed image cannot be recovered by changing its ordinal: stop before
+ * preparing any media. Images never inherit a different binding's Picture tag.
+ */
+export function projectH3Pictures(imageRefs: H3Ref[], prompt: string, taskMode: string, referenceLimit: number, preserveImages: boolean): { images: H3Ref[]; prompt: string } {
+    if (taskMode !== "ref2va" || preserveImages || !Number.isFinite(referenceLimit) || referenceLimit < 1) {
+        return { images: imageRefs, prompt };
+    }
+    const limited = limitH3Images(imageRefs, Math.floor(referenceLimit));
+    if (limited.length === imageRefs.length) return { images: imageRefs, prompt };
+    // limitH3Images filters these very rows, preserving input identity even when two
+    // semantic slots intentionally map to the same archive key.
+    const ordinals = new Map(limited.map((ref, index) => [ref, index + 1]));
+    const removed = new Set<number>();
+    const mapped = mapH3PromptOutsideDialogue(prompt, part => part.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
+        const ordinal = Number(number);
+        const newOrdinal = ordinals.get(imageRefs[ordinal - 1]);
+        if (newOrdinal === undefined) { removed.add(ordinal); return tag; }
+        return newOrdinal === ordinal ? tag : `<Picture ${newOrdinal}>`;
+    }));
+    if (removed.size) {
+        const labels = [...removed].map(n => `<Picture ${n}>（${imageRefs[n - 1]?.label || imageRefs[n - 1]?.name || "无有效图"}）`);
+        throw Object.assign(new Error(`参考图上限会移除正文所用的 ${labels.join("、")}；请提高本次上限，或先修改提示词并重新体检。`), { code: "H3_PICTURE_LIMIT_CONFLICT" });
+    }
+    return { images: limited.map((ref, index) => ({ ...ref, ordinal: index + 1, token: `<Picture ${index + 1}>`,
+        label: ref.label?.replace(/<Picture\s+\d+>/giu, `<Picture ${index + 1}>`),
+        name: ref.name?.replace(/<Picture\s+\d+>/giu, `<Picture ${index + 1}>`) })), prompt: mapped };
+}
+
+/** Rebase typed references after model/voice policy filtering, using stable
+ * binding IDs rather than media keys (one sample may serve distinct slots).
+ * An omitted, uncited sample can still be skipped; an explicit citation cannot
+ * be silently redirected to a different speaker or an absent video. */
+export function projectH3AuxiliaryReferences(original: H3Ref[], selected: ReturnType<typeof selectH3References>, prompt: string) {
+    const remap = (kind: "Audio" | "Video", retained: H3Ref[], current: string) => {
+        const type = kind.toLowerCase();
+        const before = original.filter(ref => ref.type === type);
+        const idOf = (ref: H3Ref) => String(ref.id || ref.bindingId || "");
+        const positions = new Map<string, number>();
+        for (const [index, ref] of retained.entries()) {
+            const id = idOf(ref);
+            positions.set(id, positions.has(id) ? 0 : index + 1);
+        }
+        const removed = new Set<number>();
+        const text = mapH3PromptOutsideDialogue(current, part => part.replace(
+            new RegExp(`<${kind}\\s+(\\d+)>`, "giu"), (tag, value: string) => {
+                const ordinal = Number(value), source = before[ordinal - 1];
+                const next = source && positions.get(idOf(source));
+                if (!next) { removed.add(ordinal); return tag; }
+                return next === ordinal ? tag : `<${kind} ${next}>`;
+            }));
+        if (removed.size) {
+            const labels = [...removed].map(n => `<${kind} ${n}>（${before[n - 1]?.label || "无有效引用"}）`);
+            throw Object.assign(new Error(`当前模型或参考策略不会提交正文引用的 ${labels.join("、")}；请调整模型、引用或提示词后重新体检。`),
+                { code: `H3_${kind.toUpperCase()}_REFERENCE_CONFLICT` });
+        }
+        return { prompt: text, refs: retained.map<H3Ref>((ref, index) => {
+            const token = `<${kind} ${index + 1}>`;
+            const tag = new RegExp(`<${kind}\\s+\\d+>`, "giu");
+            return { ...ref, ordinal: index + 1, token, label: ref.label?.replace(tag, token), name: ref.name?.replace(tag, token) };
+        }) };
+    };
+    const audio = remap("Audio", selected.audioRefs, prompt);
+    const video = remap("Video", selected.videoRefs, audio.prompt);
+    return { prompt: video.prompt, audioRefs: audio.refs, videoRefs: video.refs };
+}
+
 export function continuationFields(
     plan: H3Plan, params: Record<string, unknown>, latentSave: boolean,
     previous: H3Segment | undefined, previousSnapshot: H3Segment | undefined, previousChildId: unknown,
@@ -88,9 +173,8 @@ export function continuationFields(
     // 潜空间续写同边界语义：本段开关 → 本次运行导出 latent（latent_save）；上一段开关 →
     // 本次运行携带上一段运行 ID（latent_prev_task），执行器探测到 H3 AV 结构时优先无损续写，
     // 探测不到或种子缺失才回落到这里的 mp4 输入。批内来源取 completedByKey 的 childTaskId
-    // （runPlan 冻结快照看不到本批回写），跨批/缓存复用取 results 末条的 taskId。
-    const previousResults = Array.isArray(recordOf(previousSnapshot).results) ? recordOf(previousSnapshot).results as Array<Record<string, unknown>> : [];
-    const latentPrevTask = String(previousChildId || previousResults.at(-1)?.taskId || "");
+    // （runPlan 冻结快照看不到本批回写），跨批/缓存复用只取当前选中的成片回执 taskId。
+    const latentPrevTask = String(previousChildId || selectedH3Take(previous)?.taskId || "");
     if ((useVideoContinuation && previous?.result) || latentSave) {
         const clipNumber = plan.numbering?.clipNumber ?? plan.segmentIndex + 1;
         const configured = recordOf(params.selectedVideoModelFieldValues);
@@ -118,30 +202,41 @@ export function continuationFields(
 /** The log and the provider receive the same resolved duration, dimensions and workflow values. */
 export function h3VideoSettings(
     segment: H3Segment, metadata: Record<string, unknown>, params: Record<string, unknown>, runtimeTaskMode: string,
+    numberedDuration?: number,
 ) {
-    // 段时长优先级：显式 params > segment.duration > storyboardShots 求和 > 兜底 5。
-    // v2 段本身常不带 duration（画布段 duration=0），但 storyboardShots[].duration 是
-    // 由 shot.duration_frames/fps 派生的权威值；不从这里取就会一律落 5 秒。
+    const sourceBacked = Boolean(recordOf(segment.productionClipProjection).targetId);
+    const frozenSeconds = Number(segment.duration);
+    if (sourceBacked && (!(Number.isFinite(frozenSeconds) && frozenSeconds > 0)
+        || (numberedDuration !== undefined && (!Number.isFinite(numberedDuration) || Math.abs(frozenSeconds - numberedDuration) > 1e-6)))) {
+        throw new Error("CLIP_TIMING_MISMATCH: 本次运行快照的 Clip 时长与正式镜头时长不一致，请重新预检后提交");
+    }
+    if (sourceBacked && frozenSeconds > FORMAL_CLIP_MAX_SECONDS) throw new Error(`CLIP_DURATION_UNSUPPORTED: 正式 Clip 时长 ${frozenSeconds} 秒超过 ${FORMAL_CLIP_MAX_SECONDS} 秒上限`);
+    // Only standalone H3 can fall back to saved manual parameters or storyboard timing.
     const storyboardSeconds = Array.isArray(segment.storyboardShots)
         ? (segment.storyboardShots as Array<Record<string, unknown>>)
             .reduce((sum: number, shot) => sum + Number(shot?.duration || 0), 0) : 0;
-    const selectedVideoDuration = Number(params.duration)
-        || Number(segment.duration)
-        || (storyboardSeconds > 0 ? Number(storyboardSeconds.toFixed(3)) : 5);
+    const selectedVideoDuration = sourceBacked ? frozenSeconds
+        : Number(params.duration) || frozenSeconds || (storyboardSeconds > 0 ? Number(storyboardSeconds.toFixed(3)) : 5);
     const requestedEngine = String(params.minimaxEngine || params.engine || metadata.minimaxEngine || "auto");
     // 本次运行的分辨率档位（标准 resolution）优先于 Clip 保存值：
     // 只往顶层发 size 会被引擎 fields 里的显式 width/height 覆盖（custom 通道最后写），
     // 所以在这里按共享换算得到 H3 对齐尺寸，直接决定真正写入工作流字段的 width/height。
     const ignoreDramaSize = params.dramaResolutionFallback === true && hasH3WorkflowOutputOverride(params);
     const requestedResolution = ignoreDramaSize ? "" : String(params.resolution ?? "").trim();
+    const savedTier = savedH3ResolutionTier(params.selectedVideoModelFieldValues, String(params.selectedVideoModel || ""));
+    const tierIntent = typeof savedTier === "string"
+        ? (isDramaVideoResolutionTier(requestedResolution) ? requestedResolution : savedTier)
+        : savedTier === null && !requestedResolution ? null : undefined;
     const resolutionTier = requestedResolution ? dramaVideoResolutionToH3(requestedResolution, params.aspectRatio) : null;
     const resolutionDims = resolutionTier ? dramaVideoPixels(resolutionTier.aspectRatio, resolutionTier.megapixels) : null;
     const pixelSize = ignoreDramaSize ? null : parseVideoPixelSize(params.size);
     // A named user tier is authoritative. A numeric resolution next to an
     // already resolved size (Studio pipeline) is a label, not a second tier.
     const requestedSize = (/p$/i.test(requestedResolution) ? resolutionDims : pixelSize) || resolutionDims || pixelSize;
-    const sizeDims = requestedSize || estimateH3Dimensions(params);
-    const selectedVideoParams = {
+    const sizeDims = tierIntent !== undefined ? null : requestedSize || estimateH3Dimensions(params);
+    const selectedVideoParams: { [H3_WORKFLOW_RESOLUTION_TIER]?: import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier | null;
+        [H3_WORKFLOW_RESOLUTION_RATIO]?: unknown; width?: number; height?: number; size?: string; resolution?: string;
+        mode: string; taskMode: string; duration: number; selectedVideoModelFieldValues: unknown } = {
         mode: runtimeTaskMode, taskMode: runtimeTaskMode, duration: selectedVideoDuration,
         selectedVideoModelFieldValues: params.selectedVideoModelFieldValues,
         // 自选视频模型工作流只认 width/height（不认 aspectRatio/megapixels），缺了就
@@ -149,9 +244,12 @@ export function h3VideoSettings(
         ...(sizeDims ? { width: sizeDims.width, height: sizeDims.height } : {}),
         // size/resolution 非 H3_PARAM_KEYS，随请求下发到自选模型工作流
         // （video-dispatcher 的 workflowValues → engine.createVideo）供日志与标准字段映射使用。
-        ...(requestedSize ? { size: `${requestedSize.width}x${requestedSize.height}` }
+        ...(tierIntent !== undefined ? { [H3_WORKFLOW_RESOLUTION_TIER]: tierIntent,
+            [H3_WORKFLOW_RESOLUTION_RATIO]: params.aspectRatio,
+            ...(typeof tierIntent === "string" ? { resolution: tierIntent } : {}) }
+            : requestedSize ? { size: `${requestedSize.width}x${requestedSize.height}` }
             : !ignoreDramaSize && params.size !== undefined ? { size: String(params.size) } : {}),
-        ...(!ignoreDramaSize && params.resolution !== undefined ? { resolution: requestedResolution } : {}),
+        ...(tierIntent === undefined && !ignoreDramaSize && params.resolution !== undefined ? { resolution: requestedResolution } : {}),
     };
     const runTarget: CanvasVideoGenerationInput["runTarget"] = requestedEngine === "auto" ? "hybrid" : requestedEngine === "runninghub" ? "cloud" : "local";
     return { seconds: String(selectedVideoDuration), params: selectedVideoParams, runTarget };
@@ -167,11 +265,14 @@ export function videoModelReferences(actualReferences: Record<string, unknown>[]
 
 function videoModelReference(reference: Record<string, unknown>) {
     const stringValue = (key: string) => typeof reference[key] === "string" && reference[key] ? String(reference[key]) : undefined;
+    const usage = reference.usage === "first_frame" ? "first_frame" as const : reference.usage === "last_frame" ? "last_frame" as const : undefined;
     return {
+        ...(usage ? { usage } : {}),
         ...(stringValue("id") ? { id: stringValue("id") } : {}),
         name: String(reference.name || reference.label || reference.id || "H3 reference"),
         ...(stringValue("url") ? { url: stringValue("url") } : {}),
         ...(stringValue("storageKey") ? { storageKey: stringValue("storageKey") } : {}),
         ...(stringValue("mimeType") ? { mimeType: stringValue("mimeType") } : {}),
+        ...(stringValue("sha256") ? { sha256: stringValue("sha256") } : {}),
     };
 }

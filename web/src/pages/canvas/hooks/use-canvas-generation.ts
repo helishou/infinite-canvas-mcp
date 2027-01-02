@@ -75,6 +75,12 @@ export function useCanvasGeneration(options: GenerationOptions) {
                 metadata: { ...loopOwner.metadata, smart: true, generationMode: mode, loopOutputSlot: true, loopSourceId: loopContext.nodeId,
                     loopOutputGroupId: loopContext.loopOutput.outputGroupId, loopSlotIndex: loopContext.loopOutput.slotIndex },
             } : undefined);
+            if (sourceNode?.metadata?.sharedAssetHistoricalAlias) {
+                const detail=t("productionCanvas.historicalSharedReference");
+                if(loopContext)throw new Error(detail);
+                message.error(detail);
+                return;
+            }
             const generationNodes = loopContext?.initialNodes && sourceNode
                 ? [...loopContext.initialNodes.values()].filter((node) => node.id !== nodeId).concat({
                     ...sourceNode, type: CanvasNodeType.Config,
@@ -161,11 +167,10 @@ export function useCanvasGeneration(options: GenerationOptions) {
                     ? sourceNode.metadata.images?.find((image) => image.id === sourceNode.metadata?.activeImageHistoryId)?.generationSnapshot
                     : undefined;
                 const generationContext = activeImageHistory ? rawGenerationContext : await hydrateNodeGenerationContext(rawGenerationContext, { preserveStorageKeys: mode === "image" });
-                const effectivePrompt = (activeImageHistory && activeImageHistory.prompt.trim() === prompt.trim()
-                    ? activeImageHistory.effectivePrompt
-                    : generationContext.prompt).trim();
+                // Generate uses today’s editor text and its explicit inputs. Frozen request text belongs to Retry.
+                const effectivePrompt = generationContext.prompt;
                 if (runController.signal.aborted) return;
-                if (!effectivePrompt && (mode === "text" || mode === "audio")) {
+                if (!effectivePrompt.trim() && (mode === "text" || mode === "audio")) {
                     if (loopContext) throw new Error("下游节点缺少提示词");
                     return;
                 }

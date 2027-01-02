@@ -1,7 +1,8 @@
+import { continuityUsage } from "./continuity-timeline-model";
 import { continuityEventAnchor } from './continuity-event-anchor';
 type Row = Record<string, any>;
 export const continuityReasonLength = (value: string) => Array.from(value.trim()).length;
-export type ContinuityChangeInput = { shotId: string; factId: string; frame: string; after: string; reason: string; sourceBlockId: string; initialValue?: string };
+export type ContinuityChangeInput = { shotId: string; factId: string; frame: string; after: string; reason: string; sourceBlockId: string; initialValue?: string; newFact?: { subjectId: string; name: string } };
 /** 规范化摘要为准；覆盖行按当前规则摘要校验。 */
 export type ContinuitySourceDigest = string;
 export const continuityDigestRef = (value?: string) => value ? { digest: value, accepted: [value] } : undefined;
@@ -48,4 +49,26 @@ export function continuityChangeFormInput(ledger: Row, shot: Row, factId: string
     let frame = Math.min(last, Math.max(0, visibleStart));
     while (used.has(frame) && frame < last) frame++;
     return { shotId: String(shot.id), factId, frame: String(frame), after: "", reason: "", sourceBlockId: "" };
+}
+
+/** Create the track and its first observed value atomically; never backfill a known initial. */
+export function appendContinuityFirstObservation(ledger: Row, shots: Row[], subjects: Row[], input: ContinuityChangeInput, digest: ContinuitySourceDigest | undefined, makeId: () => string, localAnchor: boolean) {
+    const shot = shots.find(row => row.id === input.shotId);
+    const subject = subjects.find(row => row.id === input.newFact?.subjectId);
+    const entity = subject?.entityRef;
+    const name = input.newFact?.name.trim(), after = input.after.trim();
+    const start = shot && subject ? continuityUsage(shot, String(subject.id)).windows[0]?.start : undefined;
+    if (start === undefined || !entity?.id || !["character", "scene", "asset"].includes(entity.kind) || !name || !after || after === "unknown") {
+        throw new Error("EVENT_FIELDS_REQUIRED");
+    }
+    const facts: Row[] = ledger.facts || [];
+    if (facts.some(row => row.object_kind === entity.kind && row.object_id === entity.id &&
+        String(row.display_name || row.name || row.property || "").trim().toLocaleLowerCase() === name.toLocaleLowerCase())) {
+        throw new Error("FIRST_OBSERVATION_DUPLICATE");
+    }
+    const factId = makeId();
+    const fact = { id: factId, display_name: name, object_kind: entity.kind, object_id: entity.id,
+        allowed_values: [after], value_descriptions: { [after]: after } };
+    return { factId, ...appendContinuityChange({ ...ledger, facts: [...facts, fact] }, shots,
+        { ...input, factId, after, frame: String(start), initialValue: "unknown" }, digest, makeId, true, localAnchor) };
 }

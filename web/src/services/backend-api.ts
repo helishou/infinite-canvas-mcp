@@ -1,12 +1,18 @@
+import {directorReviewPath,directorVisualReviewInput,directorVisualInspectionInput,directorVisualRepairInput,directorVisualRepairPath,directorVisualRepairEditInput} from "@basketikun/canvas-agent/drama/director-review-api";
+import { workAssetImportPath, type ImportWorkAsset, type ImportWorkAssetsInput, type ImportWorkReplacement, type ImportWorkCandidate, type ImportWorkAssetsResult } from "@basketikun/canvas-agent/drama/work-asset-import-api";
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_FOLDERS_PATH, assetLibraryPath, assetLibraryItemPath, assetLibraryFolderPath, type AssetScope, type AssetWriteContext, type AssetWriteReceipt } from "@basketikun/canvas-agent/asset-library-api";
 import type { DirectorSubagentInput, DirectorSubagentSummary, DirectorSubagentResult } from "@basketikun/canvas-agent/agent/delegation";
 /** 总后台 API client（Web 端）。 */
 
+import { productionOwnerPath, productionReceiptPath, PRODUCTION_EDIT_SUFFIX, PRODUCTION_PUBLISH_SUFFIX, PRODUCTION_RESTORE_SUFFIX, PRODUCTION_PREFLIGHT_SUFFIX } from "@basketikun/canvas-agent/drama/production-owner";
+import { canvasOpsPath, canvasReceiptPath, canvasCommandBody, canvasReferenceAssetsPath, type CanvasCommandReceipt, type CanvasOperationReceipt } from "@basketikun/canvas-agent/collaboration-api";
+import { pipelineRequest, pipelineStatusPath, startSchema, PIPELINE_REWRITE_SCRIPT_PATH, type PipelineOptions, type PipelineStartInput, type PipelineDelivery, type VersionedApproval, type PipelineRewriteScript, type PipelineAction, type ScriptProposalReview, type ScriptReviewDecisionInput, scriptProposalReviewPath } from "@basketikun/canvas-agent/drama/pipeline-api";
 import { getBackendTokenShared } from "@/lib/backend-token";
 import { backendConnection } from "@/lib/backend-connection";
 import { coalesceInFlightRequest } from "@/lib/in-flight-request";
 import { nanoid } from "nanoid";
-import type { CanvasGenerationCommand, CanvasGenerationStartResult, CanvasLoopPrepare } from "@basketikun/canvas-agent/generation-contract";
-import { CANVAS_GENERATION_BATCH_PATH, CANVAS_GENERATION_PATH, CANVAS_LOOP_PREPARE_PATH, CANVAS_TASKS_PATH, canvasTaskActionPath, canvasTaskPath, h3ConfirmationPath } from "@basketikun/canvas-agent/generation-api";
+import type { CanvasGenerationCommand, CanvasGenerationBatchTarget, CanvasGenerationBatchResult, H3ConfirmationInput, H3StopBinding, H3ReleasedBinding, CanvasGenerationStartResult, CanvasLoopPrepare, DialogueAwareWarning } from "@basketikun/canvas-agent/generation-contract";
+import { H3_EXECUTION_PREVIEW_PATH, canvasTaskListPath, canvasTaskReceiptPath, canvasTaskStatusPath, type CanvasTaskQuery, CANVAS_GENERATION_BATCH_PATH, CANVAS_GENERATION_PATH, CANVAS_LOOP_PREPARE_PATH, CANVAS_TASKS_PATH, canvasTaskActionPath, canvasTaskPath, h3ConfirmationPath } from "@basketikun/canvas-agent/generation-api";
 import { ensureCanvasDraftLease } from "@/lib/canvas/canvas-draft-session";
 import { browserOperationName, watchSlowBrowserOperation } from "@/lib/slow-operation-monitor";
 import type { EpisodeProductionData, ProductionOperation, DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
@@ -157,7 +163,7 @@ export type BackendRuntimeTask = {
     progress: number;
     input?: Record<string, unknown>;
     params?: Record<string, unknown>;
-    result?: { media?: BackendMediaResult[]; images?: BackendMediaResult[]; texts?: Array<{ index?: number; content: string }>; confirmation?: { revision: number; pending: Array<{ nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string; firstPassStorageKey?: string }> } } | null;
+    result?: { media?: BackendMediaResult[]; images?: BackendMediaResult[]; texts?: Array<{ index?: number; content: string }>; studioPromptWriteback?: { ok: boolean; operationId?: string; revision?: number; error?: string }; confirmation?: { revision: number; pending: Array<{ nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string; firstPassStorageKey?: string }> } } | null;
     outputs?: Array<Record<string, unknown>>;
     error?: string | null;
     /** 影策媒体恢复：结果已落凭证、失败后可通过「重试保存」只重放回写（不重新生成/扣费）。 */
@@ -177,11 +183,17 @@ export type BackendTaskLivePreview = {
     source?: "step" | "node";
     promptId?: string;
     updatedAt?: number;
+    sourceTaskId?: string;
+    parentTaskId?: string;
+    projectId?: string;
+    canvasNodeId?: string;
+    segmentId?: string;
 };
 
 /** 所有画布生成来源共用的任务提交客户端。 */
 export async function startCanvasGeneration(input: CanvasGenerationCommand, signal?: AbortSignal) {
-    const result = await request<{ ok: boolean } & CanvasGenerationStartResult>("POST", CANVAS_GENERATION_PATH, input, { signal });
+    const command = input.operation === "h3-run" ? { ...input, manualSavedInput: true as const } : input;
+    const result = await request<{ ok: boolean } & CanvasGenerationStartResult>("POST", CANVAS_GENERATION_PATH, command, { signal });
     try {
         const [{ useProductionWorkspaceStore }, { useProductionFollowStore }] = await Promise.all([import("@/stores/use-production-workspace-store"), import("@/stores/use-production-follow-store")]);
         const context = useProductionWorkspaceStore.getState().context;
@@ -198,22 +210,18 @@ export async function startCanvasGeneration(input: CanvasGenerationCommand, sign
     return result;
 }
 
-export type CanvasGenerationBatchResult = {
-    ok: boolean;
-    tasks: Array<{ nodeId: string; segmentId: string; segmentIds?: string[]; taskId: string; executor?: string; plans?: number }>;
-    failures: Array<{ nodeId: string; segmentId: string; error: string; code?: string }>;
-};
+export type { CanvasGenerationBatchOutcome, CanvasGenerationBatchResult } from "@basketikun/canvas-agent/generation-contract";
 
 /**
  * 一次请求提交多个 Clip：与逐段提交等价（同一 command，各自 nodeId/segmentId），
  * 但只走一次 HTTP、只解析一次画布，避免 18 段全选时把后端单线程占满。
  */
-export async function startCanvasGenerationBatch(input: CanvasGenerationCommand, targets: Array<{ nodeId: string; segmentId: string }>, signal?: AbortSignal) {
+export async function startCanvasGenerationBatch(input: CanvasGenerationCommand, targets: CanvasGenerationBatchTarget[], signal?: AbortSignal) {
     // 常量来自共享契约 dist：开发环境偶发拿到旧 dist 时它是 undefined，退化成字面路径也不会发错地址。
-    return request<CanvasGenerationBatchResult>("POST", CANVAS_GENERATION_BATCH_PATH || "/canvas/generation/batch", { command: input, targets }, { signal });
+    return request<CanvasGenerationBatchResult>("POST", CANVAS_GENERATION_BATCH_PATH, { command: { ...input, manualSavedInput: true }, targets }, { signal });
 }
 export function previewH3Generation(input: CanvasGenerationCommand) {
-    return request<import('@basketikun/canvas-agent/generation-contract').H3ExecutionPreview>('POST', '/canvas/generation/h3-preview', input);
+    return request<import('@basketikun/canvas-agent/generation-contract').H3ExecutionPreview>('POST', H3_EXECUTION_PREVIEW_PATH, { ...input, manualSavedInput: true });
 }
 
 export type CanvasLoopPrepareResult = { runId: string; outputGroupId: string; slotNodeIds: string[]; totalRounds: number };
@@ -286,6 +294,12 @@ export function fetchBackendProjects(summary = false) {
     return sharedGet<{ ok: boolean; projects?: Record<string, unknown>[] }>(`/canvas/projects${summary ? "?summary=true" : ""}`);
 }
 
+export type SelectedClipOutputReviewReason = "missing_timing" | "schedule_issue" | "missing_prompt" | "missing_fingerprint" | "incomplete_status" | "input_comparison_unavailable" | "selected_media_changed";
+export type SelectedClipOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only" | "none";
+export function fetchSelectedClipOutputs(id: string, signal?: AbortSignal) {
+    return request<{ projectId: string; revision: number; selectedOutputs: Array<{ nodeId: string; segmentId: string; state: SelectedClipOutputState; reviewReason?: SelectedClipOutputReviewReason }> }>(
+        "GET", `/canvas/projects/${encodeURIComponent(id)}?view=selected-outputs`, undefined, { signal });
+}
 export function fetchBackendProject(id: string, summary = false, signal?: AbortSignal) {
     return request<{ ok: boolean; project: Record<string, unknown> }>("GET", `/canvas/projects/${encodeURIComponent(id)}${summary ? "?summary=true" : ""}`, undefined, { signal });
 }
@@ -317,18 +331,13 @@ export function deleteBackendDramaProject(id: string, freeCanvasIds: string[] = 
 }
 
 /** 跨作品素材导入：按真值节点把来源剧目共享画布的角色/场景/道具复制进本项目共享资产画布。 */
-export type WorkAssetImport = {
-    sourceNodeId: string;
-    kind: "character" | "scene" | "prop";
-    name: string;
-    description?: string;
-    aliases?: string[];
-    storageKeys: string[];
-};
-export function importWorkAssets(dramaId: string, payload: { sourceDramaId: string; assets: WorkAssetImport[]; matchByName?: boolean; replaceExisting?: boolean }) {
-    return request<{ ok: boolean; imported: number; replaced?: number; skipped: number | Array<{ item: string; reason: string }>; nodes: Array<{ nodeId: string; kind: string; name: string }> }>(
+export type WorkAssetImport = ImportWorkAsset;
+export type WorkAssetReplacement = ImportWorkReplacement;
+export type WorkAssetCandidate = ImportWorkCandidate;
+export function importWorkAssets(dramaId: string, payload: ImportWorkAssetsInput) {
+    return request<ImportWorkAssetsResult>(
         "POST",
-        `/drama/projects/${encodeURIComponent(dramaId)}/import-work-assets`,
+        workAssetImportPath(dramaId),
         payload,
     );
 }
@@ -349,6 +358,7 @@ export type DramaEpisode = {
     updatedAt: string;
     /** 强一致分集：本集覆盖的稳定章节 ID。 */
     chapterIds?: string[];
+    finalResource?: string;
 };
 
 export function fetchBackendDramaEpisodes(dramaId: string, signal?: AbortSignal) {
@@ -451,7 +461,7 @@ export function fetchBackendCanvasDrama(projectId: string) {
 
 export type DramaSourceFormat = "novel" | "script" | "storyboard";
 
-export function createBackendDramaEpisode(dramaId: string, input: { episodeNumber: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: DramaSourceFormat | string; sourceText?: string; canvasId?: string | null }) {
+export function createBackendDramaEpisode(dramaId: string, input: { episodeNumber: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: DramaSourceFormat | string; sourceText?: string; chapterIds?: string[]; canvasId?: string | null }) {
     return request<{ ok: boolean; episode?: DramaEpisode }>("POST", `/drama/projects/${encodeURIComponent(dramaId)}/episodes`, input);
 }
 
@@ -553,8 +563,8 @@ export function fetchDramaSourceChapterMeta(dramaId: string, signal?: AbortSigna
         chapters: Array<Pick<DramaSourceChapter, "id" | "chapterIndex" | "title" | "chars">>;
     }>(`/drama/${encodeURIComponent(dramaId)}/planning/chapters?include=meta`, signal);
 }
-export function patchDramaPlanningSource(dramaId: string, sourceScript: string, expectedUpdatedAt?: string) {
-    return request<{ ok: boolean; updatedAt?: string; applied?: string[] }>("PATCH", `/drama/${encodeURIComponent(dramaId)}/planning`, { sourceScript, ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}) });
+export function patchDramaPlanningSource(dramaId: string, sourceScript: string, expectedUpdatedAt?: string, sourceFormat?: DramaSourceFormat) {
+    return request<{ ok: boolean; updatedAt?: string; applied?: string[]; chapters?: number }>("PATCH", `/drama/${encodeURIComponent(dramaId)}/planning`, { sourceScript, ...(sourceFormat ? { sourceFormat } : {}), ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}) });
 }
 
 /**
@@ -716,38 +726,121 @@ export type EpisodeProductionSnapshot = Omit<EpisodeProductionData, "scenes" | "
 export type EpisodeProduction = { episodeId: string; revision: number; draft: EpisodeProductionSnapshot; published: EpisodeProductionSnapshot | null; publishedVersion: number; updatedAt: string; archivedAt?: string | null; storageFormat?: "v2-single-source" | "v2-projection-migration-required"; publishedFormatStatus?: "legacy-maintenance-required"; impact?: { changedSceneIds: string[]; affectedShotIds: string[]; imageShotIds: string[]; clipGroupIds: string[]; missingAssetNodeIds: string[]; assetIds?: string[] }; clipRefreshes?: ProductionClipRefreshReceipt[]; replayed?: boolean };
 export type ProductionTarget = string | { projectId: string } | { sceneId: string };
 export type ProductionCanvasContext = { role: "ordinary" | "episode" | "scene" | "shared-assets" | "standalone"; canvasId: string; dramaId?: string; episodeId?: string; sceneId?: string; owner?: { kind: "episode" | "canvas" | "scene"; id: string }; sharedAssetCanvasId?: string | null };
-export function fetchProductionCanvasContext(id: string) { return sharedGet<{ ok: boolean; context: ProductionCanvasContext }>(`/canvas/projects/${encodeURIComponent(id)}/production-context`); }
+export function fetchProductionCanvasContext(id: string, signal?: AbortSignal) { return sharedGet<{ ok: boolean; context: ProductionCanvasContext }>(`/canvas/projects/${encodeURIComponent(id)}/production-context`, signal); }
 export function ensureEpisodeCanvas(id: string) { return request<{ ok: boolean; project: Record<string, unknown>; context: ProductionCanvasContext }>("POST", `/drama/episodes/${encodeURIComponent(id)}/canvas/ensure`, {}); }
 export function ensureSharedAssetCanvas(id: string) { return request<{ ok: boolean; project: Record<string, unknown>; context: ProductionCanvasContext }>("POST", `/drama/projects/${encodeURIComponent(id)}/asset-canvas/ensure`, {}); }
-export function prepareProductionTargets(owner: ProductionTarget, expectedRevision: number, targets: string[], operationId: string) { return request<{ ok: boolean; production: EpisodeProduction; mediaSubmitted: false }>("POST", `${productionPath(owner)}/prepare-targets`, { expectedRevision, targets, operationId }); }
+export function prepareProductionTargets(owner: ProductionTarget, expectedRevision: number, targets: string[], operationId: string) { return request<{
+    ok: boolean; production: EpisodeProduction; mediaSubmitted: false;
+    referenceSync?: Array<{ targetId: string; projected?: boolean; diagnostics: Array<{ code: string; message: string }> }>;
+}>("POST", `${productionPath(owner)}/prepare-targets`, { expectedRevision, targets, operationId }); }
 export function arrangeProductionScene(owner: ProductionTarget, expectedRevision: number, sceneId: string, operationId: string) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(owner)}/arrange-scene`, { expectedRevision, sceneId, operationId }); }
 export type ApprovedSharedAsset = { id: string; assetId: string; dramaId: string; sourceProjectId: string; sourceNodeId: string; sourceVersion: number; storageKey: string; sha256: string; snapshot: { title: string; content?: string; metadata?: Record<string, any> }; evidence: string; reviewStatus: "unreviewed" | "approved"; createdAt: string };
+export type DramaAssetCoverageDemand = {
+    kind: "character" | "scene" | "prop"; name: string; entityId?: string; assetId?: string;
+    shotIds: string[]; visualShotIds: string[]; voiceShotIds: string[]; requiresImage: boolean;
+    status: "registered" | "missing" | "ambiguous" | "unresolved"; shared: boolean;
+};
+export type DramaAssetCoverage = {
+    dramaId: string;
+    episodes: Array<{ episodeId: string; episodeNumber: number; archived: boolean; issue?: string; demands: DramaAssetCoverageDemand[];
+        counts: { character: number; scene: number; prop: number; registered: number; shared: number; unresolved: number } }>;
+    catalog: Array<{ assetId: string; kind: DramaAssetCoverageDemand["kind"]; sourceProjectId: string; sourceNodeId: string; sourceRole: "canonical" | "unresolved" }>;
+};
+export function fetchDramaAssetCoverage(dramaId: string, signal?: AbortSignal) {
+    return sharedGet<{ ok: boolean; coverage: DramaAssetCoverage }>(`/drama/projects/${encodeURIComponent(dramaId)}/production/asset-coverage`, signal);
+}
 export function fetchProductionSharedAssets(owner: ProductionTarget, signal?: AbortSignal) { return request<{ ok: boolean; assets: ApprovedSharedAsset[]; versions: ApprovedSharedAsset[] }>("GET", `${productionPath(owner)}/shared-assets`, undefined, { signal }); }
 /** 单个设定的真实版本记录：drama_asset_versions 按 (dramaId, assetId) 只读查询，含 storage_key/来源/快照。 */
+export type PortraitVisualEvidence = { version: 1; storageKey: string; sha256: string; model: string; inspectedAt: string;
+    semanticAuthority: "model_observation"; traits: { face: string; hair: string; clothing: string; accessories: string; body: string; visibility: string; uncertainties: string[] } };
+export type PortraitAuthority = { status: "confirmed" | "unconfirmed"; primaryStorageKey?: string;
+    portraits: Array<{ storageKey: string; sha256: string; primary: boolean; confirmation: "locked" | "reviewed" }>;
+    visualAnalysis: "unknown" | "observed"; visualEvidence?: PortraitVisualEvidence };
+export function fetchCharacterPortraitAuthority(dramaId: string, sourceProjectId: string, sourceNodeId: string, signal?: AbortSignal) {
+    return request<{ ok: true; assetId: string; sourceProjectId: string; sourceNodeId: string; authority: PortraitAuthority }>("GET",
+        `/drama/projects/${encodeURIComponent(dramaId)}/portrait-authority?sourceProjectId=${encodeURIComponent(sourceProjectId)}&sourceNodeId=${encodeURIComponent(sourceNodeId)}`, undefined, { signal });
+}
+export function inspectCharacterPortrait(dramaId: string, input: { assetId: string; sourceProjectId: string; sourceNodeId: string; storageKey: string; sha256: string; model: string }) {
+    return request<{ ok: true; evidence: PortraitVisualEvidence }>("POST", `/drama/projects/${encodeURIComponent(dramaId)}/portrait-authority/inspect`, input);
+}
 export function fetchDramaAssetVersions(dramaId: string, assetId: string) {
     return sharedGet<{ ok: boolean; assetId: string; versions: ApprovedSharedAsset[] }>(`/drama/projects/${encodeURIComponent(dramaId)}/asset-versions?assetId=${encodeURIComponent(assetId)}`);
 }
 export type SharedAssetPromotionPreview = { episodeId: string; episodeRevision: number; publishedVersion: number; sourceHash: string; sourceCanvasId: string; sourceCanvasRevision: number; sourceNodeId: string; assetId: string; assetName: string; storageKey: string; sha256: string; evidence: string; reviewStatus: "unreviewed" | "approved"; sourceGenerationTaskId: string; dramaId: string; sharedCanvasId: string | null; sharedCanvasRevision: number | null; targetNodeId: string; approvedId: string | null; eligible: true };
 export function previewProductionSharedAssetPromotion(owner: ProductionTarget, assetId: string, expectedRevision: number) { return request<{ ok: boolean; preview: SharedAssetPromotionPreview; mediaSubmitted: false }>("POST", `${productionPath(owner)}/shared-assets/promotions/preview`, { assetId, expectedRevision }); }
 export function promoteExistingProductionSharedAsset(owner: ProductionTarget, input: { assetId: string; expectedRevision: number; expectedSourceCanvasRevision: number; expectedSharedCanvasRevision: number | null; operationId: string }) { return request<{ ok: boolean; promotion: { approvedId: string; canvasId: string; nodeId: string; replayed: boolean }; mediaSubmitted: false }>("POST", `${productionPath(owner)}/shared-assets/promotions`, input); }
-const productionPath = (target: ProductionTarget) => typeof target === "string"
-    ? `/drama/episodes/${encodeURIComponent(target)}/production`
-    : "sceneId" in target
-        ? `/drama/scenes/${encodeURIComponent(target.sceneId)}/production`
-        : `/canvas/projects/${encodeURIComponent(target.projectId)}/production`;
+const productionPath = (target: ProductionTarget) => productionOwnerPath(typeof target === "string"
+    ? { kind: "episode", id: target }
+    : "sceneId" in target ? { kind: "scene", id: target.sceneId } : { kind: "canvas", id: target.projectId });
 export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId), signal); }
+export type DirectorVisualDecision = "consistent" | "needs_repair" | "uncertain";
+export type DirectorReviewImage = {id:string;ordinal:number;role:string;usage?:string;purpose?:string[];label:string;storageKey:string;sha256:string|null;verified:string|null};
+export type DirectorSubmissionEvidence = {basis:"recorded_submission"|"historical_log";authoredPromptComparison:"same"|"different"|"unavailable";orderedImageComparison:"same"|"different"|"unavailable";images:DirectorReviewImage[]};
+export type DirectorReviewScope = { level:"current_references"|"media_only"|"unavailable"; reason?:string; historicalInputs:"recorded"|"legacy"|"unavailable"; verifiedHistoricalReferences:number; verifiedCurrentReferences:number };
+export type DirectorTakeLineage={kind:"audio_repair"|"manual_edit";sourceStorageKey:string;sourceSha256:string;operationId:string;sourceArchiveVerified:boolean};
+export type DirectorReviewProvenance = { state:"local_verified"|"inherited_verified"|"adopted_verified"|"recoverable"|"unverified"|"rejected"; reason?:string; eligible:boolean; takeVersion?:number; takeSha256?:string; inherited?:{sourceEpisodeId:string;sourceProjectId:string;sourceNodeId:string;sourceSegmentId:string;sourceTargetId:string;sourceVersion:number;sourceTaskId:string;sha256:string;operationId:string} };
+export type DirectorContinuityEdge = { storageKey:string; sha256:string; sampleTimesMs:number[] };
+export type DirectorContinuityReport = {
+    leftTargetId:string; rightTargetId:string; leftClipNumber:number; rightClipNumber:number;
+    status:"not_checked"|"insufficient"|"reviewed_usable"|"reviewed_revise"|"reviewed_undecided";
+    basis?:string|null; transition?:string; crossScene?:boolean; reason?:string; legacyReview?:"usable"|"revise"|"undecided"|null; plannedBoundary?:unknown; left?:DirectorContinuityEdge|null; right?:DirectorContinuityEdge|null;
+};
+export type DirectorPromptReport = {
+    episodeId: string; productionRevision: number; canvasRevision: number | null; sourceHash: string;
+    mediaSubmitted: false; semanticVerified: false;
+    continuity?: DirectorContinuityReport[];
+    nextEpisodeContinuity?: {leftEpisodeId:string;rightEpisodeId:string;leftTargetId:string;rightTargetId:string|null;status:"not_checked"|"insufficient";left?:DirectorContinuityEdge|null;right?:DirectorContinuityEdge|null;transition?:string;crossScene?:boolean;reason?:string}|null;
+    clips: Array<{ targetId: string; clipNumber: number; duration: number | null; shotIds: string[];
+        promptSha256: string | null; inputFingerprint: string | null; technicalStatus: string;
+        semanticReview: "not_reviewed"; visualReview: "not_reviewed" | DirectorVisualDecision;
+        reviewScope?: DirectorReviewScope;
+        reviewBasis?:string|null;modelObservation?:{model:string;sampleTimesMs?:number[];referenceEvidence?:Array<{referenceIndex:number;source:"current"|"historical"|"both"}>;observation:{verdict:string;observations:Array<{sampleIndex:number;referenceIndex:number|null;note:string}>;limitations:string[]}}|null;visualReceipt?:{decision:DirectorVisualDecision;note:string;reviewedAt:string}|null;
+        repairEdit?:{operationId:string;reviewBasis:string;note:string}|null;
+        reviewReferences?:DirectorReviewImage[];
+        references: Array<{ ordinal: number; role: string; purpose: string[]; sha256: string | null }>;
+        issues: Array<{ code: string; severity: "error" | "warning" | "unknown"; message: string }>;
+        selectedVideo: { storageKey: string; state: string; sha256: string | null; reviewSelectionId?:string|null; durationMs: number | null; sampleTimesMs: number[]; generationLogId: string | null; selectedGenerationLogId?:string|null; provenance?:DirectorReviewProvenance|null; takeLineage?:DirectorTakeLineage|null; submissionEvidence?:DirectorSubmissionEvidence|null; submitted: { model: string | null; workflow: string | null; taskId: string | null; promptSha256: string | null } | null } | null }>;
+};
+export function fetchDirectorPromptAudit(episodeId: string, targetId?: string, signal?: AbortSignal) {
+    return request<{ ok: true } & DirectorPromptReport>("GET",
+        directorReviewPath(episodeId,"director-prompt-audit")+(targetId ? "?targetId="+encodeURIComponent(targetId) : ""), undefined, { signal });
+}
+export function repairDirectorVisualSegment(dramaId:string,episodeId:string,targetId:string,basis:string,editOperationId?:string) {
+    return request<{ok:true;requested:number;created:number;reused:number;replayed?:boolean}>("POST",directorVisualRepairPath(dramaId),directorVisualRepairInput.parse({episodeId,targetId,basis,editOperationId}));
+}
+export function fetchDirectorVisualRepairDraft(episodeId:string,targetId:string,basis:string,signal?:AbortSignal){
+    return request<{ok:true;targetId:string;basis:string;prompt:string;mediaSubmitted:false}>("GET",directorReviewPath(episodeId,"director-visual-repair-edit")+"?"+new URLSearchParams({targetId,basis}),undefined,{signal});
+}
+export function saveDirectorVisualRepairEdit(episodeId:string,input:{targetId:string;basis:string;prompt:string;operationId:string}){
+    return request<{ok:true;receipt:{operationId:string;reviewBasis:string};replayed:boolean;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-repair-edit"),directorVisualRepairEditInput.parse(input));
+}
+export function inspectDirectorVideo(episodeId:string,input:{targetId:string;basis:string;model:string}) {
+    return request<{ok:true;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-inspection"),directorVisualInspectionInput.parse(input));
+}
+export function saveDirectorVisualReview(episodeId:string,input:{targetId:string;basis:string;decision:DirectorVisualDecision;note:string;operationId:string}) {
+    return request<{ok:true;mediaSubmitted:false}>("POST",directorReviewPath(episodeId,"director-visual-review"),directorVisualReviewInput.parse(input));
+}
 export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
+export type StudioSubmissionReference = StudioSubmissionImage & {mediaType:string;role:string;usage:string;sha256:string|null;materialized:boolean;verified?:boolean};
+export type StudioSubmissionPreview = {ok:boolean;mediaSubmitted:false;images:StudioSubmissionImage[];compiledPrompt:string;authoredPrompt:string;warnings?:DialogueAwareWarning[];tailFrameConstraint?:"soft_reference"|"none";
+    submissionPreview:{basis:"planned";model:string;workflow:null;engine:null;routeTarget:string;taskMode:string;duration:number;width:number|null;height:number|null;resolution:string|null;requiresMaterialization:boolean;referenceInputs:StudioSubmissionReference[]}};
+export type StudioSubmissionReceipt = {basis:"unavailable"|"recorded_submission"|"historical_log";reason?:string;targetId:string;storageKey?:string|null;sha256?:string|null;generationLogId?:string|null;selectedGenerationLogId?:string|null;provenance?:DirectorReviewProvenance|null;takeLineage?:DirectorTakeLineage|null;taskId?:string|null;currentPrompt?:string|null;authoredPrompt?:string|null;compiledPrompt?:string|null;providerPrompt?:string|null;model?:string|null;workflow?:string|null;route?:Record<string,string>;parameters?:Record<string,unknown>;referenceInputs?:StudioSubmissionReference[];providerRouteRecorded?:boolean};
+export function fetchStudioSubmissionReceipt(episodeId:string,targetId:string,signal:AbortSignal) {
+    return request<{ok:true}&StudioSubmissionReceipt>("GET",`${productionPath(episodeId)}/segment-submission-receipt?targetId=${encodeURIComponent(targetId)}`,undefined,{signal});
+}
 export function previewStudioSubmission(episodeId: string, input: {
     canvasId: string; targetId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number; prompt: string;
 }, signal: AbortSignal) {
-    return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string }>(
+    return request<StudioSubmissionPreview>(
         "POST", `${productionPath(episodeId)}/segment-submission-preview`, input, { signal });
 }
 type StudioResolutionTier = import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier;
 type StudioResolutionDimensions = { width: number; height: number };
 export type StudioClipVideoResolution = {
     revision: number | null; model: string; aspectRatio: string; explicit: boolean; tier: StudioResolutionTier | null;
-    effective: StudioResolutionDimensions | null; options: Array<StudioResolutionDimensions & { tier: StudioResolutionTier }>; reason?: string;
+    effective: StudioResolutionDimensions | null; firstPassEstimate?: StudioResolutionDimensions;
+    options: Array<{ width: number | null; height: number | null; tier: StudioResolutionTier; firstPassEstimate?: StudioResolutionDimensions }>;
+    reason?: string; capability?: "verified" | "unverified" | "unsupported"; editable?: boolean;
 };
 const studioResolutionPath = (episodeId: string) => `${productionPath(episodeId)}/segment-video-resolution`;
 export function fetchStudioClipVideoResolution(episodeId: string, targetId: string, signal?: AbortSignal) {
@@ -756,7 +849,13 @@ export function fetchStudioClipVideoResolution(episodeId: string, targetId: stri
 export function saveStudioClipVideoResolution(episodeId: string, input: {
     targetId: string; model: string; expectedCanvasRevision: number; tier: StudioResolutionTier | null;
 }) {
-    return request<{ ok: boolean; mediaSubmitted: false }>("POST", studioResolutionPath(episodeId), { ...input, operationId: nanoid() });
+    return request<{ ok: boolean; mediaSubmitted: false; pending?: boolean }>("POST", studioResolutionPath(episodeId), { ...input, operationId: nanoid() });
+}
+export function saveStudioClipVideoResolutions(episodeId: string, input: {
+    targetIds: string[]; expectedCanvasRevision: number; tier: StudioResolutionTier;
+}) {
+    return request<{ ok: boolean; mediaSubmitted: false; applied: string[]; fallback: string[]; pending?: string[] }>("POST", studioResolutionPath(episodeId),
+        { ...input, operationId: nanoid() });
 }
 export type StudioClipVideoModels = { models: Record<string, string>; explicit: Record<string, string> };
 export type StudioClipVideoModelReceipt = {
@@ -770,7 +869,7 @@ export function saveStudioClipVideoModels(episodeId: string, segmentIds: string[
     return request<{ ok: boolean; mediaSubmitted: false } & StudioClipVideoModelReceipt>("POST", `${productionPath(episodeId)}/segment-video-models`,
         { operationId, segmentIds, model });
 }
-export function fetchProductionOperationReceipt(owner: ProductionTarget, operationId: string) { return request<{ ok: boolean; found: boolean; production?: EpisodeProduction }>("GET", `${productionPath(owner)}/operations/${encodeURIComponent(operationId)}/receipt`); }
+export function fetchProductionOperationReceipt(owner: ProductionTarget, operationId: string) { return request<{ ok: boolean; found: boolean; production?: EpisodeProduction }>("GET", productionReceiptPath(productionPath(owner), operationId)); }
 
 // ── 制作稿版本对比：全部字段由后端从 episode_production_versions.snapshot_json 真派生，前端只渲染 ──
 export type VersionCompareSummary = {
@@ -798,6 +897,8 @@ export type CompareEntityChange = { id: string; fields: CompareFieldChange[] };
 export type ComparePromptChange = { id: string; fromHash: string; toHash: string };
 /** 逐clip成片真值：storageKey/durationMs 都来自 clip_video_versions（画布段结果 + media_files）。 */
 export type ClipVideoTruth = {
+    outputState?: SelectedClipOutputState;
+    inputOutdated?: boolean;
     clipId: string; segmentId: string; title: string; storageKey: string; durationMs: number | null;
     /** 前端统一派生按 targetId 对齐制作稿段；后端 clipId 即制作稿 segment id，在读取侧补齐。 */
     targetId?: string;
@@ -868,7 +969,27 @@ export async function fetchProductionClipNumbers(owner: ProductionTarget) {
     } while (cursor);
     return clipNumbers;
 }
-export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/ops`, { operationId, expectedRevision, ops }); }
+export type EpisodeSplitInput = { afterTargetIds: string[]; titles?: string[] };
+export type EpisodeSplitPlan = { sourceEpisodeId: string; planHash: string; groups: Array<{ episodeId: string; episodeNumber: number; title: string; targetIds: string[]; selectedVideos: number }>; blockedIssues: string[]; predictedNewVideoGenerations: 0 };
+export async function previewEpisodeSplit(episodeId: string, input: EpisodeSplitInput) {
+    const result = await request<EpisodeSplitPlan | { preview: EpisodeSplitPlan }>("POST", `${productionPath(episodeId)}/split-preview`, input);
+    return "preview" in result ? result.preview : result;
+}
+export function applyEpisodeSplit(episodeId: string, input: EpisodeSplitInput & { expectedPlanHash: string; operationId: string }) {
+    return request<EpisodeSplitPlan & { applied: true; replayed: boolean }>("POST", `${productionPath(episodeId)}/split`, input);
+}
+export type StudioFinalCompose = {
+    canvasId: string; previousFinal: { storageKey: string; at: string; episodeStorageKey: string }; storageKey: string; taskId?: string;
+    clips: Array<{ targetId: string; nodeId: string; segmentId: string; storageKey: string; duration: number; generationLogId: string }>;
+};
+export function commitStudioFinal(episodeId: string, input: StudioFinalCompose) {
+    return request<{ ok: boolean; storageKey: string }>("POST", `${productionPath(episodeId)}/final-compose`, { ...input, operationId: nanoid() });
+}
+export function preflightStudioAssetCreate(episodeId: string, command: { expectedRevision: number; operationId: string; ops: ProductionOperation[] }) {
+    const { expectedRevision, operationId, ops } = command;
+    return request<{ ok: boolean; preflight: { diagnostics?: unknown[] } }>("POST", productionPath(episodeId) + PRODUCTION_PREFLIGHT_SUFFIX, { action: "edit", request: { expectedRevision, operationId, ops } });
+}
+export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid(), editOnly = false) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_EDIT_SUFFIX, { operationId, expectedRevision, ops, ...(editOnly ? { editOnly: true } : {}) }); }
 // ── 段视频后处理重跑（对齐影策 ReprocessDramaSegmentVideo，本地不调模型不扣费）──────────
 /** GET 只读预览：前端据此决定「重新处理视频」按钮是否可用；不产生任何写入。 */
 export type SegmentVideoReprocessPreview = {
@@ -913,6 +1034,10 @@ export function reprocessSegmentVideo(episodeId: string, segmentId: string) {
 
 /** 批量生成前只读体检（影策 preflight 移植）：逐段绿/黄/红 + issues，不创建任务、不写库、不扣费。 */
 export type VideoPrerunItem = {
+    engineCheck?: {
+        model: string; status: "verified_model" | "missing" | "unverified" | "incompatible";
+        resolvedModel?: string; workflowRevision?: string; runner: "not_verified";
+    };
     index: number;
     nodeId: string;
     segmentId: string;
@@ -920,14 +1045,19 @@ export type VideoPrerunItem = {
     targetId?: string;
     episodeId?: string;
     referenceCount?: number;
+    videoGeometry?: { requested: { width: number | null; height: number | null; mode: string; seconds: number; tier?: string; firstPassEstimate?: StudioResolutionDimensions }; previous: { width: number; height: number; durationMs: number | null } | null };
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];
+    dialogueWarnings?: DialogueAwareWarning[];
     spec?: string;
     quote?: string;
     note?: string;
 };
 export type VideoPrerunReport = {
+    /** Identity of the exact successful batch execution preflight. */
+    planHash?: string;
+    executionOnly?: boolean;
     ok: boolean;
     failed: number;
     warnings: number;
@@ -938,7 +1068,8 @@ export type VideoPrerunReport = {
     summary: string;
     next: string;
 };
-export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }> } = {}, signal?: AbortSignal) {
+export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }>;
+    execution?: Pick<CanvasGenerationCommand, "skipCompleted" | "forceRegenerate" | "params" | "manualSavedInput" | "executionOnly"> } = {}, signal?: AbortSignal) {
     return request<VideoPrerunReport>(
         "POST",
         `/drama/episodes/${encodeURIComponent(episodeId)}/prerun`,
@@ -948,12 +1079,12 @@ export function prerunEpisode(episodeId: string, options: { model?: string; incl
 }
 
 export function previewEpisodeProductionImpact(episodeId: ProductionTarget, stage: "script" | "shots" | "director") { return request<{ ok: boolean; impact: NonNullable<EpisodeProduction["impact"]> }>("GET", `${productionPath(episodeId)}/impact?stage=${stage}`); }
-export function publishEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, stage: "script" | "shots" | "director", operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/publish`, { operationId, expectedRevision, stage }); }
+export function publishEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, stage: "script" | "shots" | "director", operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_PUBLISH_SUFFIX, { operationId, expectedRevision, stage }); }
 export function fetchEpisodeProductionVersions(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; versions: Array<{ version: number; stage: "script" | "shots" | "director"; impact: NonNullable<EpisodeProduction["impact"]>; createdAt: string }> }>(`${productionPath(episodeId)}/versions`, signal); }
 export type ProductionSceneArchive = { archiveId: string; sceneId: string; sceneTitle: string; deletedAt: string; expiresAt: string; shotCount: number; clipCount: number };
 export function fetchProductionSceneArchives(target: ProductionTarget) { return request<{ ok: boolean; archives: ProductionSceneArchive[] }>("GET", `${productionPath(target)}/scene-archives`); }
-export function restoreEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, version: number, operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/restore`, { operationId, expectedRevision, version }); }
-export function syncEpisodeProductionClips(episodeId: ProductionTarget) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/sync-clips`); }
+export function restoreEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, version: number, operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", productionPath(episodeId) + PRODUCTION_RESTORE_SUFFIX, { operationId, expectedRevision, version }); }
+export function syncEpisodeProductionClips(episodeId: ProductionTarget, options?: { allowBlocked?: boolean; allowEmptySegment?: boolean }) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/sync-clips`, options); }
 // 编译：提交后返回 operationId，沿同一 operationId 轮询状态；成功后用 preparedId 应用回执写回正式源稿。
 export type ProductionCompilationStatus = {
     operationId: string; status: "queued" | "running" | "succeeded" | "blocked" | "interrupted" | "failed"; verdict: "passed" | "passed_with_warnings" | "blocked";
@@ -965,32 +1096,6 @@ export type ProductionCompilationStatus = {
     mediaSubmitted: false;
 };
 export type ProductionCompilationDiagnostic = { code?: string; severity?: string; path?: string; targetId?: string; shotId?: string; affectedTargets?: string[]; message?: string; blockingActions?: string[]; blocksCompilation?: boolean; nextAction?: unknown };
-export function compileProduction(target: ProductionTarget, expectedRevision: number, operationId: string, scope?: { sceneId?: string; targetIds?: string[] }) {
-    return request<{ ok: boolean; compilation: ProductionCompilationStatus }>("POST", `${productionPath(target)}/compile`, { expectedRevision, operationId, ...(scope ? { scope } : {}) });
-}
-export function fetchProductionCompilation(target: ProductionTarget, operationId: string, view: "status" | "targets" | "diagnostics" = "status", extra?: { offset?: number; pageSize?: number }) {
-    const query = new URLSearchParams({ view, ...(extra?.offset === undefined ? {} : { offset: String(extra.offset) }), ...(extra?.pageSize === undefined ? {} : { pageSize: String(extra.pageSize) }) });
-    return request<{ ok: boolean; compilation: ProductionCompilationStatus & { items?: ProductionCompilationDiagnostic[]; total?: number; nextOffset?: number | null } }>("GET", `${productionPath(target)}/compilations/${encodeURIComponent(operationId)}?${query.toString()}`);
-}
-export function applyProductionCompilation(target: ProductionTarget, preparedId: string) {
-    const path = `${productionPath(target)}/apply-compilation`;
-    const apply = () => request<{ ok: boolean; receipt: { revision: number; sourceHash?: string; operationId: string; replayed?: boolean; publishedVersion?: number; referenceSync?: Array<{ targetId: string; status: string; referenceCount?: number }>; mediaSubmitted: false } }>("POST", path, { preparedId });
-    return (async () => {
-        // A stable dev proxy's BACKEND_RELOADING response is issued before the
-        // write reaches Backend. Keep the same preparedId and retry briefly so
-        // a watch reload between compile completion and apply does not surface
-        // as a failed compilation. Other 503s (including unknown outcomes) are
-        // never retried here.
-        for (let retry = 0; ; retry++) {
-            try { return await apply(); }
-            catch (error) {
-                if (!(error instanceof BackendApiError) || error.status !== 503
-                    || error.details.code !== "BACKEND_RELOADING" || retry >= 3) throw error;
-                await new Promise(resolve => setTimeout(resolve, 1000));
-            }
-        }
-    })();
-}
 export function fetchEpisodeProductionRun(episodeId: ProductionTarget, version: number) { return request<{ ok: boolean; run: { status: string; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string }>; error: string | null } | null }>("GET", `${productionPath(episodeId)}/runs/${version}`); }
 export type ProductionReadinessTarget = { id: string; targetId: string; kind: "asset" | "keyframe" | "segment"; title: string; status: "ready" | "blocked" | "needs_review" | "complete"; blockers: string[]; warnings?: string[]; artifactId?: string; executionTargets?: string[]; notice?: string };
 export type ProductionPresentation = { key: string; workId: string; owner: { kind: "canvas" | "episode" | "scene"; id: string }; aliases?: string[]; workspace: "overview" | "story" | "assets" | "shots" | "continuity" | "production" | "advanced"; action: "author" | "compile" | "produce" | "review" | "deliver" | "blocked"; targetKind?: string; targetId?: string; canvasId?: string; nodeId?: string; segmentId?: string; runId?: string; taskId?: string; status: "ready" | "working" | "needs_review" | "blocked" | "complete"; reason?: string };
@@ -1005,7 +1110,7 @@ export function submitProductionSceneAction(target: ProductionTarget, command: P
 export function startProductionSceneWork(target: ProductionTarget, input: { expectedRevision: number; sceneIds: string[]; generateMedia: boolean; model?: string; effort?: string }, operationId = nanoid()) { const { expectedRevision, ...fields } = input; return submitProductionSceneAction(target, { action: "start", ...fields }, expectedRevision, operationId); }
 export function actProductionSceneWork(target: ProductionTarget, action: "pause" | "resume", workId: string, expectedRevision: number, operationId = nanoid()) { return submitProductionSceneAction(target, { action, workId }, expectedRevision, operationId); }
 export function reviewProductionSceneWork(target: ProductionTarget, input: { expectedRevision: number; workId?: string; assetIds?: string[]; inputHash: string; verdict: "approved" | "rejected"; evidence: string }, operationId = nanoid()) { const { expectedRevision, ...fields } = input; return submitProductionSceneAction(target, { action: "review", ...fields }, expectedRevision, operationId); }
-export type ProductionBatch = { executionSnapshot?: { inputBasis: "canvas" | "published"; canvasRevision: number; planHash: string } | null; runId: string; episodeId: string; version: number; sourceRevision: number; idempotencyKey: string; status: string; targets: string[]; plan: NonNullable<EpisodeProduction["impact"]>; engine: Record<string, unknown> | null; settings: Record<string, unknown>; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string };
+export type ProductionBatch = { executionSnapshot?: { warnings?: Array<{ targetId: string; code: string; message: string }>; inputBasis: "canvas" | "published"; canvasRevision: number; planHash: string } | null; runId: string; episodeId: string; version: number; sourceRevision: number; idempotencyKey: string; status: string; targets: string[]; plan: NonNullable<EpisodeProduction["impact"]>; engine: Record<string, unknown> | null; settings: Record<string, unknown>; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string };
 export function fetchProductionReadiness(target: ProductionTarget, options?: { runId?: string; refreshKey?: string | symbol }) {
     const path = `${productionPath(target)}/readiness${options?.runId ? `?runId=${encodeURIComponent(options.runId)}` : ""}`;
     return sharedGet<{ ok: boolean; readiness: ProductionReadiness }>(path, undefined, options?.refreshKey);
@@ -1017,18 +1122,48 @@ export type DramaJianyingDraftPreview = {
     draftRoot: string; revision: string;
     totalSegments: number; availableSegments: number; missingSegments: number; staleSegments: number;
     durationMs: number; mediaBytes: number; captionCount: number;
+    canvas?: { width: number; height: number };
     segments: DramaJianyingSegmentPreview[]; warnings: string[];
+    subtitleReport?: JianyingSubtitleReport;
 };
+export type JianyingSubtitleReport = {
+    sourceLines:number; matchedLines:number; timedLines:number; unresolvedLines:number; excludedLines:number; crossShotLines:number;
+    cueCount:number; calibratedCues:number; calibration:"none"|"applied"|"rejected"; calibrationReason?:string;
+    lines:Array<{id:string;shotId:string;speaker:string;text:string;status:"timed"|"partial"|"unresolved"|"excluded";reason?:string;targetIds:string[]}>;
+};
+export type JianyingDeliveryHistory = {deliveryId:string;episodeId:string;productionRevision:number;createdAt:string;completedAt:string;mode:"zip"|"local_import"|"incremental";clips:number;captions:number;mediaBytes:number;status:"exported";details?:{name?:string;deliveryVersion?:number}};
+export type JianyingDeliveryClip = {targetId:string;order:number;storageKey:string;sha256:string;durationMs:number;filename:string;inputOutdated:boolean};
+export type JianyingDeliveryChange = {
+    targetId:string;kind:"added"|"removed"|"unavailable"|"video_replaced"|"unchanged";
+    previous:JianyingDeliveryClip|null;current:JianyingDeliveryClip|null;durationDeltaMs:number|null;reordered:boolean;timelineShiftMs:number|null;
+    subtitleChanged:boolean;localSubtitleChanged:boolean;inputOutdated:boolean;material:"new"|"reuse"|"none";mappedTargetIds:string[];warnings:string[];
+};
+export type JianyingDeliveryPreview={manifest:{deliveryId:string;episodeId:string;productionRevision:number};revision:string;changes:JianyingDeliveryChange[];subtitleChanged:boolean;addedMediaBytes:number;warnings:string[];
+    summary:{newClips:number;removedClips:number;unavailableClips:number;replacedClips:number;unchangedClips:number;subtitleOnlyClips:number;reorderedClips:number;newVideoFiles:number}};
+export type JianyingDeliveryInput=JianyingExportInput&{baselineId?:string;baseline?:unknown;deliveryRevision?:string;mode?:"zip"|"local_import"|"incremental"};
+export function fetchJianyingDeliveryHistory(target:ProductionTarget){
+    return request<{ok:boolean;deliveries:JianyingDeliveryHistory[]}>("GET",`${productionPath(target)}/jianying/deliveries`);
+}
+export function previewJianyingDelivery(target:ProductionTarget,input:JianyingDeliveryInput){
+    return request<JianyingDeliveryPreview & {ok:boolean;preflightRevision:string;preview:DramaJianyingDraftPreview}>("POST",`${productionPath(target)}/jianying/delivery-preview`,input);
+}
+export function exportJianyingIncremental(target:ProductionTarget,input:JianyingDeliveryInput) {
+    return downloadJianyingZip(target,input,"delivery-incremental");
+}
 export function previewJianyingDraft(target: ProductionTarget, input: { draftRoot?: string; captions?: boolean } = {}) {
     return request<{ ok: boolean; preview: DramaJianyingDraftPreview }>("POST", `${productionPath(target)}/jianying/preflight`, input);
 }
 export type JianyingExportInput = {
     draftRoot?: string; captions?: boolean; revision?: string;
     allowIncomplete?: boolean; allowStale?: boolean; width?: number; height?: number;
+    includeStoryboard?:boolean;includeReviewReport?:boolean;includeFinalPreview?:boolean;
 };
 /** 真导出：草稿在服务端构建并流式返回 ZIP；revision 由 preflight 返回，下载时后端现场复核（不一致 409）。 */
-export async function exportJianyingDraft(target: ProductionTarget, input: JianyingExportInput = {}): Promise<Blob> {
-    const path = `${productionPath(target)}/jianying/export`;
+export async function exportJianyingDraft(target: ProductionTarget, input: JianyingDeliveryInput = {}): Promise<Blob> {
+    return downloadJianyingZip(target,input,"export");
+}
+async function downloadJianyingZip(target:ProductionTarget,input:JianyingDeliveryInput,operation:"export"|"delivery-incremental"):Promise<Blob>{
+    const path = `${productionPath(target)}/jianying/${operation}`;
     const token = getBackendTokenShared();
     const backendUrl = getBackendUrl().replace(/\/$/, "");
     const url = `${backendUrl}${path}${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
@@ -1046,6 +1181,15 @@ export async function exportJianyingDraft(target: ProductionTarget, input: Jiany
     }
     return await res.blob();
 }
+export type JianyingLocalImportResult = {
+    name: string; folder: string; draftId: string; clips: number; captions: number;
+    durationUs: number; mediaBytes: number; cover: boolean; registered: boolean;
+    replacedExisting: boolean; backupFolder?: string; warnings: string[]; deliveryVersion?:number;
+};
+/** 一键导入剪映：后端直接把草稿写进本机剪映草稿目录并登记本地草稿列表；需 Backend 与剪映在同一台电脑。 */
+export function importJianyingDraftLocal(target: ProductionTarget, input: JianyingDeliveryInput = {}) {
+    return request<{ ok: boolean; result: JianyingLocalImportResult }>("POST", `${productionPath(target)}/jianying/import`, input);
+}
 export type ProductionContinuity = { owner: { kind: "canvas" | "episode" | "scene"; id: string }; snapshot: "draft" | "published"; revision: number; publishedVersion: number; sourceHash?: string | null; runtime?: Record<string, unknown> | null; status: "missing" | "unchecked" | "diagnosticOnly" | "stale" | "blocked" | "unresolved" | "passed" | "partial"; coverageStatus: string; semanticDiscovery: "not_performed"; checkedAt: string | null; diagnostics: { total: number; blocked: number; unresolved: number }; items: unknown[]; total: number; nextCursor: string | null; report?: Record<string, any> };
 export function fetchProductionContinuity(target: ProductionTarget, options?: { snapshot?: "draft" | "published"; view?: "summary" | "issues" | "timeline" | "shot"; targetId?: string; objectId?: string; pageSize?: number; cursor?: string }) {
     const query = new URLSearchParams(Object.fromEntries(Object.entries(options || {}).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])));
@@ -1055,10 +1199,6 @@ export function checkProductionContinuity(target: ProductionTarget, input: { exp
     return request<{ ok: boolean; check: { status: "succeeded"; verdict: string; report: Record<string, any>; revision: number; replayed?: boolean; mediaSubmitted: false } }>("POST", `${productionPath(target)}/continuity/check`, input);
 }
 export function fetchProductionBatches(target: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; runs: ProductionBatch[] }>(`${productionPath(target)}/batches`, signal); }
-export function startProductionRun(target: ProductionTarget, input: { inputBasis?: "canvas" | "published"; expectedCanvasRevision?: number; expectedPlanHash?: string; runId: string; idempotencyKey: string; workId?: string; expectedRevision: number; version: number; targets: string[]; scope?: "selected" | "all_ready" }) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/runs`, input); }
-export function fetchProductionBatch(target: ProductionTarget, runId: string) { return request<{ ok: boolean; run: ProductionBatch | null }>("GET", `${productionPath(target)}/batches/${encodeURIComponent(runId)}`); }
-export function pauseProductionBatch(target: ProductionTarget, runId: string) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/pause`, {}); }
-export function resumeProductionBatch(target: ProductionTarget, runId: string) { return request<{ ok: boolean; run: ProductionBatch }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/resume`, {}); }
 export function retireProductionBatch(target: ProductionTarget, runId: string, reason: string) { return request<{ ok: boolean; run: ProductionBatch; mediaSubmitted: false }>("POST", `${productionPath(target)}/batches/${encodeURIComponent(runId)}/retire`, { reason }); }
 export function exportEpisodeProductionMarkdown(episodeId: ProductionTarget, stage: "script" | "shots" | "director", version?: number) { return request<{ ok: boolean; fileName: string; markdown: string }>("GET", `${productionPath(episodeId)}/export?stage=${stage}${version ? `&version=${version}` : ""}`); }
 
@@ -1066,15 +1206,15 @@ export function createBackendProject(project: Record<string, unknown>) {
     return request<{ ok: boolean; project: Record<string, unknown>; created: boolean }>("POST", "/canvas/projects", project);
 }
 
-export function applyBackendCanvasOperations(projectId: string, operations: Array<Record<string, unknown>>, baseRevision?: number, operationId = nanoid(), source = getCanvasCollaborationClient()) {
-    return request<{ ok: boolean; project: Record<string, unknown>; revision: number; operationId: string; operationResults?: unknown[] }>(
-        "POST", `/canvas/projects/${encodeURIComponent(projectId)}/ops`, { baseRevision, operations, operationId, source },
+export function applyBackendCanvasOperations(projectId: string, operations: Array<Record<string, unknown>>, baseRevision?: number, operationId = nanoid(), source = getCanvasCollaborationClient(), options?: { strictRevision?: boolean }) {
+    return request<CanvasCommandReceipt & { project: Record<string, unknown> }>(
+        "POST", canvasOpsPath(projectId), canvasCommandBody({ baseRevision, operations, operationId, source, ...(options?.strictRevision && { strictRevision: true, expectedRevision: baseRevision }) }),
     );
 }
 
 export function fetchBackendCanvasOperationReceipt(projectId: string, operationId: string) {
-    return request<{ ok: boolean; committed: boolean; revision?: number; snapshotAvailable?: boolean }>(
-        "GET", `/canvas/projects/${encodeURIComponent(projectId)}/ops/${encodeURIComponent(operationId)}/receipt`,
+    return request<CanvasOperationReceipt>(
+        "GET", canvasReceiptPath(projectId, operationId),
     );
 }
 
@@ -1083,19 +1223,19 @@ export function deleteBackendProject(id: string) {
 }
 
 export function fetchProjectReferenceAssets(projectId: string) {
-    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("GET", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets`);
+    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("GET", canvasReferenceAssetsPath(projectId));
 }
 
 export function upsertProjectReferenceAsset(projectId: string, asset: Record<string, unknown>) {
-    return request<{ ok: boolean; asset: import("@/types/canvas-plugin").CanvasReferenceAsset }>("POST", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets`, asset);
+    return request<{ ok: boolean; asset: import("@/types/canvas-plugin").CanvasReferenceAsset }>("POST", canvasReferenceAssetsPath(projectId), asset);
 }
 
 export function upsertProjectReferenceAssets(projectId: string, assets: Array<Record<string, unknown>>) {
-    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("POST", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets/batch`, { assets });
+    return request<{ ok: boolean; assets: import("@/types/canvas-plugin").CanvasReferenceAsset[] }>("POST", canvasReferenceAssetsPath(projectId) + "/batch", { assets });
 }
 
 export function deleteProjectReferenceAsset(projectId: string, assetId: string) {
-    return request<{ ok: boolean; deleted: number }>("DELETE", `/canvas/projects/${encodeURIComponent(projectId)}/reference-assets/${encodeURIComponent(assetId)}`);
+    return request<{ ok: boolean; deleted: number }>("DELETE", canvasReferenceAssetsPath(projectId) + "/" + encodeURIComponent(assetId));
 }
 
 export function validateProjectReferences(projectId: string, nodeId: string, segmentId: string) {
@@ -1123,39 +1263,33 @@ export function detectImageSplitLineInset(input: { dataUrl: string; rows: number
 
 // ── Assets ───────────────────────────────────────────────────────────────
 
-export function fetchBackendAssets(options: { kind?: string; folderId?: string; dramaId?: string } = {}, signal?: AbortSignal) {
-    const params = new URLSearchParams();
-    if (options.kind) params.set("kind", options.kind);
-    if (options.folderId) params.set("folderId", options.folderId);
-    if (options.dramaId) params.set("dramaId", options.dramaId);
-    const qs = params.toString();
-    return sharedGet<{ ok: boolean; assets?: unknown[]; folders?: unknown[] }>(`/canvas/assets${qs ? `?${qs}` : ""}`, signal);
+export function fetchBackendAssets(options: AssetScope = {}, signal?: AbortSignal) {
+    return sharedGet<{ ok: boolean; assets?: unknown[]; folders?: unknown[] }>(assetLibraryPath(options), signal);
 }
 
 export function saveBackendAssets(assets: unknown[], folders: unknown[]) {
-    return request<{ ok: boolean }>("PUT", "/canvas/assets", { assets, folders });
+    return request<{ ok: boolean }>("PUT", ASSET_LIBRARY_PATH, { assets, folders });
 }
 
 export function upsertBackendAsset(asset: Record<string, unknown>) {
-    return request<{ ok: boolean; asset?: Record<string, unknown> }>("POST", "/canvas/assets", asset);
+    return request<{ ok: boolean; asset?: Record<string, unknown> }>("POST", ASSET_LIBRARY_PATH, asset);
 }
 
-export type SharedAssetWrite = { operationId: string; canvasSource?: { projectId: string; nodeId: string }; discardLocal?: boolean; resolveConflicts?: "local" };
+export type SharedAssetWrite = AssetWriteContext;
 export function updateBackendAsset(id: string, patch: Record<string, unknown>, command?: SharedAssetWrite) {
-    return request<{ ok: boolean; asset: Record<string, unknown>; replayed?: boolean }>("PATCH", `/canvas/assets/${encodeURIComponent(id)}`, { ...patch, ...command });
+    return request<AssetWriteReceipt>("PATCH", assetLibraryItemPath(id), { ...patch, ...command });
 }
 
 export function deleteBackendAsset(id: string, source?: { sourceProjectId: string; sourceNodeId: string }) {
-    const query = source ? `?${new URLSearchParams({ sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId })}` : "";
-    return request<{ ok: boolean; deleted?: number }>("DELETE", `/canvas/assets/${encodeURIComponent(id)}${query}`);
+    return request<{ ok: boolean; deleted?: number }>("DELETE", assetLibraryItemPath(id, source));
 }
 
 export function upsertBackendAssetFolder(folder: Record<string, unknown>) {
-    return request<{ ok: boolean; folder?: Record<string, unknown> }>("POST", "/canvas/assets/folders", folder);
+    return request<{ ok: boolean; folder?: Record<string, unknown> }>("POST", ASSET_LIBRARY_FOLDERS_PATH, folder);
 }
 
 export function deleteBackendAssetFolder(id: string) {
-    return request<{ ok: boolean; deleted?: number }>("DELETE", `/canvas/assets/folders/${encodeURIComponent(id)}`);
+    return request<{ ok: boolean; deleted?: number }>("DELETE", assetLibraryFolderPath(id));
 }
 
 export type InstalledPluginRecord = {
@@ -1352,32 +1486,6 @@ export function backendVideoPosterUrl(storageKey: string, seconds = 0): string {
     return `${backendMediaUrl(storageKey)}&poster=1${ms ? `&at=${ms}` : ""}`;
 }
 
-/** acheng-director skill 的 132 段运镜白模镜头库（只读，视频由 Backend 直接流式提供）。 */
-export type CameraLibraryMove = {
-    id: string; key: string; nameZh: string; nameEn: string; category: string;
-    file: string; url: string; duration: number; fps: number; width: number;
-    height: number; size: number; available: boolean;
-};
-export type CameraLibraryCategory = { key: string; from: string; to: string; count: number };
-export type CameraLibraryIndex = {
-    ok: boolean; available: boolean; source: string; mediaBase: string; count: number;
-    categories: CameraLibraryCategory[]; moves: CameraLibraryMove[]; reason?: string;
-};
-
-export function fetchCameraLibrary(signal?: AbortSignal) {
-    return request<CameraLibraryIndex>("GET", "/camera-library/moves", undefined, { signal });
-}
-
-/** 镜头库视频端点免 token；开发态走 Vite 同源代理，生产态跟随已配置的 Backend 前缀。 */
-export function cameraLibraryMediaUrl(file: string): string {
-    const key = encodeURIComponent(file);
-    const isDev = Boolean((import.meta as { env?: { DEV?: boolean } }).env?.DEV);
-    const base = getBackendUrl().replace(/\/$/, "");
-    const isLocal = base === DEFAULT_URL || base === "http://localhost:17370" || base === "";
-    if (isDev && isLocal) return `/camera-library/media/${key}`;
-    return `${base}/camera-library/media/${key}`;
-}
-
 /**
  * 把历史 ComfyUI /view 地址改成总后台代理地址。
  * 画布数据可能来自旧版本，节点里只保存了 127.0.0.1:8188 的临时地址；
@@ -1424,6 +1532,14 @@ export type BackendGenerationLog = {
     /** 真实排队原因（后端从 params.waitReason 提到顶层）；没有在排队时后端不带该字段。 */
     waitReason?: string;
 };
+
+export function findHistoricalSelectionReceipt(id: string, scope: { projectId: string; nodeId: string; segmentId: string; storageKey: string }) {
+    return request<{ ok: boolean; exists: boolean }>("GET", `/generation-logs/${encodeURIComponent(id)}/selection-receipt?${new URLSearchParams(scope)}`);
+}
+
+export function fetchBackendGenerationLog(id: string, signal?: AbortSignal) {
+    return request<{ ok: boolean; log?: BackendGenerationLog }>("GET", `/generation-logs/${encodeURIComponent(id)}`, undefined, { signal });
+}
 
 export function fetchBackendGenerationLogs(options: { projectId?: string; dramaId?: string; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: string; from?: string; to?: string; limit?: number; offset?: number; summary?: boolean; mediaDuration?: boolean } = {}, signal?: AbortSignal) {
     const params = new URLSearchParams();
@@ -1480,27 +1596,29 @@ export function fetchBackendTask(id: string, signal?: AbortSignal) {
     return request<{ ok: boolean; task?: BackendRuntimeTask; preview?: BackendTaskLivePreview | null; events?: unknown[] }>("GET", canvasTaskPath(id), undefined, { signal });
 }
 
-export function resolveBackendH3Confirmation(id: string, input: { action: "confirm" | "keep_first_pass" | "discard"; segmentId: string; expectedRevision: number; postpassParams?: Record<string, unknown> }) {
+/** Scalar status for observing an accepted task; no input, output, preview or history. */
+export function fetchBackendTaskStatus(id: string, signal?: AbortSignal) {
+    return request<{ ok: boolean; task?: Pick<BackendRuntimeTask, "id" | "status"> }>("GET", canvasTaskStatusPath(id), undefined, { signal });
+}
+
+/** Check original ownership and media recovery without polling the engine or fetching event history. */
+export function fetchBackendTaskReceipt(id: string, signal?: AbortSignal) {
+    return request<{ ok: boolean; task?: BackendRuntimeTask }>("GET", canvasTaskReceiptPath(id), undefined, { signal });
+}
+
+export function resolveBackendH3Confirmation(id: string, input: H3ConfirmationInput) {
     return request<{ ok: boolean; task: BackendRuntimeTask }>("POST", h3ConfirmationPath(id), input);
 }
 
-export function fetchBackendTasks(options: { projectId?: string; nodeIds?: string[]; segmentIds?: string[]; scope?: "all" | "canvas" | "image" | "video"; status?: string; kind?: string; model?: string; taskId?: string; limit?: number; offset?: number; summary?: boolean } = {}, signal?: AbortSignal) {
-    const params = new URLSearchParams();
-    if (options.projectId) params.set("projectId", options.projectId);
-    if (options.nodeIds?.length) params.set("nodeIds", options.nodeIds.join(","));
-    if (options.segmentIds?.length) params.set("segmentIds", options.segmentIds.join(","));
-    if (options.scope) params.set("scope", options.scope);
-    if (options.status) params.set("status", options.status);
-    if (options.kind) params.set("kind", options.kind);
-    if (options.model) params.set("model", options.model);
-    if (options.taskId) params.set("taskId", options.taskId);
-    if (options.limit) params.set("limit", String(options.limit));
-    if (options.offset) params.set("offset", String(options.offset));
-    // summary：纯展示列表只回标量 + 输出媒体引用，裁掉多 MB 的提示词大列。
-    if (options.summary) params.set("summary", "true");
-    const qs = params.toString();
-    const path = `${CANVAS_TASKS_PATH}${qs ? `?${qs}` : ""}`;
-    return sharedGet<{ ok: boolean; tasks?: BackendRuntimeTask[] }>(path, signal);
+/** 用户播放完已选视频后确认计入当前成片（服务端绑定当前输入指纹，输入变化会自动失效）。 */
+export function confirmBackendH3Output(projectId: string, input: { nodeId: string; segmentId: string; storageKey: string; expectedRevision?: number; expectedOutputSha256?: string; expectedTakeIdentity?: string }) {
+    return request<{ ok: boolean; confirmed: boolean; alreadyCounted?: boolean; state: string; revision: number }>(
+        "POST", `/canvas/projects/${encodeURIComponent(projectId)}/selected-output/confirm`, input,
+    );
+}
+
+export function fetchBackendTasks(options: CanvasTaskQuery = {}, signal?: AbortSignal) {
+    return sharedGet<{ ok: boolean; tasks?: BackendRuntimeTask[] }>(canvasTaskListPath(options), signal);
 }
 
 export function fetchCanvasModelUsage() {
@@ -1515,8 +1633,8 @@ export function updateBackendTask(id: string, patch: { status?: "queued" | "runn
     return request<{ ok: boolean; task?: BackendRuntimeTask }>("PATCH", canvasTaskPath(id), patch);
 }
 
-export function cancelBackendTask(id: string) {
-    return request<{ ok: boolean; task?: Record<string, unknown> }>("POST", canvasTaskActionPath(id, "cancel"));
+export function cancelBackendTask(id: string, binding?: H3StopBinding) {
+    return request<{ ok: boolean; task?: Record<string, unknown>; releasedBinding?: H3ReleasedBinding }>("POST", canvasTaskActionPath(id, "cancel"), binding ? { binding } : undefined);
 }
 
 export function retryBackendTask(id: string) {
@@ -1578,9 +1696,13 @@ export type DramaPipelineStatus = {
         pause_reason: string | null; last_tick_at: string | null; revision: number;
     };
     /** 阶段3单源计数：后端按 drama_id GROUP BY status（前端直读，不再求和）。failed 不进运行/排队/已完成。 */
-    jobCounts?: { running: number; queued: number; succeeded: number; failed: number; retryableFailed?: number; byStatus?: Record<string, number> };
+    jobCounts?: { running: number; queued: number; succeeded: number; failed: number; historicalVerificationFailures?: number; historicalSegmentFailures?: number; currentFailed?: number; retryableFailed?: number; byStatus?: Record<string, number> };
     /** 影策四态显式投影：无流水线记录时为 draft（未开始）。 */
     pipelineState?: "draft" | "running" | "paused" | "completed";
+    activeScope?: { kind: "draft" | "drama" | "episode" | "manual"; episodeIds: string[]; operationIds: string[] };
+    executionSummary?: { executing: number; dispatchable: number; waitingResource: number; waitingUpstream: number; waitingInput: number; needsVerification: number; outsideScope: number; waitingRetry: number; paused: number; restoring: number };
+    episodeExecution?: Record<string, NonNullable<DramaPipelineStatus["executionSummary"]> & { failed: number; awaitingReview: number }>;
+    lastProgressAt?: string | null;
     /** 后端待处理投影：失败行含真实 jobId，与仅展示的段队列 id 不同。 */
     inbox?: Array<Record<string, unknown>>;
     jobs?: Array<Record<string, unknown>>;
@@ -1593,6 +1715,7 @@ export type DramaPipelineStatus = {
     byStage?: Record<string, number>;
     /** 闸门放行记录（backend 持久化表，重启后恢复）：已 approve 的 episodeId / 已 release 的 target。 */
     approvals?: string[];
+    episodeReadiness?: Record<string, import("@basketikun/canvas-agent/drama/pipeline-api").EpisodeReviewReadiness>;
     releasedMedia?: string[];
     /** 制作设置「样片模式」：第 1 集视频阶段也需人工 approve。 */
     sampleMode?: boolean;
@@ -1601,79 +1724,95 @@ export type DramaPipelineStatus = {
     budget?: { limitMicrocredits: number; spentMicrocredits: number; heldMicrocredits?: number; exceeded: boolean };
 };
 
-export type DramaPipelineStartOptions = {
-    storyboardModel?: string; assetExtractModel?: string; videoPromptModel?: string; planModel?: string;
-    imageResolution?: "1k" | "2k" | "4k"; sampleMode?: boolean;
-    textThinking?: { plan?: string; storyboard?: string; extract?: string; prompt?: string };
-    videoModel?: string; referenceLimit?: number; independent?: boolean;
-    /** 参考图模型按资产类型写入各集 production.settings.imageModelsByKind。 */
-    imageModelsByKind?: { character?: string; scene?: string; prop?: string };
-    storyboardRules?: {
-        episodeSeconds?: number; segmentRange?: { min: number; max: number };
-        dialogueDensity?: string; transitionMode?: string; transitionMs?: number; pacing?: string;
-    };
-    /** 影策单值并发：后端 text/image/video/render 四池各自按它独立计数（1-16）。 */
-    concurrency?: number;
-    /** 参考图提示词模板（角色/场景/道具/默认）：空则后端用内置方案模板拼装。 */
-    assetPromptTemplates?: { default?: string; character?: string; scene?: string; prop?: string };
-    /** 写作技能引用（plan/extract/storyboard/prompt）：后端按 name 读 SKILL.md 方法要点注入对应生成步骤。 */
-    textSkills?: {
-        plan?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-        extract?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-        storyboard?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-        prompt?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
-    };
-};
-export function startDramaPipeline(dramaId: string, opts?: { reviewMode?: string; mediaMode?: string; options?: DramaPipelineStartOptions; episodes?: string[] }) {
-    return request<{ ok: boolean; [k: string]: unknown }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/start`, {
+function callPipeline<A extends PipelineAction>(
+    dramaId: string, action: A, body: Parameters<typeof pipelineRequest<A>>[2], options?: { signal?: AbortSignal },
+) {
+    const command = pipelineRequest(dramaId, action, body);
+    return <T>() => request<T>(command.method, command.path, command.body, options);
+}
+
+export type DramaPipelineStartOptions = PipelineOptions;
+export function startDramaPipeline(dramaId: string, opts?: Omit<PipelineStartInput, "options"> & { options?: Omit<PipelineOptions, "videoResolution"> & { videoResolution?: string } }) {
+    // Stored settings may predate this contract. Validate instead of silently
+    // substituting a different resolution or sending an impossible request.
+    const parsed = startSchema.safeParse({
         reviewMode: opts?.reviewMode ?? "auto", mediaMode: opts?.mediaMode ?? "auto",
         ...(opts?.options ? { options: opts.options } : {}),
         ...(opts?.episodes?.length ? { episodes: opts.episodes } : {}),
     });
+    if (!parsed.success) return Promise.reject(new Error(parsed.error.issues.map(issue => `${issue.path.join(".")}: ${issue.message}`).join("; ")));
+    return callPipeline(dramaId, "start", parsed.data)<{ ok: boolean; [k: string]: unknown }>();
 }
 /** 制作设置保存后热更新剧目运行选项；视频模型会同步写进各分集 H3 Clip。 */
 export function updateDramaPipelineOptions(dramaId: string, options: Record<string, unknown>) {
-    return request<{ ok: boolean; appliedSegments?: number }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/options`, { options });
+    return callPipeline(dramaId, "options", { options })<{ ok: boolean; appliedSegments?: number }>();
 }
 export function pauseDramaPipeline(dramaId: string) {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/pause`, {});
+    return callPipeline(dramaId, "pause", {})<{ ok: boolean }>();
 }
-export function resumeDramaPipeline(dramaId: string) {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/resume`, {});
+export function resumeDramaPipeline(dramaId: string, scope: "current" | "drama" = "current") {
+    return callPipeline(dramaId, "resume", { scope })<{ ok: boolean }>();
 }
 export function fetchDramaPipelineStatus(dramaId: string) {
-    return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline/status`);
+    return request<DramaPipelineStatus>("GET", pipelineStatusPath(dramaId));
 }
 /** 兼容历史入口：与 status 同样过滤已删除和已归档集，仅将 jobs 截为末 120 条。 */
 export function fetchDramaPipelineHistory(dramaId: string) {
     return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline?history=1`);
 }
-export function approveDramaPipelineEpisode(dramaId: string, episodeId: string) {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/approve`, { episodeId });
+export function approveDramaPipelineEpisode(dramaId: string, episodeId: string, review: Omit<VersionedApproval, "episodeId">) {
+    return callPipeline(dramaId, "approve", { episodeId, ...review })<{ ok: boolean }>();
 }
 /** 手动逐段生成：服务端统一校验审阅/模型/预算闸门后入队，返回新建/复用的段数。 */
+export function generateDramaPipelineEpisode(dramaId: string, episodeId: string, delivery: PipelineDelivery) {
+    return callPipeline(dramaId, "generate_segments", { episodeId, delivery })<{ ok: boolean; requested: number; renderJobId: string; replayed?: boolean }>();
+}
+/** 整集后台生成进度：只读本轮登记的段作业计数、合成状态与首个失败；没有整集运行返回 null。 */
+export type DramaEpisodeRunProgress = {
+    /** 有整集登记批次时带它的编号；普通流水线/手动逐段生成的进度没有这个字段。 */
+    operationId?: string; source?: "episode_run" | "episode";
+    episodeId: string; total: number; counts: Record<string, number>;
+    selectedInputs?: { selected: number; outdated: number; unverified: number };
+    render: string; taskId?: string | null;
+    firstFailure?: { jobId: string; segmentId?: string; retryVersion?: string; message?: string };
+};
+export function fetchDramaEpisodeRunProgress(dramaId: string, episodeId: string, options?: { signal?: AbortSignal }) {
+    return request<{ ok: boolean; progress: DramaEpisodeRunProgress | null }>("GET",
+        pipelineStatusPath(dramaId, { view: "episode_progress", episodeId }), undefined, options);
+}
+
 export function generateDramaPipelineSegments(dramaId: string, episodeId: string, segmentIds: string[], options?: { signal?: AbortSignal }) {
-    return request<{ ok: boolean; requested: number; created: number; reused: number }>(
-        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, segmentIds }, options);
+    return callPipeline(dramaId, "generate_segments", { episodeId, segmentIds, manualSavedInput: true }, options)<{ ok: boolean; requested: number; created: number; reused: number; blocked?: Array<{ code: string; message: string }> }>();
 }
 export function releaseDramaPipelineMedia(dramaId: string, target: "assets" | "episodes" | "all" = "all") {
-    return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/release`, { target });
+    return callPipeline(dramaId, "release", { target })<{ ok: boolean }>();
 }
 export function retryFailedDramaPipeline(dramaId: string) {
-    return request<{ ok: boolean; requeued?: number; skippedByLimit?: number }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-failed`, {});
+    return callPipeline(dramaId, "retry_failed", {})<{ ok: boolean; requeued?: number; skippedByLimit?: number }>();
 }
 /** 人工确认的单作业重试：显式重置 attempt 绕过熔断上限（自动 retryFailed 不会重排超限作业）。 */
 export function retryDramaPipelineJob(dramaId: string, jobId: string, retryVersion?: string) {
-    return request<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId, retryVersion });
+    return callPipeline(dramaId, "retry_job", { jobId, retryVersion })<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>();
 }
-/** 人工取消单条排队作业：只取消这一条，不暂停整条流水线。 */
-export function cancelDramaPipelineJob(dramaId: string, jobId: string) {
-    return request<{ ok: boolean; jobId?: string; canceled?: boolean; message?: string }>(
-        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/cancel-job`, { jobId });
+/** 段作业须携带打开详情时的执行凭据；旧的集级排队作业仅按 jobId 取消。 */
+export function cancelDramaPipelineJob(dramaId: string, jobId: string, stopVersion?: string) {
+    return callPipeline(dramaId, "cancel_job", { jobId, stopVersion })<{ ok: boolean; jobId?: string; canceled?: boolean; message?: string }>();
 }
-/** 按章编辑原文后重新改编：服务端重置本集全部作业并重入队 script（清旧镜→按新稿重拆→同步画布）。 */
-export function rewriteDramaEpisodeScript(episodeId: string, opts?: { instruction?: string; model?: string; options?: Record<string, unknown> }) {
-    return request<{ ok: boolean; dramaId?: string; episodeId?: string; resetJobs?: number; status?: string }>("POST", "/drama/pipeline/script/rewrite", {
+/** A script candidate is durable and addressed by episode, script job and operation. */
+export type DramaScriptProposalReview = ScriptProposalReview;
+export type DramaScriptProposalDecision = ScriptReviewDecisionInput["decision"];
+
+export function fetchDramaScriptProposalReview(episodeId: string, jobId: string, signal?: AbortSignal) {
+    return request<DramaScriptProposalReview>("GET", scriptProposalReviewPath(episodeId, jobId), undefined, { signal });
+}
+export function resolveDramaScriptProposalReview(review: DramaScriptProposalReview, decision: DramaScriptProposalDecision) {
+    return request<{ ok: boolean; episodeId: string; jobId: string; operationId: string; decision: DramaScriptProposalDecision; replayed?: boolean }>(
+        "POST", scriptProposalReviewPath(review.episodeId, review.jobId),
+        { operationId: review.operationId, reviewToken: review.reviewToken, decision });
+}
+/** 按章编辑原文后重新改编：后端先接纳 script 并保留现有制作，成功重拆同步后才更新下游。 */
+export function rewriteDramaEpisodeScript(episodeId: string, opts?: Omit<PipelineRewriteScript, "episodeId" | "dramaId">) {
+    return request<{ ok: boolean; dramaId?: string; episodeId?: string; resetJobs?: number; status?: string; manualRescriptId?: string; jobId?: string }>("POST", PIPELINE_REWRITE_SCRIPT_PATH, {
         episodeId,
         ...(opts?.instruction ? { instruction: opts.instruction } : {}),
         ...(opts?.model ? { model: opts.model } : {}),

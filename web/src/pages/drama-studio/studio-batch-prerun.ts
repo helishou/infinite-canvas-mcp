@@ -66,10 +66,12 @@ export async function reviewStudioBatchPrerun(episodeId: string, targets: readon
     const ordered = targets.map(target => ({ ...items.get(batchPrerunTargetKey(target))!, targetId: target.targetId }));
     const failures = ordered.filter(item => item.status === "error");
     const warnings = ordered.filter(item => item.status === "warning").length;
+    const { planHash, ...lastReport } = last!;
     const report: VideoPrerunReport = {
-        ...last!, ok: failures.length === 0, items: ordered, failed: failures.length, warnings,
+        ...lastReport, ok: failures.length === 0, items: ordered, failed: failures.length, warnings,
         total: targets.length, summary: `体检：${failures.length} 失败 / ${warnings} 警告（共 ${targets.length} 段）`,
         next: failures.length ? "请按各段原因修正后重新体检" : last!.next,
     };
-    return { report, eligible: remaining, failures };
+    return { report, eligible: remaining, failures,
+        planHash: remaining.length && /^[a-f0-9]{64}$/.test(planHash || "") ? planHash : undefined };
 }

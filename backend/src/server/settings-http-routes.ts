@@ -134,6 +134,56 @@ export function registerSettingsHttpRoutes(app: Express, { stores, events, prepa
     res.json({ ok: true });
   });
 
+  /** 登记/更新单个引擎模型条目（合并到指定渠道，不删除其他渠道或模型）。 */
+  app.post("/settings/engine-models", (req, res) => {
+    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body as Record<string, unknown> : {};
+    const channelId = typeof body.channelId === "string" && body.channelId.trim() ? body.channelId.trim() : "engine-local";
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const bad = (error: string, code = "INVALID_ENGINE_MODEL") => void res.status(400).json({ ok: false, code, error });
+    if (!name) return bad("name 必填");
+    let engineModel: string | undefined;
+    if (body.engineModel !== undefined) {
+      engineModel = typeof body.engineModel === "string" ? body.engineModel.trim() : "";
+      if (!engineModel) return bad("engineModel 必须为非空字符串");
+    }
+    const capability = body.capability === undefined ? undefined : String(body.capability);
+    if (capability !== undefined && !["video", "image", "text", "audio"].includes(capability)) return bad("capability 仅支持 video/image/text/audio");
+    const stringList = (value: unknown, label: string): string[] | null => {
+      if (!Array.isArray(value) || value.some(item => typeof item !== "string" || !item.trim())) return null;
+      return [...new Set(value.map(item => (item as string).trim()))];
+    };
+    const videoResolutions = body.videoResolutions === undefined ? undefined : stringList(body.videoResolutions, "videoResolutions");
+    if (videoResolutions === null) return bad("videoResolutions 必须为非空字符串数组");
+    const videoRatios = body.videoRatios === undefined ? undefined : stringList(body.videoRatios, "videoRatios");
+    if (videoRatios === null) return bad("videoRatios 必须为非空字符串数组");
+    const maxAudios = body.maxAudios === undefined ? undefined : body.maxAudios;
+    if (maxAudios !== undefined && (!Number.isInteger(maxAudios) || (maxAudios as number) < 0)) return bad("maxAudios 必须为非负整数");
+    const generateAudio = body.generateAudio === undefined ? undefined : body.generateAudio;
+    if (generateAudio !== undefined && typeof generateAudio !== "boolean") return bad("generateAudio 必须为布尔值");
+
+    const current = stores.settings.get(AI_CONFIG_KEY);
+    if (!current || typeof current !== "object" || Array.isArray(current)) return void res.status(409).json({ ok: false, code: "AI_CONFIG_MISSING", error: "ai.config 尚未初始化，无法登记模型" });
+    const config = structuredClone(current) as Record<string, unknown>;
+    const channels = Array.isArray(config.channels) ? config.channels as Array<Record<string, unknown>> : [];
+    const channel = channels.find(item => item && typeof item === "object" && String(item.id ?? "") === channelId);
+    if (!channel) return void res.status(404).json({ ok: false, code: "CHANNEL_NOT_FOUND", error: `ai.config 中没有渠道 ${channelId}` });
+    const models = Array.isArray(channel.models) ? channel.models as Array<Record<string, unknown>> : [];
+    const index = models.findIndex(item => item && typeof item === "object" && String(item.name ?? "").trim() === name);
+    const created = index < 0;
+    const entry: Record<string, unknown> = created ? { name, capability: capability ?? "video" } : { ...models[index] };
+    if (capability !== undefined) entry.capability = capability;
+    if (engineModel !== undefined) entry.engineModel = engineModel;
+    if (videoResolutions !== undefined) entry.videoResolutions = videoResolutions;
+    if (videoRatios !== undefined) entry.videoRatios = videoRatios;
+    if (maxAudios !== undefined) entry.maxAudios = maxAudios;
+    if (generateAudio !== undefined) entry.generateAudio = generateAudio;
+    if (created) models.push(entry); else models[index] = entry;
+    channel.models = models;
+    stores.settings.set(AI_CONFIG_KEY, config);
+    events.publish({ type: "settings.updated", entityId: AI_CONFIG_KEY, payload: { synced: true } });
+    res.json({ ok: true, channelId, modelId: `${channelId}::${name}`, created, model: entry });
+  });
+
   // 画布右键翻译：走设置里选定的文本模型（ai.config.translationModel），不再依赖第三方翻译 API。
   app.post("/translation/text", async (req, res) => {
     const controller = new AbortController();

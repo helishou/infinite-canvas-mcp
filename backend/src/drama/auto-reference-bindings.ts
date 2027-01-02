@@ -9,6 +9,11 @@
  */
 const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value as Array<Record<string, any>> : [];
 
+const pictureIdentity = (binding: Record<string, any>): string => {
+    const subjectId = String(binding.subjectId || "").trim(), pictureBindingId = String(binding.pictureBindingId || "").trim();
+    return subjectId && pictureBindingId ? JSON.stringify([subjectId, pictureBindingId]) : "";
+};
+
 const bindingKey = (binding: Record<string, any>) => String(binding.assetId || binding.id || "").trim();
 
 /** `<Picture N>` 里的编号；不是该形式返回 0。 */
@@ -23,40 +28,83 @@ const pictureNumber = (label: unknown) => {
  */
 export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown): Array<Record<string, any>> {
     const kept = rows(existing).map(binding => ({ ...binding }));
-    const byKey = new Map<string, Record<string, any>>();
-    for (const binding of kept) {
-        const key = bindingKey(binding);
-        if (key && !byKey.has(key)) byKey.set(key, binding);
-    }
+    // Asset IDs are not slot IDs: one asset can have distinct uses, owners,
+    // selections and source locations. Indexing just the first row by asset
+    // caused every later refresh to append the same alternate slot again.
     const merged = [...kept];
-    /**
-     * 画布上常见「资产本体 id + 后缀哈希」的历史派生 id（`asset-x-7f3a...`）。
-     * 它和资产计划里的 `asset-x` 是同一张图，必须认成同一行：
-     * 否则每次补绑都会追加一行幽灵绑定，审计同时报「缺失」和「多余」。
-     * 判定顺序：精确 id → 前缀等价（两边互为 `<id>-<suffix>`）→ storageKey 相同。
-     */
-    const matchOf = (key: string, candidate: Record<string, any>): Record<string, any> | undefined => {
-        const direct = byKey.get(key);
-        if (direct) return direct;
-        const storageKey = String(candidate.storageKey || "");
-        for (const [knownKey, known] of byKey) {
-            const prefixRelated = knownKey.startsWith(`${key}-`) || key.startsWith(`${knownKey}-`);
-            const sameMedia = Boolean(storageKey) && storageKey === String(known.storageKey || "");
-            if (prefixRelated || sameMedia) return known;
+    const idOf = (row: Record<string, any>) => String(row.id || row.bindingId || "").trim();
+    const roleOf = (row: Record<string, any>) => ["identity", "character"].includes(row.role) ? "character_identity"
+        : row.role === "environment" ? "scene" : String(row.role || "");
+    const selectionOf = (row: Record<string, any>) => {
+        const selection = row.resultSelectionPolicy;
+        return selection?.mode === "selected_result" ? JSON.stringify([selection.mode, selection.resultId]) : "";
+    };
+    const compatible = (candidate: Record<string, any>, known: Record<string, any>) => {
+        const identity = pictureIdentity(candidate), knownIdentity = pictureIdentity(known);
+        if (identity && knownIdentity && identity !== knownIdentity) return false;
+        // A known owner must never be silently transferred to a different Subject.
+        if (candidate.subjectId && known.subjectId && candidate.subjectId !== known.subjectId) return false;
+        if (candidate.pictureBindingId && known.pictureBindingId && candidate.pictureBindingId !== known.pictureBindingId) return false;
+        for (const field of ["sourceProjectId", "sourceNodeId", "mediaType", "retentionLevel", "groupId", "outfitId"]) {
+            if (candidate[field] && known[field] && candidate[field] !== known[field]) return false;
         }
-        return undefined;
+        if (String(candidate.usage || "reference") !== String(known.usage || "reference")) return false;
+        if (String(candidate.mediaBinding || "") !== String(known.mediaBinding || "")) return false;
+        if (selectionOf(candidate) !== selectionOf(known)) return false;
+        if (roleOf(candidate) && roleOf(known) && roleOf(candidate) !== roleOf(known)) return false;
+        // Explicit picture purposes remain separate; a missing legacy purpose can
+        // be enriched only with the exact asset or node + media witness below.
+        const purposes = (row: Record<string, any>) => Array.isArray(row.picturePurpose) ? [...new Set(row.picturePurpose)].sort().join("|") : "";
+        if (purposes(candidate) && purposes(known) && purposes(candidate) !== purposes(known)) return false;
+        // Legacy projected rows can lack Subject/source-node fields altogether.
+        // The exact same formal asset + archived image is a witness for an
+        // otherwise compatible ordinary slot, not just a same-name/media guess.
+        if (identity !== knownIdentity && (!identity || !knownIdentity)) {
+            const exactMedia = Boolean(candidate.storageKey && candidate.storageKey === known.storageKey);
+            const exactAsset = Boolean(candidate.assetId && candidate.assetId === known.assetId);
+            const exactNode = Boolean(candidate.sourceNodeId && candidate.sourceNodeId === known.sourceNodeId);
+            if (!exactMedia || !(exactAsset || exactNode)) return false;
+        }
+        return true;
     };
     for (const candidate of rows(incoming)) {
-        const key = bindingKey(candidate);
+        const key = bindingKey(candidate), id = idOf(candidate), identity = pictureIdentity(candidate);
         if (!key) continue;
-        const current = matchOf(key, candidate);
+        // An existing exact slot belongs to the canvas, including its disabled
+        // state. Never add a second row with the same ID or overwrite a conflict.
+        const exact = id ? merged.find(row => idOf(row) === id) : undefined;
+        if (exact && !compatible(candidate, exact)) continue;
+        const selection = merged.filter(row => compatible(candidate, row));
+        const formal = identity ? selection.filter(row => pictureIdentity(row) === identity) : [];
+        const direct = selection.filter(row => bindingKey(row) === key);
+        const media = String(candidate.storageKey || "");
+        const aliases = selection.filter(row => {
+            const knownKey = bindingKey(row);
+            const prefix = knownKey && (knownKey.startsWith(`${key}-`) || key.startsWith(`${knownKey}-`));
+            const sameSource = candidate.sourceNodeId && candidate.sourceProjectId
+                && candidate.sourceNodeId === row.sourceNodeId && candidate.sourceProjectId === row.sourceProjectId;
+            return media && media === String(row.storageKey || "") && (prefix || sameSource);
+        });
+        const current = exact || (formal.length === 1 ? formal[0] : undefined)
+            || (direct.length === 1 ? direct[0] : undefined)
+            || (aliases.length === 1 ? aliases[0] : undefined);
         if (!current) {
-            byKey.set(key, { ...candidate });
+            // An old asset-only row cannot disambiguate several existing uses.
+            // Do not invent a new anonymous slot at each automatic refresh.
+            if (!identity && (direct.length > 1 || aliases.length > 1) && (!id || [...direct, ...aliases].some(row => pictureIdentity(row)))) continue;
             merged.push({ ...candidate });
             continue;
         }
-        // 命中历史派生 id：把行内的资产键归一到资产计划 id（画布不再累积幽灵资产）。
         if (key !== bindingKey(current)) current.assetId = key;
+        if (identity && !pictureIdentity(current)) {
+            current.subjectId = candidate.subjectId;
+            current.pictureBindingId = candidate.pictureBindingId;
+            if (!current.sourceNodeId && candidate.sourceNodeId) current.sourceNodeId = candidate.sourceNodeId;
+        }
+        // Exact formal identity can fill a missing purpose without changing
+        // any explicitly authored purpose, image, or slot order.
+        if (identity && pictureIdentity(current) === identity && Array.isArray(candidate.picturePurpose) && candidate.picturePurpose.length
+            && !(Array.isArray(current.picturePurpose) && current.picturePurpose.length)) current.picturePurpose = candidate.picturePurpose;
         for (const field of ["storageKey", "url", "mimeType", "label"]) {
             if (!String(current[field] || "").trim() && String(candidate[field] || "").trim()) current[field] = candidate[field];
         }
@@ -86,7 +134,7 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
 export function referenceBindingsChanged(before: unknown, after: unknown): boolean {
     const signature = (value: unknown) => rows(value)
         .filter(binding => binding.enabled !== false)
-        .map(binding => `${bindingKey(binding)}|${String(binding.storageKey || "")}|${String(binding.role || "")}`)
+        .map(binding => `${bindingKey(binding)}|${String(binding.storageKey || "")}|${String(binding.role || "")}|${pictureIdentity(binding)}|${JSON.stringify([...(Array.isArray(binding.picturePurpose) ? binding.picturePurpose : [])].sort())}`)
         .join("\n");
     return signature(before) !== signature(after);
 }

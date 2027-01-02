@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { CANVAS_OPS_ROUTE, CANVAS_RECEIPT_ROUTE, CANVAS_TEXT_ROUTE, CANVAS_TEXT_SUGGESTIONS_ROUTE, parseCanvasCommandBody } from "@basketikun/canvas-agent/collaboration-api";
 import { summarizeCanvasState, validateCanvasStateInput, type StateInput } from "@basketikun/canvas-agent/state-summary";
 import { ensureProductionCanvas, productionCanvasContext } from "../drama/production-canvas.js";
 import { withDerivedStoryboardTracks } from "../drama/storyboard-track.js";
@@ -6,10 +7,12 @@ import type { CanvasFolder, CanvasProject } from "../db.js";
 import type { createLogger } from "../logger.js";
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus, CanvasEventSource } from "../events.js";
-import type { CanvasOperation } from "../canvas/project-ops.js";
 import type { CanvasRealtimeHub } from "../canvas/realtime-hub.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { confirmSelectedH3Output, SelectedOutputConfirmError } from "../canvas/h3-output-confirm.js";
 import { diagnoseH3Clips } from "../canvas/h3-diagnose.js";
 import { syncCharacterAssetsForProject } from "../canvas/character-asset-on-open.js";
+import { MAX_TOOL_OUTPUT_BYTES } from "../mcp-payload-limit.js";
 import { registerVideoShotDetectionRoute } from "./video-shot-detection.js";
 import type { Express } from "express";
 import type { BackendDatabase } from "../db.js";
@@ -23,6 +26,17 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
 }) {
   // ── Canvas projects ──────────────────────────────────────────────────
   registerVideoShotDetectionRoute(app, stores);
+  app.post("/canvas/projects/:id/selected-output/confirm", (req, res) => {
+    try {
+      res.json(confirmSelectedH3Output(db, stores, req.params.id, req.body));
+    } catch (error) {
+      if (error instanceof SelectedOutputConfirmError) {
+        return void res.status(error.status).json({ ok: false, code: error.code, error: error.message, ...error.details });
+      }
+      logger.warn("确认已选视频失败", { projectId: req.params.id, error: error instanceof Error ? error.message : String(error) });
+      res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
   app.get("/canvas/projects", (req, res) => {
     // v7: 画布表无 folder_id 列，过滤改用 ?episodeId=xxx；不传 = 返回全部。
     // 旧的 ?folderId=xxx 参数已废弃，前端通过 /drama 页面用 episodeId 过滤即可。
@@ -80,6 +94,16 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
       return void res.json({ ok: true, project: projection !== undefined || connections !== undefined
         ? summarizeCanvasState(project, { projection: "full", ...input }) : project });
     }
+    if (req.query.view === "mcp-graph") {
+      const offset = Number(req.query.nodeOffset ?? 0), limit = Number(req.query.nodeLimit ?? 100);
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit <= 0)
+        return void res.status(400).json({ ok: false, error: "nodeOffset / nodeLimit 无效" });
+      const source = db.getCanvasGraphPage(req.params.id, offset, limit);
+      if (!source) return void res.status(404).json({ ok: false, error: "画布不存在" });
+      const start = Math.min(offset, Number(source.nodeCount));
+      const page = summarizeCanvasState(source, { view: "graph", nodeOffset: start, nodeLimit: limit }, MAX_TOOL_OUTPUT_BYTES, start);
+      return void res.json({ ok: true, project: { ...page, readView: "mcp-graph" } });
+    }
     if (req.query.view === "index") {
       const rawRevision = req.query.ifRevision;
       const ifRevision = typeof rawRevision === "string" && /^\d+$/.test(rawRevision) ? Number(rawRevision) : undefined;
@@ -95,6 +119,12 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         : db.getCanvasProject(req.params.id);
     if (!project)
       return void res.status(404).json({ ok: false, error: "画布不存在" });
+    if ((req.query.view === "mcp-next" || req.query.view === "selected-outputs") && req.query.summary !== "true") {
+      const scope = typeof req.query.nodeId === "string" ? req.query.nodeId : "";
+      const selectedOutputs = new H3RunPlanner(stores).selectedOutputStates(project, scope);
+      if (req.query.view === "selected-outputs") return void res.json({ ok: true, projectId: project.id, revision: project.revision, selectedOutputs });
+      return void res.json({ ok: true, project, selectedOutputs });
+    }
     res.json({ ok: true, project });
   });
   app.get("/canvas/projects/:id/h3-context", (req, res) => {
@@ -113,7 +143,8 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
     } catch { return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "sourceNodeIds 和 assetIds 必须是字符串数组 JSON" }); }
     if (req.query.savedOnly !== undefined && req.query.savedOnly !== "true" && req.query.savedOnly !== "false") return void res.status(400).json({ ok: false, error: "savedOnly 必须为 true/false" });
     const project = db.getCanvasProjectH3Context(req.params.id, nodeId, typeof req.query.segmentId === "string" ? req.query.segmentId : undefined, { sourceNodeIds, assetIds, segmentIds, savedOnly: req.query.savedOnly === "true" });
-    if (!project || !Array.isArray(project.nodes) || !project.nodes.length) return void res.status(404).json({ ok: false, error: "H3 节点不存在" });
+    if (!project) return void res.status(404).json({ ok: false, code: "PROJECT_NOT_FOUND", error: "画布不存在" });
+    if (!Array.isArray(project.nodes) || !project.nodes.length) return void res.status(404).json({ ok: false, code: "NODE_NOT_FOUND", error: "H3 节点不存在" });
     // 分镜格是制作稿 shot.keyframes 的派生视图：读取时现算，画布上存的那份不作为权威。
     const derived = withDerivedStoryboardTracks(db, req.params.id, project);
     res.json({ ok: true, ...(derived.changed.length ? { derivedStoryboardSegments: derived.changed } : {}), project: derived.project });
@@ -129,6 +160,9 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
     for (const node of (derived.project?.nodes as Array<Record<string, any>> || [])) {
       for (const segment of (node.metadata?.segments as Array<Record<string, any>> || [])) {
         if (!derived.changed.includes(String(segment.id || ""))) continue;
+        if (!nodeId && Object.hasOwn(tracks, String(segment.id))) {
+          return void res.status(409).json({ ok: false, code: "AMBIGUOUS_SEGMENT_ID", error: "多个节点含同名 Clip，请指定 nodeId 读取分镜轨" });
+        }
         tracks[String(segment.id)] = { storyboardShots: segment.storyboardShots, referenceBindings: segment.referenceBindings, duration: segment.duration };
       }
     }
@@ -204,7 +238,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         .json({ ok: false, error: message });
     }
   });
-  app.get("/canvas/projects/:id/text", (req, res) => {
+  app.get(CANVAS_TEXT_ROUTE, (req, res) => {
     try {
       res.json({
         ok: true,
@@ -224,7 +258,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         });
     }
   });
-  app.get("/canvas/projects/:id/text-suggestions", (req, res) => {
+  app.get(CANVAS_TEXT_SUGGESTIONS_ROUTE, (req, res) => {
     try {
       res.json({
         ok: true,
@@ -316,25 +350,17 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
       res.status(value.code === "OPERATION_ID_REUSED" ? 409 : 400).json({ ok: false, code: value.code || "INVALID_INPUT", error: value.message });
     }
   });
-  app.get("/canvas/projects/:id/ops/:operationId/receipt", (req, res) => {
+  app.get(CANVAS_RECEIPT_ROUTE, (req, res) => {
     if (db.getCanvasProjectRevision(req.params.id) === null)
       return void res.status(404).json({ ok: false, error: "画布不存在" });
     res.json({ ok: true, ...db.getCanvasOperationReceipt(req.params.id, req.params.operationId) });
   });
-  app.post("/canvas/projects/:id/ops", (req, res) => {
-    const expectedRevision =
-      req.body?.expectedRevision === undefined
-        ? undefined
-        : Number(req.body.expectedRevision);
-    const operations = Array.isArray(req.body?.operations)
-      ? (req.body.operations as CanvasOperation[])
-      : [];
-    const operationId = String(req.body?.operationId || crypto.randomUUID());
-    const source = canvasEventSource(req.body?.source);
-    if (!operations.length)
-      return void res
-        .status(400)
-        .json({ ok: false, error: "operations 不能为空" });
+  app.post(CANVAS_OPS_ROUTE, (req, res) => {
+    let command: ReturnType<typeof parseCanvasCommandBody>;
+    try { command = parseCanvasCommandBody(req.body, () => crypto.randomUUID()); }
+    catch (error) { return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: error instanceof Error ? error.message : String(error) }); }
+    const { expectedRevision, operations, operationId, baseRevision, strictRevision, mcpCommand } = command;
+    const source = canvasEventSource(command.source);
     try {
       const response = req.query.response === "delta" ? "delta" : "full";
       const result = db.applyCanvasProjectOperations(
@@ -344,13 +370,9 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         {
           operationId,
           source,
-          strictRevision: req.body?.strictRevision === true,
-          ...(req.body?.baseRevision !== undefined
-            ? { baseRevision: Number(req.body.baseRevision) }
-            : {}),
-          ...(req.body?.mcpCommand && typeof req.body.mcpCommand === "object"
-            ? { mcpCommand: req.body.mcpCommand as { tool: string; targetId: string; request: unknown } }
-            : {}),
+          strictRevision,
+          ...(baseRevision !== undefined ? { baseRevision } : {}),
+          ...(mcpCommand ? { mcpCommand } : {}),
         },
         response,
       );

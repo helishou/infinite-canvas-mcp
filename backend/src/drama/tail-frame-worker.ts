@@ -8,11 +8,11 @@
  *
  * 入队由 db.writeBackH3Task 成功回写后调用 enqueueTailFrame（按成片 storageKey 幂等）。
  */
-import { spawn } from "node:child_process";
+import { exactH3TailFrameKey, H3_TAIL_CAPTURE_METHOD } from "@basketikun/canvas-agent/runtime-fields";
 import { randomUUID } from "node:crypto";
 import type { BackendDatabase } from "../db.js";
 import type { MediaStore } from "../stores/types.js";
-import { mediaToolPath } from "../engine-contract/media-tools.js";
+import { extractLastVideoFrame, inspectTailFrame } from "../engine-contract/tail-frame.js";
 import { MEDIA_RECOVERY_DELAYS_MS, MEDIA_RECOVERY_WINDOW_MS } from "./media-recovery.js";
 
 const LEASE_TTL_MS = 8 * 60_000;
@@ -27,29 +27,16 @@ type TailJob = {
 };
 
 /** 可注入的抽帧函数（测试用真 ffmpeg 或 mock）；返回归档后的 storageKey。 */
-export type CaptureTail = (videoStorageKey: string, name: string) => Promise<{ storageKey: string }>;
+export type CaptureTail = (videoStorageKey: string, name: string) => Promise<{ storageKey: string; visualEvidence?: "black" | "visible" }>;
 
 function defaultCapture(db: BackendDatabase, media: MediaStore): CaptureTail {
-    return (videoStorageKey, name) => new Promise((resolve, reject) => {
-        const file = db.getMediaFile(videoStorageKey);
-        const videoPath = file?.filePath;
-        if (!videoPath || typeof videoPath !== "string") return reject(new Error(`尾帧源媒体未归档: ${videoStorageKey}`));
-        const chunks: Buffer[] = [];
-        const errors: Buffer[] = [];
-        const child = spawn(mediaToolPath("ffmpeg"), [
-            "-hide_banner", "-loglevel", "error", "-sseof", "-0.05", "-i", videoPath,
-            "-frames:v", "1", "-vf", "scale='if(gt(iw,ih),min(768,iw),-2)':'if(gt(iw,ih),-2,min(768,ih))'",
-            "-f", "image2pipe", "-vcodec", "png", "pipe:1",
-        ], { stdio: ["ignore", "pipe", "pipe"] });
-        child.stdout.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-        child.stderr.on("data", (chunk) => errors.push(Buffer.from(chunk)));
-        child.once("error", reject);
-        child.once("exit", (code) => {
-            if (code !== 0 || !chunks.length) return reject(new Error(`截取尾帧失败: ${Buffer.concat(errors).toString("utf8").trim()}`));
-            const stored = media.store(Buffer.concat(chunks), { name, mimeType: "image/png", category: "input" });
-            resolve({ storageKey: stored.storageKey });
-        });
-    });
+    return async (videoStorageKey, name) => {
+        const videoPath = db.getMediaFile(videoStorageKey)?.filePath;
+        if (!videoPath || typeof videoPath !== "string") throw new Error(`尾帧源媒体未归档: ${videoStorageKey}`);
+        const frame = await extractLastVideoFrame(videoPath);
+        const visualEvidence = await inspectTailFrame(frame);
+        return { ...media.store(frame, { name, mimeType: "image/png", category: "input" }), visualEvidence };
+    };
 }
 
 export class TailFrameWorker {
@@ -116,9 +103,9 @@ export class TailFrameWorker {
                 this.release(job, { status: "dead", last_error: "视频已更换，旧尾帧作废" });
                 return true;
             }
-            const anchor = segment.tailFrameAnchor as Record<string, unknown> | undefined;
-            if (String(anchor?.storageKey || "") && String(anchor?.sourceStorageKey || "") === job.source_storage_key) {
-                this.release(job, { status: "succeeded", tail_storage_key: String(anchor!.storageKey), last_error: null });
+            const currentAnchorKey = exactH3TailFrameKey(segment);
+            if (currentAnchorKey) {
+                this.release(job, { status: "succeeded", tail_storage_key: currentAnchorKey, last_error: null });
                 return true;
             }
             const tail = await this.capture(job.source_storage_key, `h3-tail-${job.segment_id}.png`);
@@ -132,9 +119,14 @@ export class TailFrameWorker {
                 this.release(job, { status: "dead", last_error: "回写前视频已更换" });
                 return true;
             }
+            const concurrentAnchor = exactH3TailFrameKey(freshSegment);
+            if (concurrentAnchor) {
+                this.release(job, { status: "succeeded", tail_storage_key: concurrentAnchor, last_error: null });
+                return true;
+            }
             this.db.applyCanvasProjectOperations(job.project_id, Number(fresh?.revision || 0), [{
                 type: "update_h3_segment", nodeId: job.node_id, segmentId: job.segment_id,
-                patch: { tailFrameAnchor: { storageKey: tail.storageKey, sourceStorageKey: job.source_storage_key, capturedAt: Date.now() } },
+                patch: { tailFrameAnchor: { captureMethod: H3_TAIL_CAPTURE_METHOD, storageKey: tail.storageKey, sourceStorageKey: job.source_storage_key, capturedAt: Date.now(), ...(tail.visualEvidence ? { visualEvidence: tail.visualEvidence } : {}) } },
                 expectedFields: { resultStorageKey: job.source_storage_key },
             }] as never, { runtimeWrite: true, source: { clientId: `tail:${randomUUID()}`, kind: "task", label: "尾帧抽取" } } as never);
             this.release(job, { status: "succeeded", tail_storage_key: tail.storageKey, last_error: null });

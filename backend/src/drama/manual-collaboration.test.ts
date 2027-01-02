@@ -3,6 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { h3Prompt } from '../../tests/h3-prompt.js';
 import { BackendDatabase, type RuntimeTask } from '../db.js';
 import { CanvasVideoDispatcher, type CanvasVideoGenerationInput } from '../canvas/video-dispatcher.js';
@@ -62,6 +63,13 @@ function fixture(t: test.TestContext, persisted = false) {
 
 test('unpublished edited Clip and image run from current saved input with unapproved references', t => {
     const f = fixture(t);
+    const project = f.project();
+    const original = (project.nodes as Record<string, any>[]).find(node => node.id === 'reference')!;
+    const scene = { ...original, type: 'scene', metadata: { sceneImage: { storageKey: 'ref' }, sceneColorCardPrompt: 'Unused palette notes', sceneColorPalette: ['#112233'] } };
+    const projected = { ...project, nodes: (project.nodes as Record<string, any>[]).map(node => node === original ? scene : node) };
+    const frozen = captureCanvasInputs(projected, f.data, ['asset:A'], {}, key => f.db.getMediaFile(key));
+    assert.equal(frozen.targets[0].command.prompt, 'My image prompt');
+    assert.deepEqual(frozen.targets[0].command.references?.map(ref => ref.storageKey), ['ref']);
     const image = f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', prompt: 'stale caller prompt', model: 'stale caller model' });
     assert.equal(image.command.prompt, 'My image prompt');
     assert.equal(image.command.model, 'test-image');
@@ -72,6 +80,18 @@ test('unpublished edited Clip and image run from current saved input with unappr
     assert.equal(clip.context?.targets[0].targetId, 'G');
     assert.equal(f.stores.tasks.list().length, 0);
     assert.throws(() => f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', expectedCanvasRevision: 999 }), /版本/);
+});
+
+test('formal smart image generation reads the current prompt editor, not a stale prompt mirror', t => {
+    const f = fixture(t);
+    const prompt = '  A still photograph.\n  ';
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_node', id: 'image', patch: { type: 'config' },
+        metadata: { smart: true, generationMode: 'image', composerContent: prompt, prompt: 'Old image\n全片统一画风：an old style' } }]);
+    const image = f.observer.prepare({ mode: 'image', projectId: 'canvas', nodeId: 'image', prompt: 'stale caller text' });
+    assert.equal(image.command.prompt, prompt);
+    assert.deepEqual(image.command.references?.map(ref => ref.storageKey), ['ref']);
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_node', id: 'image', metadata: { composerContent: '' } }]);
+    assert.equal(effectiveTargetInput(f.project(), 'image').prompt, '', 'clearing the editor must not revive old text');
 });
 
 test('three-way merge preserves manual prompt and atomic references while updating unrelated fields', () => {
@@ -122,7 +142,7 @@ test('frozen H3 planning does not overwrite later canvas edits', t => {
     assert.equal((f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0].prompt, nextPrompt);
 });
 
-function queuedH3Fixture(t: test.TestContext) {
+function queuedH3Fixture(t: test.TestContext, beforeCompletion?: (f: ReturnType<typeof fixture>) => void) {
     const f = fixture(t);
     const dispatched: CanvasVideoGenerationInput[] = [];
     const dispatcher = {
@@ -133,6 +153,7 @@ function queuedH3Fixture(t: test.TestContext) {
             const child = f.stores.tasks.create(id, 'canvas-video', request, request.params!);
             bind(child);
             f.stores.media.store(Buffer.from('mock-video'), { name: id + '.mp4', storageKey: id, mimeType: 'video/mp4', category: 'output' });
+            beforeCompletion?.(f);
             f.stores.tasks.update(id, { status: 'succeeded', progress: 1, result: { media: [{ url: '/media/' + id, storageKey: id, mimeType: 'video/mp4' }] } });
             return { taskId: id };
         },
@@ -150,8 +171,56 @@ function queuedH3Fixture(t: test.TestContext) {
     ], { runtimeWrite: true });
     const request = { runId: 'queued', idempotencyKey: 'queued', expectedRevision: 0, targets: ['segment:G'] };
     const runner = new EpisodeProductionRunner(f.service, f.stores, generation);
-    return { ...f, runner, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
+    return { ...f, runner, generation, h3, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
 }
+
+for (const scenario of ['same-scene', 'distinct-scene', 'changed-legacy-archive']) test(`queued H3 projects late scene references: ${scenario}`, async t => {
+    const f = queuedH3Fixture(t);
+    const saved = f.stores.media.store(Buffer.from('same scene'), { name: 'scene.png', storageKey: 'image:saved', mimeType: 'image/png' });
+    f.stores.projects.applyOperations('canvas', undefined, [
+        { type: 'add_node', id: 'current-scene', nodeType: 'image', metadata: { storageKey: saved.storageKey } },
+        { type: 'update_node', id: 'reference', metadata: { prompt: 'Generate the room', model: 'test-image' }, metadataDelete: ['storageKey'] },
+        { type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: {
+            taskMode: 'ref2va', mode: 'ref2va', prompt: 'Match <Picture 1> and <Picture 2>.',
+            tailFrameContinuation: false,
+            referenceBindings: [
+                { id: 'saved', assetId: 'saved', storageKey: 'image:obsolete', sourceNodeId: 'current-scene' },
+                { id: 'ready-later', assetId: 'ready-later', sourceNodeId: 'reference' },
+            ].map(ref => ({ ...ref, role: 'scene', mediaType: 'image', label: 'Room', usage: 'reference', enabled: true, tags: [] })),
+        } },
+    ], { runtimeWrite: true });
+    const start = f.generation.start.bind(f.generation);
+    t.mock.method(f.generation, 'start', async (command: any, options: any) => {
+        if (command.mode === 'image') {
+            const asset = f.stores.media.store(Buffer.from(scenario === 'same-scene' ? 'same scene' : 'other view'),
+                { name: 'fresh.png', storageKey: 'image:late', mimeType: 'image/png' });
+            if (scenario === 'changed-legacy-archive') f.db.db.prepare("UPDATE media_files SET sha256=NULL WHERE storage_key=?").run(asset.storageKey);
+            const task = f.stores.tasks.create(command.idempotencyKey, 'canvas-image', command, {});
+            f.stores.tasks.update(task.id, { status: 'succeeded', result: { media: [{ storageKey: asset.storageKey, url: '/media/image:late' }] } });
+            return { taskId: task.id };
+        }
+        // Change a legacy file only after the completed upstream task was resolved,
+        // but before H3 planning would otherwise adopt the replacement bytes.
+        if (scenario === 'changed-legacy-archive') fs.writeFileSync(f.stores.media.meta('image:late')!.filePath, 'different bytes');
+        return start(command, options);
+    });
+    const batch = await f.service.startBatch('ep', { ...f.request, targets: ['segment:G', 'asset:R'] });
+    assert.equal(batch.executionSnapshot?.targets.find(target => target.id === 'segment:G')?.dependencies[0].targetId, 'asset:R', JSON.stringify(batch.executionSnapshot?.blockedTargets));
+    assert.deepEqual(batch.executionSnapshot?.project.canvasReferenceDigests, { 'image:saved': saved.sha256 });
+    await f.runner.runBatch('ep', batch.runId);
+    const finished = f.service.getBatch('ep', batch.runId)!;
+    if (scenario === 'changed-legacy-archive') {
+        assert.equal(finished.status, 'failed');
+        assert.match(finished.error || '', /参考文件在提交前已变化：image:late/);
+        assert.equal(f.dispatched.length, 0);
+        return;
+    }
+    assert.equal(finished.status, 'succeeded', finished.error || '');
+    assert.equal(f.dispatched.length, 1);
+    assert.deepEqual(f.dispatched[0].references?.map(ref => ref.storageKey), scenario === 'same-scene'
+        ? ['image:saved'] : ['image:saved', 'image:late']);
+    if (scenario === 'same-scene') assert.match(f.dispatched[0].prompt, /Match <Picture 1> and <Picture 1>/);
+});
 
 for (const edit of ['none', 'prompt', 'model']) test(`queued H3 batch uses saved Clip and model at video dispatch, later edit=${edit}`, async t => {
     const changed = edit !== 'none';
@@ -220,12 +289,29 @@ test('queued H3 resume and duplicate reuse the snapshot; explicit video retry ke
     const f = queuedH3Fixture(t);
     f.stores.settings.set('ai.config', { videoModel: 'fixture::first' });
     const batch = await f.service.startBatch('ep', f.request);
-    f.service.pauseBatch('ep', batch.runId);
+    const beforeControl=f.events.replay().cursor;
+    const express=(await import("express")).default;
+    const {registerDramaProductionRoutes}=await import("../server/drama-production-routes.js");
+    const {once}=await import("node:events");
+    const {execFile}=await import("node:child_process");
+    const {promisify}=await import("node:util");
+    const {fileURLToPath}=await import("node:url");
+    const app=express();app.use(express.json());registerDramaProductionRoutes(app,f.service);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    const cli=fileURLToPath(new URL("../../../canvas-agent/dist/canvas-cli.js",import.meta.url));
+    const invoke=async(action:string,runId=batch.runId)=>JSON.parse((await promisify(execFile)(process.execPath,[cli,"run",action,"--episode","ep","--run-id",runId],{env:{...process.env,INFINITE_CANVAS_BACKEND_URL:"http://127.0.0.1:"+(server.address() as any).port,INFINITE_CANVAS_BACKEND_TOKEN:"fixture"}})).stdout);
+    assert.equal((await invoke("pause")).run.status,"paused");
+    assert.equal((await invoke("pause")).run.pauseRequested,false);
+    assert.equal((await invoke("status")).run.runId,batch.runId);
+    assert.ok(f.events.replay(beforeControl).events.some(event=>event.type==='drama-production.updated'&&event.entityId==='ep'&&(event.payload as any).runId===batch.runId&&(event.payload as any).status==='paused'));
     f.stores.settings.set('ai.config', { videoModel: 'fixture::second' });
     const duplicate = await f.service.startBatch('ep', f.request);
     assert.equal(duplicate.status, 'paused');
     assert.deepEqual(duplicate.executionSnapshot, batch.executionSnapshot);
-    f.service.resumeBatch('ep', batch.runId);
+    const beforeResume=f.events.replay().cursor;
+    assert.equal((await invoke("resume")).run.status,"pending");
+    assert.ok(f.events.replay(beforeResume).events.some(event=>event.type==='drama-production.updated'&&(event.payload as any).runId===batch.runId&&(event.payload as any).status==='pending'));
     await f.runner.runBatch('ep', batch.runId);
     await f.runner.runBatch('ep', batch.runId);
     const replay = await f.service.startBatch('ep', f.request);
@@ -243,6 +329,7 @@ test('queued H3 resume and duplicate reuse the snapshot; explicit video retry ke
     const next = await f.service.startBatch('ep', { ...f.request, runId: 'fresh', idempotencyKey: 'fresh', expectedRevision: f.service.get('ep').revision });
     await f.runner.runBatch('ep', next.runId);
     assert.equal(f.service.getBatch('ep', next.runId)!.status, 'succeeded');
+
     assert.deepEqual(f.dispatched.map(item => item.model), ['fixture::first', 'fixture::second']);
     assert.notEqual(f.dispatched[1].clientTaskId, original.id);
     assert.notEqual(next.executionSnapshot!.targets[0].inputHash, batch.executionSnapshot!.targets[0].inputHash);
@@ -482,4 +569,305 @@ test('restoring an image prompt to the director baseline clears current conflict
     assert.deepEqual(service.canvasEditorialState('ep', ['A'])[0].directorChanges, []);
     assert.deepEqual(service.canvasEditorialState('ep', ['A'])[0].manualFields, []);
     assert.equal(db.getCanvasProject('canvas')!.revision, before);
+});
+
+test('native production observer keeps identical Clip input reusable across new scheduled task keys', async t => {
+    const f = queuedH3Fixture(t);
+    f.generation.observeProduction(f.observer);
+    const command = { mode: 'video' as const, operation: 'h3-run' as const, projectId: 'canvas', nodeId: 'h3',
+        segmentId: 'clip', segmentIds: ['clip'] };
+    const wait = async (id: string) => {
+        for (let i = 0; i < 200; i++) {
+            const task = f.stores.tasks.get(id);
+            if (task && ['succeeded', 'failed'].includes(task.status)) return task;
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.fail('H3 parent did not settle');
+    };
+    const first = await f.generation.start({ ...command, skipCompleted: false, idempotencyKey: 'native-observer-original' });
+    const submitted = await wait(first.taskId);
+    assert.equal(submitted.status, 'succeeded', submitted.error || '');
+    assert.ok((submitted.input.params as any)?.canvasProductionTarget, 'real observer must register the production target');
+    assert.equal(f.dispatched.length, 1);
+    const frozenSegment = (submitted.input.runPlan as any).project.nodes.find((node: any) => node.id === 'h3').metadata.segments[0];
+    const activeSegment = () => (f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    for (const key of ['motionContextEnabled', 'tailFrameContinuation', 'videoContinuation']) {
+        assert.equal(frozenSegment[key], undefined, 'the original task omitted the disabled switch');
+        assert.equal(activeSegment()[key], false, 'native writeback materialized explicit false');
+    }
+    const second = await f.generation.start({ ...command, skipCompleted: true, idempotencyKey: 'native-observer-reuse' });
+    const replay = await wait(second.taskId);
+    assert.equal(replay.status, 'succeeded', replay.error || '');
+    assert.notEqual((replay.input.params as any)?.canvasCallerHash, (submitted.input.params as any)?.canvasCallerHash);
+    assert.equal(f.dispatched.length, 1, 'same semantic input must not call the video dispatcher again');
+    assert.deepEqual(replay.result?.plans, [], 'strict skip must hold even with a different native observer receipt');
+    const { H3ClipInputs } = await import('../canvas/h3-clip-inputs.js');
+    const current = structuredClone(f.project());
+    const edited = (current.nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    edited.tailFrameContinuation = true;
+    const clips = new H3ClipInputs(f.stores, { project: current, defaults: new H3ClipInputs(f.stores).defaults() });
+    const next = clips.cacheState({ projectId: 'canvas' }, { nodeId: 'h3', segmentId: 'clip', segmentIndex: 0 }, {}, new Map());
+    assert.equal(next.matchingOutputFingerprint, activeSegment().cacheFingerprint, 'an outgoing tail reference does not change the source video');
+    // Changing the actual incoming edge still changes the consumer's fingerprint.
+    const previous = { ...edited, id:'prior', tailFrameContinuation:true, result:'/media/prior.mp4', resultStorageKey:'prior' };
+    (current.nodes as any[]).find(node => node.id === 'h3').metadata.segments.unshift(previous);
+    const consumer = new H3ClipInputs(f.stores, {project:current,defaults:clips.defaults()})
+        .cacheState({projectId:'canvas'}, {nodeId:'h3',segmentId:'clip',segmentIndex:1}, {}, new Map());
+    assert.notEqual(consumer.matchingOutputFingerprint,activeSegment().cacheFingerprint,'incoming tail changes must not reuse the old consumer');
+});
+
+test('native production writeback archives a candidate when the formal shot timing changes during generation', async t => {
+    const f = queuedH3Fixture(t, ({ db, data }) => {
+        // Simulate an independent formal draft edit with no physical canvas slot update.
+        data.director!.source.shots[0].duration_frames = 144;
+        db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(withoutDirectorProjection(data)));
+    });
+    f.generation.observeProduction(f.observer);
+    const task = await f.generation.start({ mode: 'video', operation: 'h3-run', projectId: 'canvas', nodeId: 'h3',
+        segmentId: 'clip', idempotencyKey: 'native-timing-edit' });
+    for (let i = 0; i < 200 && !['succeeded','failed'].includes(f.stores.tasks.get(task.taskId)!.status); i++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(f.stores.tasks.get(task.taskId)!.status, 'succeeded');
+    assert.equal(f.dispatched.length, 1);
+    const segment = (f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    assert.equal(segment.resultStorageKey, 'previous', 'keep the prior selection');
+    assert.equal(segment.inputOutdated, true);
+    assert.ok(segment.results.some((result: any) => result.taskId === f.dispatched[0].clientTaskId), 'preserve the actual archived candidate');
+});
+
+test('production preflight distinguishes partial and blocked without running write-side preparation', async t => {
+    const f = fixture(t);
+    const bind = t.mock.method(f.service, 'autoBindClipReferences', () => { throw Error('preview attempted binding'); });
+    const push = t.mock.method(f.service, 'pushSharedAssetMetadata', () => { throw Error('preview attempted asset sync'); });
+    fs.unlinkSync(path.join(f.directory, 'reference.png'));
+    const request = { runId: 'run', idempotencyKey: 'run', expectedRevision: 0, targets: ['asset:A', 'segment:G'] };
+    const preview = await f.service.preflight('ep', { action: 'generate', request });
+    assert.deepEqual(preview.batch, { status: 'partial', readyCount: 1, blockedCount: 1, targetCount: 2 });
+    assert.equal(preview.valid, false);
+    assert.equal(preview.generationReady, false);
+    assert.deepEqual(preview.readyTargets, ['segment:G']);
+    assert.equal(preview.blockedTargets?.[0].targetId, 'asset:A');
+    const blocked = await f.service.preflight('ep', { action: 'generate', request: { ...request, targets: ['asset:A'] } });
+    assert.equal(blocked.batch?.status, 'blocked');
+    assert.equal(bind.mock.callCount(), 0);
+    assert.equal(push.mock.callCount(), 0);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("retired production batch cannot be paused or resumed", async t=>{
+    const f=queuedH3Fixture(t);
+    f.stores.settings.set('ai.config',{videoModel:'fixture::first'});
+    const batch=await f.service.startBatch('ep',f.request);
+    assert.equal(batch.status,'pending');
+    f.service.pauseBatch('ep',batch.runId);
+    f.service.retireBatch('ep',batch.runId,'fixture retirement');
+    assert.throws(()=>f.service.pauseBatch('ep',batch.runId),/生产运行已结束/);
+    assert.throws(()=>f.service.resumeBatch('ep',batch.runId),/不能继续/);
+    assert.equal(f.service.getBatch('ep',batch.runId)?.status,'retired');
+    assert.equal(f.dispatched.length,0);
+});
+
+test('execution-only selected CLI/HTTP batch persists exact authored target and performs no creative routing', async t => {
+    const f = queuedH3Fixture(t);
+    const { default: express } = await import("express");
+    const { once } = await import("node:events");
+    const { registerDramaProductionRoutes } = await import("../server/drama-production-routes.js");
+    const { agentEpisodeHeld } = await import("./execution-only.js");
+    const app=express(); app.use(express.json());
+    const requests: string[] = []; let proof = false;
+    app.get("/v1/models/:id",(req,res) => {
+        requests.push(req.originalUrl);
+        assert.equal(req.query.executionOnly,"1");
+        res.json({id:req.params.id,capability:"video",media_inputs:{images:[],videos:[],audios:[]},...(proof?{execution_only:{allowed:true,textCalls:0}}:{})});
+    });
+    app.post("/v1/chat/completions",(_req,res)=>{requests.push("TEXT");res.status(500).end();});
+    registerDramaProductionRoutes(app,f.service);
+    const server=app.listen(0,"127.0.0.1"); await once(server,"listening");
+    t.after(async()=>{server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));});
+    const url="http://127.0.0.1:"+(server.address() as any).port;
+    f.stores.settings.set("ai.config",{videoModel:"fixture::fixed",channels:[{id:"fixture",kind:"local",apiFormat:"openai",baseUrl:url,models:[{name:"fixed",capability:"video"}]}]});
+    const request={...f.request,executionOnly:true,scope:"selected",inputBasis:"canvas"};
+    const before=JSON.stringify(f.project());
+    const submit=(input:unknown)=>fetch(url+"/drama/episodes/ep/production/runs",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(input)});
+    const denied=await submit(request);
+    assert.equal(denied.ok,false,JSON.stringify(await denied.json()));
+    assert.equal(f.service.listBatches("ep").length,0);
+    assert.equal(agentEpisodeHeld(f.db.db,"ep"), false);
+    assert.equal(JSON.stringify(f.project()),before);
+    proof=true;
+    const accepted=await submit(request);
+    assert.equal(accepted.ok,true,JSON.stringify(await accepted.clone().json()));
+    const batch=f.service.getBatch("ep",request.runId)!;
+    assert.deepEqual(batch.targets,["segment:G"]);
+    assert.equal(batch.executionSnapshot?.targets[0].command.executionOnly,true);
+    assert.equal(agentEpisodeHeld(f.db.db,"ep"),true);
+    assert.equal(JSON.stringify(f.project()),before);
+    await f.runner.runBatch("ep",request.runId);
+    assert.equal(f.service.getBatch("ep",request.runId)?.status,"succeeded");
+    assert.deepEqual(f.dispatched.map(row=>[row.executionOnly,row.prompt,row.model]),[[true,f.oldPrompt,"fixture::fixed"]]);
+    const count=requests.length;
+    const replay=await submit(request);
+    assert.equal(replay.ok,true);
+    assert.equal(requests.length,count,"receipt replay never probes or creates another task");
+    assert.equal(f.dispatched.length,1);
+    assert.equal(requests.includes("TEXT"),false);
+});
+
+/** Same batch: current production's formal boundary crosses two physical H3
+ * nodes, including stale prior media. Use the real H3 runner and its receipts. */
+function queuedTailBatchFixture(t: test.TestContext) {
+    const f = queuedH3Fixture(t);
+    const director = f.data.director!;
+    const source = director.source as any;
+    source.shots.push({ ...source.shots[0], id: 'S2', story_order: 1 }, { ...source.shots[0], id: 'S3', story_order: 2 });
+    source.segments.push({ ...source.segments[0], id: 'G2', shot_ids: ['S2'] }, { ...source.segments[0], id: 'G3', shot_ids: ['S3'] });
+    director.boundaries = [{ from: 'G', to: 'G2', tailFrame: true, motionContext: false, reason: 'continuous cut' }, { from: 'G2', to: 'G3', tailFrame: false, motionContext: false, reason: 'new shot' }];
+    director.sourceHash = directorHash(source);
+    f.db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(withoutDirectorProjection(f.data)));
+    const meta = (id: string, targetId: string) => ({ productionOwnerId: 'ep', productionOwnerKind: 'episode', segments: [{ id, taskMode: 't2v', prompt: h3Prompt(`A normal shot ${id}.`), duration: 5, aspectRatio: '16:9', sampler: 'euler', productionClipProjection: { targetId, sourceHash: director.sourceHash } }] });
+    f.stores.projects.applyOperations('canvas', undefined, [
+        { type: 'add_node', id: 'h3-2', nodeType: 'minimax-h3', metadata: meta('clip2', 'G2') },
+        { type: 'add_node', id: 'h3-3', nodeType: 'minimax-h3', metadata: meta('clip3', 'G3') },
+    ], { runtimeWrite: true });
+    return f;
+}
+
+test('same-batch formal tail source is a pending dependency even if the consumer is listed first; an unselected missing predecessor is blocked', async t => {
+    const f = queuedTailBatchFixture(t);
+    const snapshot = f.service.canvasExecution('ep', ['segment:G2', 'segment:G3', 'segment:G']);
+    assert.deepEqual(snapshot.targets.find(target => target.id === 'segment:G2')?.dependencies, [{ kind: 'continuation', targetId: 'segment:G', nodeId: 'h3', segmentId: 'clip' }]);
+    assert.equal(snapshot.targets.length, 3, JSON.stringify(snapshot.blockedTargets));
+    assert.equal(snapshot.targets.find(target => target.id === 'segment:G3')?.dependencies.length, 0);
+    const standalone = f.service.canvasExecution('ep', ['segment:G2']);
+    assert.ok(standalone.blockedTargets.find(target => target.code === 'H3_CONTINUITY_SOURCE_UNAVAILABLE'), JSON.stringify(standalone));
+});
+
+for (const scenario of ['success', 'failed', 'cancelled', 'missing-selection', 'wrong-clip-receipt', 'restart'] as const) test(`F17 hosted batch uses exact selected predecessor: ${scenario}`, async t => {
+    const f = queuedTailBatchFixture(t);
+    const calls: string[] = [];
+    const start = async (command: any, options: any) => {
+        calls.push(command.segmentId);
+        const task = f.stores.tasks.create(command.idempotencyKey, 'canvas-h3-run', command, {});
+        if (command.segmentId === 'clip' && (scenario === 'failed' || scenario === 'cancelled')) {
+            f.stores.tasks.update(task.id, { status: scenario, error: 'predecessor did not complete' });
+            return { taskId: task.id };
+        }
+        if (command.segmentId === 'clip2') {
+            const prev = options.executionProject.nodes.find((node: any) => node.id === 'h3').metadata.segments[0];
+            assert.equal(prev.resultStorageKey, 'video:clip');
+            assert.equal(prev.status, 'success');
+            assert.ok(options.executionProject.canvasReferenceDigests['video:clip']);
+        }
+        const output = f.stores.media.store(Buffer.from('accepted output ' + command.segmentId), { name: command.segmentId + '.mp4', storageKey: 'video:' + command.segmentId, mimeType: 'video/mp4' });
+        const result = { storageKey: output.storageKey, url: f.stores.media.url(output) };
+        const childTaskId = 'child:' + command.segmentId;
+        if (!(command.segmentId === 'clip' && scenario === 'missing-selection')) {
+            f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: command.nodeId, segmentId: command.segmentId,
+                patch: { status: 'success', result: result.url, resultStorageKey: result.storageKey, inputOutdated: false, generationLogId: 'log:' + command.segmentId,
+                    results: [{ storageKey: result.storageKey, url: result.url, generationLogId: 'log:' + command.segmentId, taskId: childTaskId }] } }], { runtimeWrite: true });
+        }
+        f.stores.tasks.addEvent(task.id, 'clip_completed', { nodeId: command.nodeId, segmentId: command.segmentId === 'clip' && scenario === 'wrong-clip-receipt' ? 'different-clip' : command.segmentId,
+            childTaskId, output: result, fingerprint: 'fixture-fingerprint' });
+        f.stores.tasks.update(task.id, { status: 'succeeded', result: { media: [result] } });
+        if (command.segmentId === 'clip' && scenario === 'restart') f.service.pauseBatch('ep', request.runId);
+        return { taskId: task.id };
+    };
+    const request = { ...f.request, targets: ['segment:G2', 'segment:G', 'segment:G3'] };
+    const generation = { start } as unknown as CanvasGenerationService;
+    const batch = await f.service.startBatch('ep', request);
+    await new EpisodeProductionRunner(f.service, f.stores, generation).runBatch('ep', batch.runId);
+    if (scenario === 'restart') {
+        assert.equal(f.service.getBatch('ep', batch.runId)!.status, 'paused');
+        assert.equal(calls.filter(row => row === 'clip').length, 1);
+        assert.ok(!calls.includes('clip2'));
+        f.service.resumeBatch('ep', batch.runId);
+        await new EpisodeProductionRunner(f.service, f.stores, generation).runBatch('ep', batch.runId);
+    }
+    const finished = f.service.getBatch('ep', batch.runId)!;
+    const success = ['success', 'restart'].includes(scenario);
+    assert.equal(finished.status, success ? 'succeeded' : 'failed', finished.error || '');
+    assert.equal(calls.filter(row => row === 'clip').length, 1);
+    assert.equal(calls.filter(row => row === 'clip2').length, success ? 1 : 0);
+    assert.equal(calls.filter(row => row === 'clip3').length, 1, 'independent Clip must still run');
+    if (success) {
+        assert.ok(calls.indexOf('clip') < calls.indexOf('clip2'));
+        assert.equal(finished.executionSnapshot?.targets.find(row => row.id === 'segment:G2')?.dependencies[0].storageKey, 'video:clip');
+    }
+});
+
+
+test('F17 real canvas execution produces the exact newly selected prior video as a tail reference rather than a frozen empty or old take', async t => {
+    const f = queuedTailBatchFixture(t);
+    const tail = f.stores.media.store(await sharp({ create: { width: 8, height: 8, channels: 3, background: '#113355' } }).png().toBuffer(), { name: 'fixture-tail.png', mimeType: 'image/png' });
+    const captured: string[] = [];
+    Object.assign(f.h3, { captureTailFrame: async (source: string) => { captured.push(source); return tail; } });
+    const request = { ...f.request, targets: ['segment:G2', 'segment:G', 'segment:G3'] };
+    const batch = await f.service.startBatch('ep', request);
+    await f.runner.runBatch('ep', batch.runId);
+    const finished = f.service.getBatch('ep', batch.runId)!;
+    assert.equal(finished.status, 'succeeded', finished.error || '');
+    assert.equal(f.dispatched.length, 3);
+    const first = f.dispatched.find(row => (row.params!.canvasBinding as any).segmentId === 'clip')!;
+    const second = f.dispatched.find(row => (row.params!.canvasBinding as any).segmentId === 'clip2')!;
+    assert.ok(f.dispatched.indexOf(first) < f.dispatched.indexOf(second));
+    const digest = finished.executionSnapshot!.targets.find(row => row.id === 'segment:G2')!.dependencies[0];
+    assert.equal(digest.storageKey, first.clientTaskId);
+    assert.ok(captured.includes(f.stores.media.meta(first.clientTaskId!)!.filePath));
+    assert.deepEqual(second.references?.map(row => row.storageKey), [tail.storageKey]);
+});
+
+test('Studio manual saved-input HTTP preview and exact batch dispatch share the authoritative strict author mode', async t => {
+    const f=fixture(t), runner=new CanvasH3Runner(f.stores,f.events);
+    const {holdAgentEpisode}=await import('./execution-only.js');
+    const {default:express}=await import('express');
+    const {once}=await import('node:events');
+    const {registerDramaPrerunRoutes}=await import('../server/drama-prerun-routes.js');
+    const {studioSegmentQueueReader}=await import('../server/drama-production-routes.js');
+    const {registerCanvasGenerationRoutes}=await import('../server/canvas-generation-routes.js');
+    const app=express();app.use(express.json());
+    f.stores.projects.applyOperations('canvas',undefined,[{type:'update_node',id:'h3',metadata:{generationMode:'video'},patch:{type:'minimax-h3:video'}}] as any,{runtimeWrite:true});
+    const queries: string[]=[];
+    const engine=express();engine.get('/v1/models/:model',(req,res)=>{
+        queries.push(String(req.query.executionOnly||''));
+        res.json({id:req.params.model,capability:'video',media_inputs:{images:['i1'],videos:[],audios:[]},execution_only:{allowed:true,textCalls:0}});
+    });
+    const engineServer=engine.listen(0,'127.0.0.1');await once(engineServer,'listening');
+    t.after(()=>{engineServer.closeAllConnections();engineServer.close();});
+    f.stores.settings.set('ai.config',{channels:[{id:'engine-local',kind:'api',baseUrl:`http://127.0.0.1:${(engineServer.address() as any).port}`}]});
+    f.stores.projects.applyOperations('canvas',undefined,[{type:'update_h3_segment',nodeId:'h3',segmentId:'clip',patch:{
+        prompt:h3Prompt('An authored film shot'),selectedVideoModel:'engine-local::H3 展开流',selectedVideoModelEnabled:true,
+    }}]);
+    const generation=new GenerationService({} as never,f.stores,f.events,undefined,undefined,runner);
+    generation.observeProduction(new NativeProductionGeneration(f.db,f.stores,f.service,f.service,f.events,studioSegmentQueueReader(f.service).readPromptInputs));
+    registerDramaPrerunRoutes(app,f.service);registerCanvasGenerationRoutes(app,generation);
+    const server=app.listen(0,'127.0.0.1');await once(server,'listening');
+    t.after(()=>{server.closeAllConnections();server.close();});
+    const base=`http://127.0.0.1:${(server.address() as any).port}`;
+    const post=async(path:string,body:any)=>{const response=await fetch(base+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return {status:response.status,body:await response.json() as any};};
+    const target={nodeId:'h3',segmentId:'clip'},targets=[target];
+    const execution={skipCompleted:false,forceRegenerate:true,manualSavedInput:true};
+    const command={mode:'video',operation:'h3-run',projectId:'canvas',...execution};
+    const preview=()=>post('/drama/episodes/ep/prerun',{targets,execution});
+    const unheld=await preview();
+    assert.equal(unheld.body.ok,true,JSON.stringify(unheld.body));assert.equal(unheld.body.executionOnly,undefined);
+    holdAgentEpisode(f.db.db,'ep');
+    const held=await preview();
+    assert.equal(held.body.ok,true,JSON.stringify(held.body));assert.equal(held.body.executionOnly,true);
+    assert.notEqual(held.body.planHash,unheld.body.planHash);assert.ok(queries.includes('1'));
+    const {manualSavedInput,...old}=command;
+    const oldRequest=await post('/canvas/generation/batch',{command:{...old,expectedPlanHash:unheld.body.planHash},targets});
+    assert.equal(oldRequest.status,400);assert.match(oldRequest.body.failures[0].error,/EXECUTION_ONLY_MODE_REQUIRED/);
+    const stale=await post('/canvas/generation/batch',{command:{...command,expectedPlanHash:unheld.body.planHash},targets});
+    assert.equal(stale.status,400);assert.equal(stale.body.failures[0].code,'STALE_H3_PREVIEW');
+    // Native H3 single-run preview uses the same persisted authority.
+    const {H3_EXECUTION_PREVIEW_PATH}=await import('@basketikun/canvas-agent/generation-api');
+    const actualPreview=await post(H3_EXECUTION_PREVIEW_PATH,{...command,...target});
+    assert.equal(actualPreview.body.ready,true,JSON.stringify(actualPreview.body));
+    t.mock.method(runner as any,'execute',async()=>{});
+    const admitted=await post('/canvas/generation/batch',{command:{...command,executionOnly:true,expectedPlanHash:held.body.planHash,idempotencyKey:'manual-strict-actual'},targets});
+    assert.equal(admitted.status,201,JSON.stringify(admitted.body));
+    const task=f.stores.tasks.get('manual-strict-actual')!;
+    assert.equal(task.input.executionOnly,true);
+    assert.deepEqual((task.input.runPlan as any).plans.map(({nodeId,segmentId}:any)=>({nodeId,segmentId})),targets);
 });

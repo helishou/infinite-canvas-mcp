@@ -161,10 +161,10 @@ test("shared character outfits expand into selectable picture bindings", () => {
         ],
     } };
     const bindings = sharedSubjectOutfitPictureBindings(subject, assetPlan, "EP", "CANVAS", sourceNode);
-    assert.equal(bindings.length, 2, "共享节点每套 characterImages 都有一条服装绑定，数量与节点目录一致");
+    assert.equal(bindings.length, 2, "共享节点每套 characterImages 都有一条造型绑定，数量与节点目录一致");
     const localNodeId = productionLayoutStableId("production-entity", "episode", "EP", "character", "CHAR");
     assert.deepEqual(bindings.map(binding => [binding.provides, binding.defaultFor, binding.selection]), [
-        [["clothing"], [], { mode: "selected_result", resultId: `${localNodeId}:character-image:image:default` }],
-        [["clothing"], [], { mode: "selected_result", resultId: `${localNodeId}:character-image:image:dragon` }],
+        [["identity", "clothing"], [], { mode: "selected_result", resultId: `${localNodeId}:character-image:image:default` }],
+        [["identity", "clothing"], [], { mode: "selected_result", resultId: `${localNodeId}:character-image:image:dragon` }],
     ]);
 });

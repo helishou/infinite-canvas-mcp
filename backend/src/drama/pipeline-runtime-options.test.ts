@@ -238,3 +238,33 @@ test("textThinking.plan=auto 不写 reasoningEffort（对齐 generateText 的 au
     assert.equal(bodies[0].reasoningEffort, undefined);
     assert.equal(bodies[0].instruction, undefined);
 });
+
+
+test("仅持有原分集、原操作及已留存候选的结构化 409 可进入待确认；其它 HTTP 错误原样上报", async () => {
+    const replies = [
+        { code: "STORY_BEATS_CHANGED" },
+        { code: "SCRIPT_PROPOSAL_ID_REUSED", error: "referenced HTTP 400" },
+        { code: "STORY_BEATS_CHANGED", operationId: "different-operation" },
+        { code: "STORY_BEATS_CHANGED", episodeId: "different-episode" },
+        { error: "STORY_BEATS_CHANGED: text without typed receipt" },
+        { code: "STORY_BEATS_CHANGED", text: "" },
+        { code: "STORY_BEATS_CHANGED", storyBeatsSaved: true },
+    ];
+    let i = 0;
+    await withPipeline((req, url, body, send) => {
+        if (req.method === "GET" && url === `/drama/episodes/${EP}`) return send({ ok: true, episode: { id: EP } });
+        assert.equal(req.method, "POST");
+        assert.equal(url, `/drama/episodes/${EP}/script-proposal`);
+        assert.ok(i < replies.length, "no fallback POST on 409");
+        return send({ ok: false, error: "proposal conflict", operationId: JSON.parse(body).operationId, episodeId: EP,
+            text: "保留的候选", storyBeatsSaved: false, ...replies[i++] }, 409);
+    }, async p => {
+        const { ScriptProposalReviewRequired } = await import("./pipeline/execution.js");
+        for (let j = 0; j < replies.length; j++) {
+            await assert.rejects((p as any).runScript(EP, DRAMA, {}, "script-job"), (error: unknown) => j === 0
+                ? error instanceof ScriptProposalReviewRequired && Boolean(error.operationId)
+                : error instanceof Error && !(error instanceof ScriptProposalReviewRequired) && /^HTTP 409/.test(error.message));
+        }
+    });
+    assert.equal(i, replies.length);
+});

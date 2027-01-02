@@ -103,7 +103,7 @@ function trimHeavyNodeMetadata(node: Node): Node {
 }
 
 /** Backend MCP and the Agent compatibility route use the same read projection and pagination. */
-export function summarizeCanvasState(project: Project, input: StateInput, maxBytes = 0) {
+export function summarizeCanvasState(project: Project, input: StateInput, maxBytes = 0, sourceOffset = 0) {
     validateCanvasStateInput(input);
     const nodes = Array.isArray(project.nodes) ? project.nodes as Node[] : [];
     const connections = Array.isArray(project.connections) ? project.connections as Node[] : [];
@@ -145,7 +145,7 @@ export function summarizeCanvasState(project: Project, input: StateInput, maxByt
     const graph = input.view === "graph";
     const offset = Math.min(totalNodes, Math.max(0, input.nodeOffset || 0));
     const limit = input.nodeLimit ?? Math.min(100, totalNodes);
-    const available = nodes.slice(offset, offset + limit).map(graph ? canvasNodeGraph : canvasNodeIndex);
+    const available = nodes.slice(offset - sourceOffset, offset - sourceOffset + limit).map(graph ? canvasNodeGraph : canvasNodeIndex);
     const page = (count: number) => {
         const chosen = available.slice(0, count);
         const nextNodeOffset = offset + count < totalNodes ? offset + count : undefined;

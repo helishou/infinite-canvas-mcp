@@ -13,10 +13,23 @@
         "./agent/codex-text": "./dist/agent/codex-text.js",
         "./agent/image-input": "./dist/agent/image-input.js",
         "./agent/vision-capability": "./dist/agent/vision-capability.js",
-        "./drama/compilation-worker": "./dist/drama/compilation-worker.js",
         "./drama/compilation-scope": "./dist/drama/compilation-scope.js",
         "./drama/asset-card-contract": "./dist/drama/asset-card-contract.js",
         "./drama/segment-execution-targets": "./dist/drama/segment-execution-targets.js",
+        "./drama/folder-continuity": "./dist/drama/folder-continuity.js",
+        "./drama/folder-execution": "./dist/drama/folder-execution.js",
+        "./drama/folder-source-merge": "./dist/drama/folder-source-merge.js",
+        "./drama/directing-rules": "./dist/drama/directing-rules.js",
+        "./drama/folder-project": "./dist/drama/folder-project.js",
+        "./drama/folder-prompt-timing": "./dist/drama/folder-prompt-timing.js",
+        "./drama/folder-rhythm-audit": "./dist/drama/folder-rhythm-audit.js",
+        "./drama/author-timing": "./dist/drama/author-timing.js",
+        "./drama/folder-references": "./dist/drama/folder-references.js",
+        "./drama/folder-transactions": "./dist/drama/folder-transactions.js",
+        "./drama/folder-edit-history": "./dist/drama/folder-edit-history.js",
+        "./drama/folder-structure": "./dist/drama/folder-structure.js",
+        "./drama/folder-production-plan": "./dist/drama/folder-production-plan.js",
+        "./drama/folder-quality-review": "./dist/drama/folder-quality-review.js",
         "./drama/clip-freshness": "./dist/drama/clip-freshness.js",
         "./drama/subject-assembly": "./dist/drama/subject-assembly.js",
         "./agent/delegation": "./dist/agent/delegation.js",
@@ -28,14 +41,22 @@
         "./canvas/node-sizes": "./dist/canvas/node-sizes.js",
         "./canvas/character-image-selection": "./dist/canvas/character-image-selection.js",
         "./state-summary": "./dist/canvas/state-summary.js",
+        "./plugins/minimax-h3/prompt-rules": "./dist/plugins/minimax-h3/prompt-rules.js",
+        "./asset-library-api": "./dist/canvas/asset-library-api.js",
+        "./collaboration-api": "./dist/canvas/collaboration-api.js",
+        "./drama/work-asset-import-api": "./dist/drama/work-asset-import-api.js",
+        "./drama/production-owner": "./dist/drama/production-owner.js",
         "./collaboration-tools": "./dist/canvas/collaboration-tools.js",
         "./runtime-fields": "./dist/canvas/runtime-fields.js",
         "./drama/production-tools": "./dist/drama/production-tools.js",
+        "./drama/pipeline-api": "./dist/drama/pipeline-api.js",
         "./drama/studio-tools": "./dist/drama/studio-tools.js",
         "./drama/legacy-history": "./dist/drama/legacy-history.js",
         "./drama/topic-options": "./dist/drama/topic-options.js",
         "./drama/art-style": "./dist/drama/art-style.js",
+        "./drama/production-lines": "./dist/drama/production-lines.js",
         "./drama/production-contract": "./dist/drama/production-contract.js",
+        "./drama/production-subtitles": "./dist/drama/production-subtitles.js",
         "./drama/novel-chapters": "./dist/drama/novel-chapters.js",
         "./drama/chapter-storyboard": "./dist/drama/chapter-storyboard.js",
         "./drama/legacy-history": "./dist/drama/legacy-history.js",
@@ -45,7 +66,7 @@
         "./drama/chapter-episodes": "./dist/drama/chapter-episodes.js",
         "./drama/demand-beats": "./dist/drama/demand-beats.js",
         "./drama/field-authority": "./dist/drama/field-authority.js",
-        "./skills/acheng": "./dist/skills/acheng.js",
+        "./skills/production-runtime": "./dist/skills/production-runtime.js",
         "./rules/store": "./dist/rules/store.js",
         "./rules/learn": "./dist/rules/learn.js",
         "./rules/auto-learn": "./dist/rules/auto-learn.js",
@@ -68,6 +89,7 @@
         "./server/mcp-arg-integrity": "./dist/server/mcp-arg-integrity.js",
         "./drama/stage-contract": "./dist/drama/stage-contract.js",
         "./drama/asset-spec": "./dist/drama/asset-spec.js",
+        "./drama/director-review-api": "./dist/drama/director-review-api.js",
     "./drama/video-resolution": "./dist/drama/video-resolution.js",
         "./canvas/turnaround-layout": {
             "types": "./dist/canvas/turnaround-layout.d.ts",
@@ -76,7 +98,8 @@
     },
     "types": "./dist/index.d.ts",
     "bin": {
-        "canvas-agent": "dist/index.js"
+        "canvas-agent": "dist/index.js",
+        "canvas": "dist/canvas-cli.js"
     },
     "files": [
         "dist",
@@ -106,14 +129,6 @@
         "yaml": "^2.9.0",
         "yjs": "^13.6.32",
         "zod": "^3.25.76"
-    },
-    "peerDependencies": {
-        "@openai/codex": "0.160.0"
-    },
-    "peerDependenciesMeta": {
-        "@openai/codex": {
-            "optional": true
-        }
     },
     "devDependencies": {
         "@types/express": "^5.0.0",

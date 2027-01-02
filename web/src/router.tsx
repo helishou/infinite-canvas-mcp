@@ -1,4 +1,4 @@
-import { lazy, Suspense, type ComponentType, type LazyExoticComponent } from "react";
+import { lazy, Suspense, useEffect, type ComponentType, type LazyExoticComponent } from "react";
 import { useTranslation } from "react-i18next";
 import { createBrowserRouter, Navigate, Outlet, useLocation, useRouteError } from "react-router-dom";
 
@@ -6,17 +6,16 @@ import { AnalyticsTracker } from "@/components/layout/analytics-tracker";
 import UserLayout from "@/layouts/user-layout";
 const AssetsPage = lazy(() => import("@/pages/assets"));
 import { loadCanvasProjectPage } from "@/lib/canvas-project-loader";
+import { maybeReloadForStaleModule } from "@/lib/stale-module-reload";
 
 const ProjectsPage = lazy(() => import("@/pages/projects"));
 const CanvasPage = lazy(() => import("@/pages/canvas"));
 const CanvasProjectPage = lazy(loadCanvasProjectPage);
 const CanvasPerformanceFixture = lazy(() => import("@/pages/canvas/performance-fixture"));
-const EpisodeProductionPage = lazy(() => import("@/pages/drama/production"));
-const ProductionHubPage = lazy(() => import("@/pages/production"));
 const ProductionAliasRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.ProductionAliasRedirect })));
+const CanvasProductionRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.CanvasProductionRedirect })));
 const EpisodeProductionRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.EpisodeProductionRedirect })));
 const SceneProductionRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.SceneProductionRedirect })));
-const LegacyDirectorPage = lazy(() => import("@/pages/director"));
 const ConfigPage = lazy(() => import("@/pages/config"));
 const HomePage = lazy(() => import("@/pages/home"));
 const NotFound = lazy(() => import("@/pages/not-found"));
@@ -38,8 +37,15 @@ function RouteErrorPage() {
     const { t } = useTranslation();
     const message = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
     const stack = error instanceof Error ? error.stack || "" : "";
+
+    useEffect(() => {
+        // 懒加载路由 chunk 在 dev HMR/服务重启/重新预构建后瞬时失败时，先尝试一次性自动刷新；
+        // 非模块错误、dev server 未监听或短时间内已刷新过仍失败，则不自动重载，保留手动按钮与堆栈。
+        void maybeReloadForStaleModule(error);
+    }, [error]);
+
     return (
-        <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3 p-8 text-center">
+        <div data-route-error className="flex min-h-[60vh] flex-col items-center justify-center gap-3 p-8 text-center">
             <h1 className="text-lg font-semibold">{t("routeError.title")}</h1>
             <p className="max-w-[640px] text-sm text-muted-foreground">{t("routeError.hint")}</p>
             {message ? <pre className="max-w-[720px] overflow-auto rounded-md border p-3 text-left text-xs">{message}</pre> : null}
@@ -76,11 +82,12 @@ function HomeModeRedirect({ mode }: { mode: "image" | "video" }) {
 export const appRoutes = [
     { path: "/", element: lazyPage(HomePage) },
     { path: "/projects", element: lazyPage(ProjectsPage) },
+    { path: "/folder-project", element: <Navigate to="/drama-studio?source=folder" replace /> },
     { path: "/drama-studio", element: lazyPage(DramaStudioPage) },
     { path: "/drama-studio/new", element: lazyPage(NewDramaPage) },
-    { path: "/production", element: lazyPage(ProductionHubPage) },
-    { path: "/director", element: lazyPage(LegacyDirectorPage) },
-    { path: "/director/:projectId", element: lazyPage(EpisodeProductionPage) },
+    { path: "/production", element: lazyPage(ProductionAliasRedirect) },
+    { path: "/director", element: lazyPage(ProductionAliasRedirect) },
+    { path: "/director/:projectId", element: lazyPage(CanvasProductionRedirect) },
     { path: "/image", element: <HomeModeRedirect mode="image" /> },
     { path: "/video", element: <HomeModeRedirect mode="video" /> },
     { path: "/assets", element: lazyPage(AssetsPage) },

@@ -1,3 +1,4 @@
+import { agentEpisodeHeld } from "./execution-only.js";
 import { captureCanvasInputs, effectiveTargetInput, inputHash } from "./canvas-inputs.js";
 import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
 import { buildPublishedProductionClip, clipInputHash, CLIP_PROJECTION_FIELDS } from "./clip-inputs.js";
@@ -6,6 +7,9 @@ import type { BackendDatabase } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { Stores } from "../stores/types.js";
 import type { EpisodeProductionService } from "./production.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { normalizeInput } from "../canvas/h3-run-input.js";
+import type { StudioSegmentQueueReader } from "./pipeline.js";
 import { productionCanvasContext } from "./production-canvas.js";
 import { compiledImageInput, verifyImageInput } from "./image-inputs.js";
 import { productionImageInput } from "@basketikun/canvas-agent/reference-contract";
@@ -21,9 +25,36 @@ export type NativeProductionTarget = {
 export class NativeProductionGeneration {
     private binding = new Set<string>();
     constructor(private db: BackendDatabase, private stores: Stores, private episodes: EpisodeProductionService,
-        private canvases: EpisodeProductionService, private events: BackendEventBus) {}
+        private canvases: EpisodeProductionService, private events: BackendEventBus, private readPromptInputs?: StudioSegmentQueueReader["readPromptInputs"]) {}
     private service(owner: NativeProductionTarget["owner"]) { return owner.kind === "episode" ? this.episodes : this.canvases; }
+    resolveExecutionMode(command: CanvasGenerationCommand): CanvasGenerationCommand {
+        if (command.manualSavedInput !== true || command.operation !== "h3-run" || command.mode !== "video" || !command.projectId) return command;
+        const episode = this.db.getDramaEpisodeByCanvasId(command.projectId);
+        if (!episode || !agentEpisodeHeld(this.db.db, episode.id)) return command;
+        if (command.inputBasis === "published") throw new Error("EXECUTION_ONLY_INPUT_UNVERIFIED: 手动纯执行必须使用当前保存的正式输入");
+        const project = this.db.getCanvasProject(command.projectId);
+        if (!project || this.episodes.getForRead(episode.id).archivedAt) throw new Error("EXECUTION_ONLY_INPUT_UNVERIFIED: 分集或画布不可执行");
+        const planner = new H3RunPlanner(this.stores);
+        const resolved = { ...command, executionOnly: true };
+        const normalized = normalizeInput({ ...resolved, projectId: command.projectId, requireMatchingOutput: !!command.segmentIds?.length || !!(command.idempotencyKey && command.segmentId) });
+        const plans = planner.plansFor(normalized, project);
+        const inputs = this.readPromptInputs?.(episode.id, undefined, true);
+        if (!inputs) throw new Error("EXECUTION_ONLY_INPUT_UNVERIFIED: 当前后端无法核验正式输入");
+        const exact = new Map([...inputs.values()].filter(input => input.nodeId && input.clipId).map(input => [JSON.stringify([input.nodeId, input.clipId]), input]));
+        for (const plan of plans) {
+            const input = exact.get(JSON.stringify([plan.nodeId, plan.segmentId]));
+            if (!input || !input.contentFingerprint || !input.executionFingerprint || input.activeWriter || input.promptStatus === "stale" || input.issue)
+                throw new Error(`EXECUTION_ONLY_INPUT_UNVERIFIED: Clip ${plan.segmentId} ${input?.issue?.message || "缺少唯一正式输入，或提示词尚未确认，请先保存"}`);
+        }
+        return resolved;
+    }
     prepare(command: CanvasGenerationCommand): { command: CanvasGenerationCommand; context?: NativeProductionTarget; executionProject?: import("../db.js").CanvasProject; executionDefaults?: Record<string, unknown> } {
+        command = this.resolveExecutionMode(command);
+        if (command.projectId) {
+            const episode = this.db.getDramaEpisodeByCanvasId(command.projectId);
+            if (episode && agentEpisodeHeld(this.db.db, episode.id) && command.executionOnly !== true)
+                throw new Error("EXECUTION_ONLY_MODE_REQUIRED: 本集由当前 Agent 主导，请使用明确的纯执行任务，避免后台隐式改写");
+        }
         if (!command.projectId || !command.nodeId || !["image", "video"].includes(command.mode)) return { command };
         if (command.inputBasis !== "published") return this.prepareCanvas(command);
         const owner = productionCanvasContext(this.db, command.projectId).owner;

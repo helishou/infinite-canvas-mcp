@@ -105,3 +105,78 @@ for (const version of [0, 13, 38, 50, 51]) test(`pre-baseline schema ${version} 
     assert.deepEqual(fs.readFileSync(file), bytes);
     assert.deepEqual(fs.readdirSync(directory), ["runtime.sqlite"]);
 });
+
+test("schema 55 -> 56 adds cross-episode receipts transactionally after a verified backup", t => {
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"schema56-upgrade-"));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const file=path.join(dir,"runtime.sqlite"), fresh=new BackendDatabase(file);
+    fresh.db.exec("DROP TABLE episode_structure_operations; DROP TABLE clip_media_inheritances; UPDATE schema_migrations SET version=55 WHERE version=56");
+    fresh.db.prepare("INSERT INTO runtime_settings(key,value_json,updated_at) VALUES('preserve','42','now')").run();
+    fresh.close();
+    const current=new BackendDatabase(file);
+    try {
+        assert.equal(current.db.prepare("SELECT MAX(version) v FROM schema_migrations").get()?.v,56);
+        assert.ok(current.db.prepare("SELECT 1 FROM sqlite_master WHERE name='clip_media_inheritances'").get());
+        assert.ok(current.db.prepare("SELECT 1 FROM sqlite_master WHERE name='episode_structure_operations'").get());
+        assert.equal(current.getSetting("preserve"),42);
+        const snapshots=fs.readdirSync(dir).filter(file=>file.startsWith("runtime.sqlite.pre-schema-v55-to-v56"));
+        assert.equal(snapshots.length,1);
+        const copy=new DatabaseSync(path.join(dir,snapshots[0]),{readOnly:true});
+        try { assert.equal(copy.prepare("PRAGMA integrity_check").get()?.integrity_check,"ok");
+            assert.equal(copy.prepare("SELECT MAX(version) v FROM schema_migrations").get()?.v,55);
+            assert.equal(copy.prepare("SELECT 1 FROM sqlite_master WHERE name='clip_media_inheritances'").get(),undefined);
+        } finally {copy.close();}
+    } finally {current.close();}
+});
+
+test("complete existing v56 database gets a verified snapshot before installing the admission fence, once", t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"folder-fence-upgrade-"));
+    t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const file=path.join(dir,"runtime.sqlite"), seed=new BackendDatabase(file);
+    seed.db.exec("DROP TRIGGER folder_admission_closed_guard; DROP TRIGGER folder_admission_mark; DROP TABLE folder_execution_admissions;");
+    seed.createTask("old-task","canvas-video",{prompt:"preserve me"},{});
+    seed.updateTask("old-task",{status:"succeeded"});
+    seed.close();
+    const original=fs.readFileSync(file),oldExec=DatabaseSync.prototype.exec;
+    const fail=t.mock.method(DatabaseSync.prototype,"exec",function(this:DatabaseSync,sql:string){
+        if(sql.startsWith("VACUUM INTO"))throw Error("folder snapshot unavailable");
+        return oldExec.call(this,sql);
+    });
+    assert.throws(()=>new BackendDatabase(file),/folder snapshot unavailable/);
+    fail.mock.restore();
+    assert.deepEqual(fs.readFileSync(file),original);
+    const current=new BackendDatabase(file);
+    try{
+        assert.equal(current.db.prepare("SELECT MAX(version) v FROM schema_migrations").get()?.v,DATABASE_SCHEMA_VERSION);
+        assert.equal(current.getTask("old-task")?.status,"succeeded");
+        for(const name of ["folder_admission_closed_guard","folder_admission_mark"])
+            assert.ok(current.db.prepare("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?").get(name));
+        const saved=fs.readdirSync(dir).filter(n=>n.startsWith("runtime.sqlite.pre-folder-admission-"));
+        assert.equal(saved.length,1);
+        const snapshot=new DatabaseSync(path.join(dir,saved[0]),{readOnly:true});
+        try{
+            assert.equal(snapshot.prepare("PRAGMA integrity_check").get()?.integrity_check,"ok");
+            assert.equal(snapshot.prepare("SELECT status FROM tasks WHERE id='old-task'").get()?.status,"succeeded");
+            assert.equal(snapshot.prepare("SELECT 1 FROM sqlite_master WHERE name='folder_execution_admissions'").get(),undefined);
+        }finally{snapshot.close();}
+        const scope="s",hash="h";
+        current.reserveFolderAdmission("closed",scope,"a",hash);
+        current.closeFolderAdmission("closed",scope,"a",hash);
+        assert.throws(()=>current.createTask("closed","canvas-video",{},{}),/closed before admission/);
+        current.reserveFolderCaptureIntent({taskId:"admitted",root:"/fixture",projectId:"project",episodeId:"ep",clipId:"clip",attemptId:"b",scope,inputHash:hash});
+        current.reserveFolderAdmission("admitted",scope,"b",hash);
+        current.createTask("admitted","canvas-video",{},{});
+        assert.equal(current.folderAdmission("admitted")?.state,"admitted");
+        current.createFolderProductionRun({planId:"fixture-run",root:"/fixture",scope,projectId:"project",plan:{fixture:true},targets:[{attemptId:"c",state:"pending"}]});
+        assert.equal(current.folderProductionRun("fixture-run")?.targets.length,1);
+        assert.throws(()=>current.closeFolderAdmission("admitted",scope,"b",hash),/cannot prove non-admission/);
+    }finally{current.close();}
+    const reopened=new BackendDatabase(file);
+    try{
+        assert.equal(reopened.folderAdmission("closed")?.state,"closed");
+        assert.equal(reopened.folderAdmission("admitted")?.state,"admitted");
+        assert.equal(reopened.folderCaptureIntent("admitted")?.state,"pending");
+        assert.equal(reopened.folderProductionRun("fixture-run")?.targets[0].attemptId,"c");
+        assert.equal(fs.readdirSync(dir).filter(n=>n.startsWith("runtime.sqlite.pre-folder-admission-")).length,1);
+    }finally{reopened.close();}
+});

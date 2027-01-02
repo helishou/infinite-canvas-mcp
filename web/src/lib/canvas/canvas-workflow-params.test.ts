@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reconcileWorkflowParams, workflowAspectOption, workflowDimensionSize } from "./canvas-workflow-params";
+import { reconcileWorkflowParams, syncEngineDimensionValues, workflowAspectOption, workflowDimensionSize } from "./canvas-workflow-params";
 import type { WorkflowField } from "@/services/api/workflows";
 
 const fields: WorkflowField[] = [{ id: "steps", node: "1", input: "steps", name: "步数", type: "number", default: 20 }];
@@ -50,4 +50,24 @@ test("workflow width/height fields define the canvas size", () => {
     assert.equal(workflowDimensionSize(dimensionFields.slice(0, 1), {}), undefined);
     assert.equal(workflowDimensionSize(dimensionFields, { width: 0, height: 1024 }), undefined);
     assert.equal(workflowDimensionSize([{ ...dimensionFields[0], id: "custom_width", input: "custom_width" }], { custom_width: 2048 }), undefined);
+});
+
+test("engine channel fields follow the standard canvas size instead of conflicting with it", () => {
+    const engineFields: WorkflowField[] = [
+        { id: "width", node: "301", input: "width", name: "宽", type: "number", default: 1920 },
+        { id: "height", node: "301", input: "height", name: "高", type: "number", default: 1024 },
+        { id: "std_steps", node: "307", input: "steps", name: "步数", type: "number", default: 4 },
+    ];
+    // 引擎模型选了 16:9：宽/高字段跟着画布标准尺寸走，其余字段保持不动。
+    assert.deepEqual(
+        syncEngineDimensionValues(engineFields, { width: 1920, height: 1024, std_steps: 8 }, { width: 1824, height: 1024 }),
+        { width: 1824, height: 1024, std_steps: 8 },
+    );
+    // 已一致时返回原引用（不触发多余写回）；auto / 无宽高字段的模型原样返回。
+    const same = { width: 1824, height: 1024 };
+    assert.equal(syncEngineDimensionValues(engineFields, same, { width: 1824, height: 1024 }), same);
+    assert.equal(syncEngineDimensionValues(engineFields, same, null), same);
+    const stepsOnly: WorkflowField[] = [{ id: "std_steps", node: "307", input: "steps", name: "步数", type: "number", default: 4 }];
+    assert.deepEqual(syncEngineDimensionValues(stepsOnly, { std_steps: 8 }, { width: 1024, height: 1024 }), { std_steps: 8 });
+    assert.deepEqual(syncEngineDimensionValues(engineFields, undefined, { width: 1024, height: 1024 }), { width: 1024, height: 1024 });
 });

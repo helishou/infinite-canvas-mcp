@@ -29,9 +29,11 @@ test("选择范围内的 14 段，3 段失败：体检不发生成请求，仅 1
     const result = await reviewStudioBatchPrerun(ep, requested, async incoming => {
         calls.push(incoming.map(batchPrerunTargetKey));
         if (incoming.length === 14) return report;
-        return mkReport(Array(11).fill("ok"), requested.slice(3));
+        return { ...mkReport(Array(11).fill("ok"), requested.slice(3)), planHash: "a".repeat(64) };
     }, noop);
     assert.equal(result.report.failed, 3);
+    assert.equal(result.planHash, "a".repeat(64), "the dispatch token is from the exact final subset");
+    assert.equal(result.report.planHash, undefined, "avoid presenting the subset token as the combined report's token");
     assert.deepEqual(result.eligible, requested.slice(3));
     assert.deepEqual(result.failures.map(item => item.targetId), requested.slice(0, 3).map(target => target.targetId));
     assert.equal(result.failures[0].issues?.[0], "参考图缺失");
@@ -100,4 +102,15 @@ test("重检前制作段和精确画布目标必须仍是原批准对象，更�
         controller.abort();
         return mkReport(["ok", "ok", "ok"]);
     }, () => controller.signal.throwIfAborted()), /aborted/i);
+});
+
+test("Agent 主导集的精确体检保留执行模式和最终范围哈希", async () => {
+    const result = await reviewStudioBatchPrerun(ep, targets, async incoming => {
+        const subset = targets.filter(target => incoming.some(row => batchPrerunTargetKey(row) === batchPrerunTargetKey(target)));
+        return { ...mkReport(subset.map(target => target.targetId === "seg-b" ? "error" : "ok"), subset),
+            executionOnly: true, ...(subset.length === 2 ? { planHash: "a".repeat(64) } : {}) };
+    }, noop);
+    assert.equal(result.report.executionOnly, true);
+    assert.equal(result.planHash, "a".repeat(64));
+    assert.deepEqual(result.eligible.map(target => target.targetId), ["seg-a", "seg-c"]);
 });

@@ -1,0 +1,349 @@
+{
+ "clip-rok3469o3osn": {
+  "promptLen": 3410,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ },
+ "clip-uan060alkm25": {
+  "promptLen": 3657,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ },
+ "clip-2x6jwn19k5tl": {
+  "promptLen": 3538,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "慕璃",
+    "character_identity",
+    "entity-character-627hdo",
+    "image:4d78fc18-bb2f-4f40-9be5-4f357c4cfe26"
+   ],
+   [
+    "<Picture 3>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ },
+ "clip-1ag9qa9o5k4i": {
+  "promptLen": 3630,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ },
+ "clip-1mvq3re1eaip": {
+  "promptLen": 3647,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ },
+ "clip-1wfqzfj1ulcu": {
+  "promptLen": 4529,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ],
+   [
+    "<Picture 3>",
+    "慕璃",
+    "character_identity",
+    "entity-character-627hdo",
+    "image:4d78fc18-bb2f-4f40-9be5-4f357c4cfe26"
+   ]
+  ]
+ },
+ "clip-1gmriu91gcd0": {
+  "promptLen": 3008,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ },
+ "clip-ak1s6i16v48l": {
+  "promptLen": 3892,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "慕璃",
+    "character_identity",
+    "entity-character-627hdo",
+    "image:4d78fc18-bb2f-4f40-9be5-4f357c4cfe26"
+   ],
+   [
+    "<Picture 3>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ },
+ "clip-e8vwasjhh411": {
+  "promptLen": 3015,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "慕璃",
+    "character_identity",
+    "entity-character-627hdo",
+    "image:4d78fc18-bb2f-4f40-9be5-4f357c4cfe26"
+   ]
+  ]
+ },
+ "clip-rjlpnbtqnjzi": {
+  "promptLen": 4099,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ],
+   [
+    "<Picture 3>",
+    "慕璃",
+    "character_identity",
+    "entity-character-627hdo",
+    "image:4d78fc18-bb2f-4f40-9be5-4f357c4cfe26"
+   ]
+  ]
+ },
+ "clip-ihk8e31vdcxc": {
+  "promptLen": 3249,
+  "exactMatch": true,
+  "sections": [
+   "subject_definitions",
+   "summary",
+   "retention_analysis",
+   "detailed_description",
+   "overall_soundscape",
+   "non_diegetic_music"
+  ],
+  "diag": [],
+  "refs": [
+   [
+    "<Picture 1>",
+    "悬空长阶尽头",
+    "scene",
+    "env-10xy79t",
+    "image:0edf9ede-bf90-4f6e-a542-f56feacc0a28"
+   ],
+   [
+    "<Picture 2>",
+    "陆沉",
+    "character_identity",
+    "entity-character-1nu2c62",
+    "image:65c74ef4-683d-4495-a7e1-c8e8721db79b"
+   ]
+  ]
+ }
+}

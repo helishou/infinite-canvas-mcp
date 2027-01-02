@@ -36,7 +36,7 @@ test("取消连续父任务停止当前和后续Clip，不取消其他并发父�
     assert.equal(submitted.length, 2);
     const firstChild = submitted.find((item) => item.nodeId === "first")!;
     const otherChild = submitted.find((item) => item.nodeId === "other")!;
-    assert.equal(runner.cancel(first.id).status, "cancelled");
+    assert.equal((await runner.cancel(first.id)).status, "cancelled");
     assert.deepEqual(cancelled, [firstChild.id]);
     assert.equal(db.getTask(other.id)?.status, "running");
     const media = stores.media.store(Buffer.from("test-video"), { name: "other.mp4", mimeType: "video/mp4", category: "output" });
@@ -53,7 +53,8 @@ test("取消发生在尾帧准备时不创建视频子任务，也不把迟到�
     const stores = createStores(db);
     const previous = stores.media.store(Buffer.from("video"), { name: "previous.mp4", mimeType: "video/mp4", category: "output" });
     db.createCanvasProject({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [
-        { id: "a", mode: "t2v", prompt: "A", tailFrameContinuation: true, result: stores.media.url(previous), resultStorageKey: previous.storageKey },
+        { id: "a", mode: "t2v", prompt: "A", tailFrameContinuation: true, result: stores.media.url(previous), resultStorageKey: previous.storageKey,
+            tailFrameAnchor: { storageKey: "image:legacy", sourceStorageKey: previous.storageKey } },
         { id: "b", mode: "t2v", prompt: "B" },
     ] } }], connections: [] });
     const submitted: string[] = [];
@@ -67,12 +68,12 @@ test("取消发生在尾帧准备时不创建视频子任务，也不把迟到�
     const parent = runner.start({ projectId: "p", nodeId: "n", segmentId: "b" }, "cancel-before-child");
     for (let i = 0; i < 100 && !capturing; i++) await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(capturing, true);
-    runner.cancel(parent.id);
+    await runner.cancel(parent.id);
     capture.resolve(stores.media.store(Buffer.from("late frame"), { name: "tail.png", mimeType: "image/png", category: "input" }));
     await new Promise<void>(resolve => setImmediate(resolve));
     assert.equal(stores.tasks.get(parent.id)?.status, "cancelled");
     assert.deepEqual(submitted, []);
     assert.deepEqual(stores.logs.list({ projectId: "p" }), []);
     const node = stores.projects.get("p")!.nodes[0] as { metadata: { segments: Record<string, unknown>[] } };
-    assert.equal(node.metadata.segments[0].tailFrameAnchor, undefined);
+    assert.deepEqual(node.metadata.segments[0].tailFrameAnchor, { storageKey: "image:legacy", sourceStorageKey: previous.storageKey });
 });

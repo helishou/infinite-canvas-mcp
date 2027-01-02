@@ -10,7 +10,7 @@ const object = (value: unknown): Record<string, any> => value && typeof value ==
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 export function observeReadRequest(tool: string, input: Record<string, unknown>, projectId?: string) {
-    if (!STATIC_READS.has(tool) || Object.keys(input).some(key => !READ_KEYS.has(key)) || input.includeRuntime === true
+    if (tool === "production_get" && input.view === "checkout" || !STATIC_READS.has(tool) || Object.keys(input).some(key => !READ_KEYS.has(key)) || input.includeRuntime === true
         || tool === "h3_get_clip" && Array.isArray(input.include) && input.include.includes("result")
         || tool === "h3_get_clip_runtime" && input.view !== "saved") return {};
     const source: Record<string, unknown> = { ...input, ...(projectId ? { projectId } : {}) };

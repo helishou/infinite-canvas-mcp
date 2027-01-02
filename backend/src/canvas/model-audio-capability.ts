@@ -1,4 +1,5 @@
-import { findChannelModel } from "./model-workflow.js";
+import { findChannelModel, DEFAULT_VIDEO_MAX_AUDIOS, normalizeMaxAudios, isAudioReferenceMode } from "./model-workflow.js";
+export { DEFAULT_VIDEO_MAX_AUDIOS, normalizeMaxAudios, isAudioReferenceMode };
 
 /**
  * 段级「参考音频上限 maxAudios」权威读取（影策 profile.MaxAudios 的本地等价）。
@@ -10,26 +11,6 @@ import { findChannelModel } from "./model-workflow.js";
  * 或 H3 原生 V15 节点的「音频1..3」槽位），缺省时按下面明确标注的默认值回落。
  * 执行链（auto-voice / h3-runner / 制作台 UI）一律从这里读，不再散落写死 3 / 0。
  */
-
-/**
- * H3 原生 V15 节点（NanFengH3MultiReferenceGeneratorV15）确有 3 个参考音频槽位：
- * media-engine/src/comfyui/bridge.ts 的 pickNativeSlots(native, "音频", 3)。
- * 这是本地视频模型没有显式声明 maxAudios 时的真实回落值，不是拍脑袋的常量上限。
- */
-export const DEFAULT_VIDEO_MAX_AUDIOS = 3;
-
-/** 只有 reference-to-video 模式允许提交参考音频（影策 MaxAudios=0 的模式照此）。 */
-export function isAudioReferenceMode(taskMode: unknown): boolean {
-    return String(taskMode || "").toLowerCase() === "ref2va";
-}
-
-/** 只接受非负安全整数；非法声明按「未声明」处理，绝不静默夹紧成 3。 */
-export function normalizeMaxAudios(value: unknown): number | undefined {
-    if (typeof value !== "number" && typeof value !== "string") return undefined;
-    if (String(value).trim() === "") return undefined;
-    const count = Number(value);
-    return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
-}
 
 /**
  * 引擎模型详情里的真实音频输入槽位数。引擎暴露 media_inputs.audios 时以它为准；

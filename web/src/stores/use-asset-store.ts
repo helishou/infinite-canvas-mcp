@@ -1,3 +1,5 @@
+import { assetEditPatch } from "@/services/asset-edit-patch";
+import { ASSET_LIBRARY_PATH, assetLibraryItemPath, type AssetWriteReceipt } from "@basketikun/canvas-agent/asset-library-api";
 import localforage from "localforage";
 import i18n from "@/i18n";
 import { writeAssetIntent } from "@/services/asset-write-intent";
@@ -7,7 +9,7 @@ import { create } from "zustand";
 import { nanoid } from "nanoid";
 import { cleanupUnusedImages } from "@/services/image-storage";
 import { cleanupUnusedMedia } from "@/services/file-storage";
-import { deleteBackendAsset, deleteBackendAssetFolder, fetchBackendAssets, upsertBackendAsset, upsertBackendAssetFolder, BackendApiError, updateBackendAsset, type SharedAssetWrite } from "@/services/backend-api";
+import { deleteBackendAsset, deleteBackendAssetFolder, upsertBackendAssetFolder, BackendApiError, type SharedAssetWrite } from "@/services/backend-api";
 import { useBackendStore } from "@/stores/use-backend-store";
 
 export type AssetKind = "text" | "image" | "video" | "audio" | "character" | "scene" | "prop";
@@ -98,10 +100,10 @@ type AssetStore = {
     updateAsset: (id: string, patch: Partial<Omit<Asset, "id" | "createdAt">>, base?: Asset, resolveConflicts?: "local") => Promise<void>;
     removeAsset: (id: string) => Promise<void>;
     removeAssets: (ids: string[]) => Promise<void>;
-    replaceAssets: (assets: Asset[]) => void;
-    addFolder: (name: string, parentId?: string | null) => string;
-    renameFolder: (id: string, name: string) => void;
-    removeFolder: (id: string) => void;
+    replaceAssets: (assets: Asset[], base?: Asset[]) => Promise<void>;
+    addFolder: (name: string, parentId?: string | null) => Promise<string>;
+    renameFolder: (id: string, name: string) => Promise<void>;
+    removeFolder: (id: string) => Promise<void>;
     cleanupImages: (extra?: unknown) => void;
 };
 
@@ -149,26 +151,11 @@ export function dedupeAssetSources(assets: Asset[]): Asset[] {
     return result;
 }
 
-/** 同步素材到总后台。 */
-let knownAssetIds = new Set<string>();
-let knownFolderIds = new Set<string>();
+/** Realtime events are authoritative invalidations. Do not let a slow
+ * snapshot overwrite an event or a confirmed write that arrived meanwhile. */
+let libraryEpoch = 0;
 
-async function syncAssetsToBackend(assets: Asset[], folders: AssetFolder[]) {
-    if (!useBackendStore.getState().connected) return;
-    assets = assets.filter(asset => !asset.dramaId && !asset.metadata?.sharedAssetSource);
-    try {
-        const assetIds = new Set(assets.map((asset) => asset.id));
-        const folderIds = new Set(folders.map((folder) => folder.id));
-        await Promise.all([
-            ...assets.map((asset) => upsertBackendAsset(asset as unknown as Record<string, unknown>)),
-            ...folders.map((folder) => upsertBackendAssetFolder(folder as unknown as Record<string, unknown>)),
-            ...[...knownAssetIds].filter((id) => !assetIds.has(id)).map((id) => deleteBackendAsset(id)),
-            ...[...knownFolderIds].filter((id) => !folderIds.has(id)).map((id) => deleteBackendAssetFolder(id)),
-        ]);
-        knownAssetIds = new Set(useAssetStore.getState().assets.filter(asset => !asset.dramaId && !asset.metadata?.sharedAssetSource).map(asset => asset.id));
-        knownFolderIds = folderIds;
-    } catch { /* Backend 是唯一写入目标，失败由下一次同步重试 */ }
-}
+let hydrationInFlight: Promise<boolean> | undefined;
 
 // ---------------------------------------------------------------------------
 // 旧 composite 资产 → character 的一次性迁移
@@ -324,37 +311,31 @@ function migrateAssetsInPlace(assets: Asset[]): Asset[] {
     return result;
 }
 
-async function hydrateAssetsFromBackend() {
-    if (!useBackendStore.getState().connected) {
-        // 全局 BackendBanner 统一说明断连，素材页避免重复显示同一原因。
-        useAssetStore.setState({ hydrateError: "" });
-        return false;
-    }
-    try {
-        const response = await fetchBackendAssets();
-        const remoteAssets = Array.isArray(response.assets) ? response.assets as unknown as Asset[] : [];
-        const remoteFolders = Array.isArray(response.folders) ? response.folders as unknown as AssetFolder[] : [];
-        // 任何来自后端的 composite 资产都要先做迁移，确保前端 store 不会有 composite
-        const migrated = dedupeAssetSources(migrateAssetsInPlace(remoteAssets));
-        knownAssetIds = new Set(migrated.filter(asset => !asset.dramaId && !asset.metadata?.sharedAssetSource).map((asset) => asset.id));
-        knownFolderIds = new Set(remoteFolders.map((folder) => folder.id));
-        useAssetStore.setState({ assets: migrated, folders: remoteFolders, hydrateError: "" });
-        // 如果发生了迁移，立即把清洗结果写回后端，避免老数据反复出现
-        if (migrated.length !== remoteAssets.length || remoteAssets.some((a) => (a as { kind?: string }).kind === "composite")) {
-            void syncAssetsToBackend(migrated, remoteFolders);
-        }
-        return true;
-    } catch (error) {
-        if (isBackendAvailabilityError(error)) {
-            useAssetStore.setState({ hydrateError: "" });
+async function hydrateAssetsFromBackend(): Promise<boolean> {
+    if (!useBackendStore.getState().connected) return false;
+    if (hydrationInFlight) return hydrationInFlight;
+    const run = async () => {
+        try {
+            for (let attempt=0;attempt<3;attempt++) {
+                const epoch=libraryEpoch, backend=getBackendUrl();
+                const response = await request<{assets?:unknown[];folders?:unknown[]}>("GET", ASSET_LIBRARY_PATH);
+                if (epoch !== libraryEpoch || backend !== getBackendUrl()) continue;
+                const remoteAssets = Array.isArray(response.assets) ? response.assets as unknown as Asset[] : [];
+                const remoteFolders = Array.isArray(response.folders) ? response.folders as unknown as AssetFolder[] : [];
+                // Display old composite data compatibly; reading never mutates the library.
+                const migrated = dedupeAssetSources(migrateAssetsInPlace(remoteAssets));
+                useAssetStore.setState({ assets: migrated, folders: remoteFolders, hydrateError: "" });
+                return true;
+            }
+            return false;
+        } catch(error) {
+            if (!isBackendAvailabilityError(error)) useAssetStore.setState({hydrateError: `读取素材失败：${libraryErrorText(error)}`});
             return false;
         }
-        // 之前这里静默吞错，把"连错后台/接口 404"伪装成"素材库是空的"。保留真实原因，
-        // 由 BackendBanner 与素材页空状态显示；不写回任何数据，避免用空列表覆盖后台。
-        const reason = error instanceof BackendApiError ? error.message : (error instanceof Error ? error.message : String(error));
-        useAssetStore.setState({ hydrateError: `读取素材失败：${reason}` });
-        return false;
-    }
+    };
+    const promise=run();
+    hydrationInFlight=promise;
+    try {return await promise;} finally {if(hydrationInFlight===promise)hydrationInFlight=undefined;}
 }
 
 export async function hydrateAssets() {
@@ -370,61 +351,65 @@ export const useAssetStore = create<AssetStore>()((set, get) => ({
             addAsset: async (asset) => {
                 const now = new Date().toISOString();
                 const id = asset.id || nanoid();
-                if (asset.dramaId) { await saveLibraryAsset({ ...asset, id, createdAt: now, updatedAt: now } as Asset); return id; }
-                set((state) => ({ assets: [{ ...asset, id, createdAt: now, updatedAt: now } as Asset, ...state.assets] }));
-                scheduleAssetSync();
+                await saveLibraryAsset({ ...asset, id, createdAt: now, updatedAt: now } as Asset, {createOnly:true,creationIntent:"manual",operationId:nanoid()});
                 return id;
             },
             updateAsset: async (id, patch, base, resolveConflicts) => {
                 const current = get().assets.find(asset => asset.id === id);
-                if (current && (current.dramaId || patch.dramaId || current.metadata?.sharedAssetSource)) {
-                    const response = await commitLibraryWrite("PATCH", `/canvas/assets/${encodeURIComponent(id)}`, { ...patch, ...(base ? { assetBase: { title: base.title, data: base.data } } : {}), ...(resolveConflicts ? { resolveConflicts } : {}), operationId: nanoid() }, `asset:${id}`);
-                    acceptLibraryAsset(response.asset as unknown as Asset);
-                    return;
-                }
-                set((state) => ({
-                    assets: state.assets.map((asset) => (asset.id === id ? ({ ...asset, ...patch, updatedAt: new Date().toISOString() } as Asset) : asset)),
-                }));
-                scheduleAssetSync();
+                if (!current) throw new Error("素材不存在，请刷新后重试");
+                const snapshot=base ?? current;
+                const changes=assetEditPatch(snapshot as unknown as Record<string,unknown>, patch as Record<string,unknown>);
+                if (!Object.keys(changes.patch).length) return;
+                // Shared content already has its node-field merge contract. Preserve it;
+                // directory edits and ordinary assets use an exact per-field base.
+                const shared=Boolean(current.dramaId || current.metadata?.sharedAssetSource || patch.dramaId);
+                const expectedFields={...changes.expectedFields};
+                if(shared) {delete expectedFields.title;delete expectedFields.data;}
+                const epoch=libraryEpoch;
+                const response = await commitLibraryWrite("PATCH", assetLibraryItemPath(id), {
+                    ...changes.patch, expectedFields, ...(shared ? { assetBase: { title: snapshot.title, data: snapshot.data } } : {}),
+                    ...(resolveConflicts ? { resolveConflicts } : {}), operationId: nanoid()
+                }, `asset:${id}`);
+                await acceptWriteReceipt(response,epoch);
             },
             removeAsset: async (id) => {
                 const current = get().assets.find(asset => asset.id === id);
-                if (current?.dramaId || current?.metadata?.sharedAssetSource) await deleteBackendAsset(id, current.metadata?.sharedAssetSource as { sourceProjectId: string; sourceNodeId: string } | undefined);
-                set((state) => {
-                    const assets = state.assets.filter((asset) => asset.id !== id);
-                    get().cleanupImages({ assets });
-                    return { assets };
-                });
-                scheduleAssetSync();
+                await deleteBackendAsset(id, current?.metadata?.sharedAssetSource as { sourceProjectId: string; sourceNodeId: string } | undefined);
+                libraryEpoch++;
+                set(state=>({assets:state.assets.filter(asset=>asset.id!==id)}));
+                get().cleanupImages({assets:get().assets});
             },
             removeAssets: async (ids) => {
                 for (const id of ids) await get().removeAsset(id);
             },
-            replaceAssets: (assets) => {
-                // 写入前先迁移：调用方如果传了 composite（如来自导入包或回放），由 store 兜底转换为 character
-                const migrated = dedupeAssetSources(migrateAssetsInPlace(assets));
-                for (const asset of migrated.filter(asset => asset.dramaId || asset.metadata?.sharedAssetSource)) void saveLibraryAsset(asset).catch(error => useAssetStore.setState({ hydrateError: String(error) }));
-                set({ assets: [...migrated.filter(asset => !asset.dramaId && !asset.metadata?.sharedAssetSource), ...get().assets.filter(asset => asset.dramaId || asset.metadata?.sharedAssetSource)] });
-                scheduleAssetSync();
+            replaceAssets: async (assets, baseline) => {
+                // Explicit merge/import: do not delete items absent from a remote snapshot.
+                // Each edited asset carries the original observed base.
+                const before=new Map((baseline ?? get().assets).map(asset=>[asset.id,asset]));
+                for (const asset of dedupeAssetSources(migrateAssetsInPlace(assets))) {
+                    const base=before.get(asset.id);
+                    if(base) await get().updateAsset(asset.id,asset,base);
+                    else await saveLibraryAsset(asset,{createOnly:true,creationIntent:"manual",operationId:nanoid()});
+                }
             },
-            addFolder: (name, parentId = null) => {
+            addFolder: async (name, parentId = null) => {
                 const id = nanoid();
-                set((state) => ({ folders: [...state.folders, { id, name: name.trim() || "新文件夹", parentId, createdAt: new Date().toISOString() }] }));
-                scheduleAssetSync();
+                const response=await upsertBackendAssetFolder({id,name:name.trim() || "新文件夹",parentId,createdAt:new Date().toISOString(),createOnly:true});
+                if(!response.folder)throw new Error("后台未确认文件夹创建");
+                acceptFolder(response.folder as AssetFolder);
                 return id;
             },
-            renameFolder: (id, name) => {
-                set((state) => ({ folders: state.folders.map((folder) => (folder.id === id ? { ...folder, name: name.trim() || folder.name } : folder)) }));
-                scheduleAssetSync();
+            renameFolder: async (id, name) => {
+                const folder=get().folders.find(item=>item.id===id);
+                if(!folder)throw new Error("文件夹不存在");
+                const response=await upsertBackendAssetFolder({...folder,name:name.trim()||folder.name,expectedName:folder.name});
+                if(!response.folder)throw new Error("后台未确认文件夹编辑");
+                acceptFolder(response.folder as AssetFolder);
             },
-            removeFolder: (id) => {
-                set((state) => {
-                    const folders = state.folders.filter(folder => folder.id !== id && folder.parentId !== id);
-                    const remaining = new Set(folders.map(folder => folder.id));
-                    const assets = state.assets.map((asset) => (asset.folderId && asset.folderId !== id && remaining.has(asset.folderId) ? asset : { ...asset, folderId: null }));
-                    return { folders, assets };
-                });
-                scheduleAssetSync();
+            removeFolder: async (id) => {
+                await deleteBackendAssetFolder(id);
+                libraryEpoch++;
+                await hydrateAssetsFromBackend();
             },
             cleanupImages: (extra) => {
                 window.setTimeout(async () => {
@@ -436,20 +421,11 @@ export const useAssetStore = create<AssetStore>()((set, get) => ({
             },
         }));
 
-let assetSaveTimer: ReturnType<typeof setTimeout> | null = null;
-function scheduleAssetSync() {
-    if (assetSaveTimer) clearTimeout(assetSaveTimer);
-    assetSaveTimer = setTimeout(() => {
-        assetSaveTimer = null;
-        const state = useAssetStore.getState();
-        void syncAssetsToBackend(state.assets, state.folders);
-    }, 400);
-}
-
 if (typeof window !== "undefined") {
     window.addEventListener("backend-connected", () => {
         void hydrateAssets();
     });
+    window.addEventListener("backend-events-reset",()=>{libraryEpoch++;void hydrateAssets();});
     window.addEventListener("backend-retry", () => {
         if (useBackendStore.getState().connected) void hydrateAssets();
     });
@@ -462,35 +438,63 @@ if (typeof window !== "undefined") {
     });
 }
 
-export { syncAssetsToBackend, migrateAssetsInPlace, isLegacyComposite };
+export { migrateAssetsInPlace, isLegacyComposite };
 
 export function acceptLibraryAsset(asset: Asset) {
-    if (asset.dramaId || asset.metadata?.sharedAssetSource) knownAssetIds.delete(asset.id);
-    else knownAssetIds.add(asset.id);
-    useAssetStore.setState(state => ({ assets: dedupeAssetSources([asset, ...state.assets.filter(item => item.id !== asset.id)]) }));
+    libraryEpoch++;
+    useAssetStore.setState(state => {
+        const current=state.assets.find(item=>item.id===asset.id);
+        if(current && current.updatedAt > asset.updatedAt) return state;
+        return {assets:dedupeAssetSources([asset,...state.assets.filter(item=>item.id!==asset.id)])};
+    });
+}
+function acceptFolder(folder:AssetFolder) {
+    libraryEpoch++;
+    useAssetStore.setState(state=>({folders:[...state.folders.filter(item=>item.id!==folder.id),folder]}));
+}
+async function acceptWriteReceipt(response:AssetWriteReceipt,epoch:number) {
+    if(!response.asset)throw new Error("Backend 未返回资产保存结果");
+    // The response may precede a newer event or a deletion. Refresh through the
+    // snapshot fence instead of reintroducing the old payload.
+    if(epoch===libraryEpoch) {acceptLibraryAsset(response.asset as unknown as Asset);return;}
+    // A fresh authoritative list also handles an intervening deletion. If the
+    // server is unavailable after a confirmed write, leave the existing view
+    // intact until reconnect instead of inserting a possibly stale response.
+    libraryEpoch++;
+    await hydrateAssetsFromBackend();
 }
 export function libraryErrorText(error: unknown) {
     return error instanceof BackendApiError ? String(error.details.error || error.message) : error instanceof Error ? error.message : String(error);
 }
+const assetWriteLanes = new Map<string,Promise<unknown>>();
 const assetIntents = localforage.createInstance({ name: "infinite-canvas-asset-write-intents" });
 async function commitLibraryWrite(method: "POST" | "PATCH", path: string, body: Record<string, unknown>, key: string) {
     const scope = `${getBackendUrl()}\0${getCanvasDraftSessionId()}\0${key}`;
-    return writeAssetIntent<{ ok: boolean; asset: Record<string, unknown> }>(assetIntents, scope, { method, path, body },
-        intent => request(intent.method, intent.path, intent.body), i18n.t("canvas.sharedLibrary.restoredRequest"));
+    const preceding=assetWriteLanes.get(scope);
+    const pending=(preceding?.catch(()=>{}) ?? Promise.resolve()).then(()=> {
+        if(getBackendUrl() !== scope.split("\0")[0])throw new Error("后台地址已切换，请重新确认素材修改");
+        return writeAssetIntent<AssetWriteReceipt>(assetIntents, scope, { method, path, body },
+            intent => request(intent.method, intent.path, intent.body), i18n.t("canvas.sharedLibrary.restoredRequest"));
+    });
+    assetWriteLanes.set(scope,pending);
+    try{return await pending;}finally{if(assetWriteLanes.get(scope)===pending)assetWriteLanes.delete(scope);}
 }
 export async function saveLibraryAsset(asset: Asset, command?: SharedAssetWrite) {
     const source = command?.canvasSource;
     const key = source ? `${source.projectId}:${source.nodeId}:${asset.kind}` : `asset:${asset.id}`;
-    const response = await commitLibraryWrite("POST", "/canvas/assets", { ...asset, operationId: command?.operationId || nanoid(), ...command }, key);
+    const epoch=libraryEpoch;
+    const response = await commitLibraryWrite("POST", ASSET_LIBRARY_PATH, { ...asset, operationId: command?.operationId || nanoid(), ...command }, key);
     if (!response.asset) throw new Error("Backend 未返回资产保存结果");
     const saved = response.asset as unknown as Asset;
-    acceptLibraryAsset(saved);
+    await acceptWriteReceipt(response,epoch);
     return saved;
 }
 if (typeof window !== "undefined") window.addEventListener("backend-event", event => {
     const value = (event as CustomEvent).detail;
     if (value?.type !== "asset.updated") return;
-    if (value.payload?.deleted && value.entityId) useAssetStore.setState(state => ({ assets: state.assets.filter(asset => asset.id !== value.entityId) }));
+    libraryEpoch++;
+    if (value.payload?.deleted && value.entityId) useAssetStore.setState(state => ({ assets: state.assets.filter(asset => asset.id !== value.entityId), folders:state.folders.filter(folder=>folder.id!==value.entityId) }));
     else if (value.payload?.id && value.payload?.kind) acceptLibraryAsset(value.payload as Asset);
+    else if (value.payload?.id && typeof value.payload?.name === "string" && "parentId" in value.payload) acceptFolder(value.payload as AssetFolder);
     else void hydrateAssetsFromBackend();
 });

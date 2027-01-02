@@ -39,7 +39,7 @@ const OLD_PROMPT = "旧的烂提示词-待重写";
 /** LLM 原始回包（六段式英文段名 + 对白协议；含中文「参考图N」仅测对齐兜底）。 */
 const GENERATED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A 参考图1与参考图2";
 /** 写回画布前的对齐结果：正文里残留的中文编号 → <Picture N>。 */
-const ALIGNED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A <Picture 1>与<Picture 2>";
+const ALIGNED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n[Shot 1] 0–2s — <Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A <Picture 1>与<Picture 2>";
 const SHOT_VISUAL = "雪夜街道，主角撑伞远去";
 
 type Op = { type: string; nodeId: string; segmentId: string; patch: { prompt?: string; [k: string]: unknown }; patchDelete?: string[] };
@@ -49,11 +49,12 @@ interface Fixture {
     state: {
         generationCalls: number; generationPrompts: string[]; ops: Op[];
         episodeReads: number; revision: number; expectedRevisions: number[];
+        beforeReply?: (url: string) => Promise<void>;
     };
     close: () => Promise<void>;
 }
 
-async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image"): Promise<Fixture> {
+async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image", alter?: (director: any) => void, fixedSlots?:number | { dynamicBounds: number[]; incomplete?: boolean }): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-force-rewrite-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -101,15 +102,30 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
         } },
     };
 
+    alter?.(production.draft.director);
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
         req.on("data", (c) => chunks.push(Buffer.from(c)));
-        req.on("end", () => {
+        req.on("end", async () => {
             const url = String(req.url || "").split("?")[0];
+            if (state.beforeReply) await state.beforeReply(url);
             const body = Buffer.concat(chunks).toString("utf8");
             res.setHeader("Content-Type", "application/json");
             const send = (data: unknown, status = 200) => { res.statusCode = status; res.end(JSON.stringify(data)); };
 
+            if (req.method === "GET" && url === "/v1/models/fixed") {
+                if (typeof fixedSlots === "object") {
+                    if (req.url?.includes("omni_reference_budget=1")) return send({
+                        id:"fixed", requested_model:"fixed", routing_mode:"llm", workflow_capability_provisional:true,
+                        omni_reference_budget:{version:1,scope:"enabled_candidates_total_image_upper_bound",
+                            status:fixedSlots.incomplete?"unverified":"verified",
+                            max_images:Math.max(...fixedSlots.dynamicBounds),
+                            candidates:fixedSlots.dynamicBounds.map((n,i)=>({workflow:"candidate-"+i,status:"verified",max_images:n}))}
+                    });
+                    return send({error:{code:"workflow_revision_unavailable",message:"dynamic"}},409);
+                }
+                return send({id:"fixed",capability:"video",media_inputs:{images:Array.from({length:fixedSlots??0},(_,i)=>"i"+i)}});
+            }
             if (req.method === "GET" && url === `/drama/episodes/${EP}`) {
                 state.episodeReads += 1;
                 return send({ ok: true, episode: { id: EP, dramaId: DRAMA, title: "第1集" }, canvas: { id: CANVAS, nodes: canvasNodes } });
@@ -155,12 +171,12 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
-    const p = new DramaPipeline({ store, token: "t", baseUrl: `http://127.0.0.1:${port}`, resolveTextModel: () => "test-text-model", resolveImageModel: () => imageModel });
+    const p = new DramaPipeline({ store, token: "t", baseUrl: `http://127.0.0.1:${port}`, resolveTextModel: () => "test-text-model", resolveImageModel: () => imageModel, ...(fixedSlots===undefined ? {} : {segmentQueueReader:{versionedReview:true,listEpisodes:()=>[],readEpisode:()=>({segments:[],canvasSegmentIds:new Map()})},settings:{get:(key:string)=>key==="ai.config"?{videoModel:"engine::fixed",channels:[{id:"engine",kind:"api",apiFormat:"openai",baseUrl:`http://127.0.0.1:${port}`,models:[{name:"fixed",capability:"video"}]}]}:undefined,set:()=>{}}}) });
 
     return {
         p, state,
         close: async () => {
-            p.stop();
+            await p.stop();
             store.close();
             await new Promise<void>((resolve) => server.close(() => resolve()));
             fs.rmSync(dir, { recursive: true, force: true });
@@ -224,7 +240,7 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
     // 故意打乱数组顺序，验证按 start.localFrame 排序而不是「取第一句」或原数组顺序。
     const utterances = [
         { text: "第三句台词", speaker: "丙", start: { shotId: "shot-1", localFrame: 40 } },
-        { text: "第一句台词", speaker: "甲", start: { shotId: "shot-1", localFrame: 0 } },
+        { text: "第一句台词", speaker: "甲", start: { shotId: "shot-1", localFrame: 0 }, end: { shotId: "shot-1", localFrame: 17 } },
         { text: "第二句台词", speaker: "乙", start: { shotId: "shot-1", localFrame: 20 } },
     ];
     const f = await fixture(utterances);
@@ -240,6 +256,8 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
             "台词：乙：“第二句台词”",
             "台词：丙：“第三句台词”",
         ], "一镜三句全部进提示词，按 localFrame 排序");
+        assert.match(draft, /onset 0\.000s; end 0\.708s/, "保留台词独立帧窗，而非使用整个镜头时长");
+        assert.match(draft, /onset 1\.667s; end unmarked/, "没有终点时不杜撰");
         assert.ok(!draft.includes("绝对无台词"), "有台词时不写「绝对无台词」");
     } finally { await f.close(); }
 });
@@ -247,6 +265,8 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
 test("rewritePrompts(episodeId)：从 episode 查 dramaId，再以 forceRewrite 重写已有提示词", async () => {
     const f = await fixture();
     try {
+        await assert.rejects(() => f.p.rewritePrompts(EP, [0], "another-drama"), /EPISODE_DRAMA_MISMATCH/);
+        assert.equal(f.state.generationCalls, 0);
         const result = await (f.p as any).rewritePrompts(EP);
         assert.deepEqual(result, { segments: 1, written: 1, skipped: 0 });
         assert.ok(f.state.episodeReads >= 1, "通过 episode 查询拿到所属 dramaId");
@@ -318,20 +338,20 @@ test("rewritePrompts 选段：onlyIndexes 只写指定段，其余不动", async
     } finally { await f.close(); }
 });
 
-test("rewritePrompts：恢复前缺少必要模型时保留暂停和原任务，不向文本服务提交", async () => {
+test("rewritePrompts：缺少全剧图片模型不影响独立文本重写，且保持暂停", async () => {
     const f = await fixture(undefined, "");
     try {
         f.p.pause(DRAMA, "manual");
         f.p.store.enqueue({ id: "j-assets", dramaId: DRAMA, episodeId: EP, kind: "assets", stage: "assets", dedupeKey: "dk-assets" });
-        await assert.rejects(f.p.rewritePrompts(EP), /PIPELINE_MODEL_MISSING.*图片/);
+        assert.equal((await f.p.rewritePrompts(EP)).written, 1);
         assert.equal(f.p.store.get(DRAMA)?.status, "paused");
         assert.equal((f.p.store as any).db.prepare("SELECT pause_reason FROM drama_pipelines WHERE drama_id=?").get(DRAMA).pause_reason, "manual");
-        assert.equal(f.state.generationCalls, 0);
-        assert.equal(f.state.ops.length, 0);
+        assert.equal(f.state.generationCalls, 1);
+        assert.equal(f.state.ops.length, 1);
     } finally { await f.close(); }
 });
 
-test("rewritePrompts：显式重写通过模型门禁后同步恢复状态，不重置已失败的出片作业", async () => {
+test("rewritePrompts：显式重写通过模型门禁后保留暂停状态，不重置已失败的出片作业", async () => {
     const f = await fixture();
     try {
         // 模拟「手动暂停」+ 带旧提示词生成的下游作业（video/render 已 failed、script/assets 已 succeeded）
@@ -348,14 +368,184 @@ test("rewritePrompts：显式重写通过模型门禁后同步恢复状态，不
 
         const result = await f.p.rewritePrompts(EP);
         assert.equal(result.written, 1, "即使处于暂停态，显式重写也能完成");
-        // requestDramaWork 是显式恢复，不能出现「pause_reason=manual 但 status=running」
-        // 那种界面显示暂停、调度器仍在派发出片的分裂状态。
-        assert.equal(f.p.store.get(DRAMA)?.status, "running");
+        assert.equal(f.p.store.get(DRAMA)?.status, "paused");
         const pausedRow = (f.p.store as any).db.prepare("SELECT pause_reason FROM drama_pipelines WHERE drama_id=?").get(DRAMA);
-        assert.equal(pausedRow?.pause_reason, null, "恢复必须清理暂停原因");
+        assert.equal(pausedRow?.pause_reason, "manual", "单独重写不得清理暂停原因");
         const byId = (id: string) => f.p.store.job(id)!;
         assert.equal(byId("j-video").status, "failed", "重写不重置失败的出片作业");
         assert.equal(byId("j-video").attempt, 5, "视频作业 attempt 不被重置");
         assert.equal(byId("j-render").status, "failed", "渲染作业同样不被唤醒");
+    } finally { await f.close(); }
+});
+
+
+test("stop waits until real in-flight scheduler reads and their SQLite cleanup finish", async () => {
+    const f = await fixture();
+    let enterBudget!: () => void, releaseBudget!: () => void;
+    const budgetEntered = new Promise<void>(resolve => { enterBudget = resolve; });
+    const budgetBlocked = new Promise<void>(resolve => { releaseBudget = resolve; });
+    let enterListing!: () => void, releaseListing!: () => void;
+    const listingEntered = new Promise<void>(resolve => { enterListing = resolve; });
+    const listingBlocked = new Promise<void>(resolve => { releaseListing = resolve; });
+    f.state.beforeReply = async url => {
+        if (url === "/generation-logs") { enterBudget(); await budgetBlocked; }
+        if (url === `/drama/projects/${DRAMA}/episodes`) { enterListing(); await listingBlocked; }
+    };
+    f.p.store.upsert({ dramaId: DRAMA, status: "running" });
+    f.p.wake(DRAMA);
+    try {
+        await Promise.all([budgetEntered, listingEntered]);
+        let closed = false;
+        const stopping = Promise.resolve(f.p.stop()).then(() => { closed = true; });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(closed, false, "stop must not signal safe DB closure while the scheduler owns a lease or an HTTP read");
+        releaseListing();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(closed, false, "independent budget reconciliation also owns the database until its cleanup");
+        releaseBudget();
+        await stopping;
+        assert.equal(f.p.store.get(DRAMA)?.lease_token, null, "the active scheduler releases its precise lease before close");
+        assert.equal(f.state.generationCalls, 0, "shutdown does not start new generation work");
+    } finally {
+        releaseListing();
+        releaseBudget();
+        await f.close();
+    }
+});
+
+test("shutdown returns a bound video to exact receipt observation without waiting for remote generation", async () => {
+    const f = await fixture();
+    try {
+        f.p.store.upsert({ dramaId: DRAMA, status: "running" });
+        f.p.store.enqueue({ id: "job-video", dramaId: DRAMA, episodeId: EP, kind: "segment_video", stage: "segment_video", dedupeKey: "shutdown-video" });
+        const job = f.p.store.claimById("job-video")!;
+        const p = f.p as any;
+        let entered!: () => void;
+        const polling = new Promise<void>(resolve => { entered = resolve; });
+        let unblock!: () => void;
+        const blocked = new Promise<void>(resolve => { unblock = resolve; });
+        p.request = async (method: string, url: string) => {
+            assert.equal(method, "GET");
+            assert.equal(url, "/tasks/original-remote");
+            entered();
+            await blocked;
+            return { task: { id: "original-remote", status: "running" } };
+        };
+        p.execute = async () => {
+            f.p.store.markRunning(job.id, "original-remote");
+            return p.waitTask("original-remote", false, DRAMA, f.p.store.job(job.id));
+        };
+        // No generation is submitted: this is the original bound remote receipt.
+        p.launchJob(f.p.store.get(DRAMA), job);
+        await polling;
+        const stopped = f.p.stop();
+        unblock();
+        await stopped;
+        assert.equal(f.p.store.job(job.id)?.status, "running");
+        assert.equal(f.p.store.job(job.id)?.task_id, "original-remote");
+        assert.equal(f.p.store.jobPayload(f.p.store.job(job.id)!).awaitingObservationForTaskId, "original-remote");
+        assert.equal(f.p.wakeForTask("original-remote"), false, "stopped pipeline does not read or wake the store");
+        assert.equal(f.state.generationCalls, 0);
+    } finally {
+        await f.close();
+    }
+});
+
+test("required image overflow refuses writer before any generation call and preserves all references", async () => {
+    const f = await fixture(undefined, "fixture", director => {
+        for (let i=0;i<8;i++) {
+            const id="extra-prop-"+i;
+            director.source.asset_plan.push({id,kind:"prop",asset_name:id});
+            director.assets[id]={storageKey:"image:"+id};
+            director.shotInputs["shot-1"].assetIds.push(id);
+        }
+    });
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP, DRAMA,{forceRewrite:true}), /REFERENCE_BINDINGS_OVER_LIMIT: 第 1 段需要 11 张/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally { await f.close(); }
+});
+test("one missing required image must not be ignored because other pictures exist", async () => {
+    const f = await fixture(undefined, "fixture", director => { delete director.assets.ASSET_PROP; });
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP, DRAMA,{forceRewrite:true}), /REFERENCE_BINDINGS_MISSING: 第 1 段缺少.*ASSET_PROP/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally { await f.close(); }
+});
+
+ test("fixed two-image workflow rejects three required pictures before any text generation",async()=>{
+    const f=await fixture(undefined,"fixture",undefined,2);
+    try {await assert.rejects(()=> (f.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}),/需要 3 张参考图（可用 2 张）/);assert.equal(f.state.generationCalls,0);assert.equal(f.state.ops.length,0);}
+    finally{await f.close();}
+ });
+
+test("dynamic union upper bound stops writer before text generation; incomplete proof is advisory only",async()=>{
+    const f=await fixture(undefined,"fixture",undefined,{dynamicBounds:[1,2]});
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}),/需要 3 张参考图（可用 2 张）/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally{await f.close();}
+    for(const budget of [{dynamicBounds:[1,4]},{dynamicBounds:[1,2],incomplete:true}]){
+        const g=await fixture(undefined,"fixture",undefined,budget);
+        try {
+            const result=await (g.p as any).runPrompts(EP,DRAMA,{forceRewrite:true});
+            assert.equal(result.written,1);
+            assert.equal(g.state.generationCalls,1);
+        } finally{await g.close();}
+    }
+});
+
+test("one picture dynamic zero-capacity stops before writer; fixed multi zero does not prove single route",async()=>{
+    const onlyScene=(director:any)=>{
+        director.source.shots[0].characters=[];
+        director.shotInputs["shot-1"].assetIds=[];
+        director.source.utterances=[];
+    };
+    const f=await fixture(undefined,"fixture",onlyScene,{dynamicBounds:[0]});
+    try {
+        await assert.rejects(()=> (f.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}),/需要 1 张参考图（可用 0 张）/);
+        assert.equal(f.state.generationCalls,0);
+        assert.equal(f.state.ops.length,0);
+    } finally{await f.close();}
+    const fixed=await fixture(undefined,"fixture",onlyScene,0);
+    try {
+        // The fixture's writer is still offered the one reference; the multi
+        // route's zero slots must not block the unrelated single-ref route.
+        try { await (fixed.p as any).runPrompts(EP,DRAMA,{forceRewrite:true}); } catch (e) {
+            assert.doesNotMatch(String(e),/REFERENCE_BINDINGS_OVER_LIMIT/);
+        }
+        assert.equal(fixed.state.generationCalls,1);
+    } finally{await fixed.close();}
+});
+
+test("formal environment and prop images remain exact in prompt writer and canvas writeback", async () => {
+    const f = await fixture(undefined, "fixture", director => {
+        const scene = { id: "SCENE", kind: "scene", entityRef: { kind: "scene", id: "ENV_NIGHT" }, pictureBindings: [
+            { id: "scene-detail", assetId: "ASSET_SCENE", sourceNode: { nodeId: "scene-node" }, provides: ["environment"],
+              selection: { mode: "selected_result", resultId: "image:scene-shot-specific" } },
+        ] };
+        const prop = { id: "PROP", kind: "prop", entityRef: { kind: "asset", id: "ASSET_PROP" }, pictureBindings: [
+            { id: "prop-detail", assetId: "ASSET_PROP", sourceNode: { nodeId: "prop-node" }, provides: ["prop"],
+              selection: { mode: "selected_result", resultId: "image:prop-shot-specific" } },
+        ] };
+        director.source.subject_registry = [scene, prop];
+        director.source.shots[0].subject_usages = [
+            { subjectId: "SCENE", presentation: "state_context", referencePurpose: ["environment"], pictureBindingIds: ["scene-detail"] },
+            { subjectId: "PROP", presentation: "visible", referencePurpose: ["prop"], pictureBindingIds: ["prop-detail"] },
+        ];
+    });
+    try {
+        const result = await (f.p as any).runPrompts(EP, DRAMA, { forceRewrite: true });
+        assert.equal(result.written, 1);
+        assert.equal(f.state.generationCalls, 1);
+        const refs = f.state.ops[0].patch.referenceBindings as any[];
+        assert.deepEqual(refs.map(row => [row.role, row.storageKey, row.pictureBindingId]), [
+            ["scene", "image:scene-shot-specific", "scene-detail"],
+            ["character_identity", "image:char-jia", undefined],
+            ["prop", "image:prop-shot-specific", "prop-detail"],
+        ]);
     } finally { await f.close(); }
 });

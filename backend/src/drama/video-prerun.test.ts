@@ -59,14 +59,15 @@ test("<Picture N> 编号超过参考连线数 = error（影策 @图片N 同款�
     assert.ok(report.items[0].issues!.some(issue => issue.includes("<Picture 2>") && issue.includes("没有对应的参考连线")));
 });
 
-test("绑定了参考图但提示词没有 <Picture> 标签 = error（参考图没进视频）", () => {
-    const report = planVideoPrerun({ segments: [segment({ prompt: "角色走进房间，没有任何引用标记。" })] });
-    assert.equal(report.items[0].status, "error");
-    assert.ok(report.items[0].issues!.some(issue => issue.includes("参考图不会进入视频")));
+test("绑定图片但正文没写 Picture 标签：提醒说明用途，继续提交图片", () => {
+    const report = planVideoPrerun({ segments: [segment({ taskMode: "ref2va", prompt: "角色走进房间，没有任何引用标记。" })] });
+    assert.equal(report.items[0].status, "warning");
+    assert.equal(report.ok, true);
+    assert.ok(report.items[0].issues!.some(issue => issue.includes("仍会随请求提交")));
 });
 
 test("失败项带集段定位字段：episodeId/targetId/clipId/referenceCount 齐全", () => {
-    const seg = segment({ prompt: "无标签正文。", segmentId: "clip-aaa", clipId: "clip-aaa", targetId: "SEG_target-1", title: "第 2 段标题" });
+    const seg = segment({ prompt: "越界 <Picture 4>。", segmentId: "clip-aaa", clipId: "clip-aaa", targetId: "SEG_target-1", title: "第 2 段标题" });
     const report = planVideoPrerun({ episodeId: "ep-4", segments: [seg] });
     const item = report.items[0];
     assert.equal(item.status, "error");
@@ -229,4 +230,47 @@ test("剧目未设画幅：报告 notes 提示一次，不逐段刷警告", () =
     assert.equal(report.failed, 0);
     assert.equal(report.items[0].status, "ok");
     assert.ok(report.notes.some(note => note.includes("剧目未设置交付画幅")));
+});
+
+ test("same diagnostic appears once even when two checks report it; error still wins", () => {
+    const message = "同一依赖不可用";
+    const report = planVideoPrerun({ segments: [segment({ dependencyIssue: message, compilationIssues: [message], inputWarnings: [message, "普通提醒", "普通提醒"] })] });
+    assert.equal(report.failed, 1);
+    assert.deepEqual(report.items[0].issues, [message, "普通提醒"]);
+});
+
+test("structured dialogue warning is kept once, without truncation and without changing severity", () => {
+    const longLine = "还没结束的台词。".repeat(50);
+    const warning = { code: "DIALOGUE_WINDOW_TIGHT", message: `第1镜 · 林：时窗只有 4.50 秒，估算需 5.92 秒。原台词：「${longLine}」`,
+        dialogue: { utteranceId: "u1", speakerName: "林", voiceover: true, text: longLine, shots: [{ shotId: "s1", shotNumber: 1 }], availableSeconds: 4.5, estimatedSeconds: 5.92 } };
+    const report = planVideoPrerun({ segments: [segment({ dialogueWarnings: [warning, { ...warning }], inputWarnings: [warning.message, "其他提醒"] })] });
+    assert.equal(report.ok, true);
+    assert.equal(report.items[0].status, "warning");
+    assert.deepEqual(report.items[0].dialogueWarnings, [warning]);
+    assert.deepEqual(report.items[0].issues, ["其他提醒"]);
+    const red = planVideoPrerun({ segments: [segment({ dialogueWarnings: [warning], compilationIssues: ["提示词超长"] })] });
+    assert.equal(red.failed, 1);
+    assert.equal(red.items[0].status, "error");
+    assert.deepEqual(red.items[0].issues, ["提示词超长"]);
+    assert.deepEqual(red.items[0].dialogueWarnings, [warning]);
+});
+
+test("Dialogue literal Picture text is not a reference tag; model cap is the declared one", () => {
+    const report = planVideoPrerun({ segments: [segment({ prompt: "<Picture 1> <d>我看到 <Picture 99>。</d>" })] });
+    assert.equal(report.ok, true);
+    assert.equal(report.warnings, 0);
+    const over = planVideoPrerun({ segments: [segment({ promptMaxChars: 4 })] });
+    assert.equal(over.ok, false);
+    assert.ok(over.items[0].issues?.includes("提示词超过 4 字符"));
+    const long = segment({ prompt: "<Picture 1>" + "字".repeat(16001), promptMaxChars: null });
+    assert.ok(planVideoPrerun({ segments: [long] }).ok);
+    assert.ok(!planVideoPrerun({ segments: [long], maxPromptChars: 16000 }).ok);
+});
+
+test("formal Clip 23s is a hard preflight error, 15s is valid, standalone retains independent limits",()=>{
+    assert.equal(planVideoPrerun({segments:[segment({sourceClipTiming:true,duration:23})]}).ok,false);
+    assert.ok(planVideoPrerun({segments:[segment({targetId:"formal",duration:23})]}).items[0].issues?.some(x=>x.includes("15 秒")));
+    assert.equal(planVideoPrerun({segments:[segment({sourceClipTiming:true,duration:15})]}).ok,true);
+    assert.equal(planVideoPrerun({segments:[segment({sourceClipTiming:true,duration:0})]}).ok,false);
+    assert.equal(planVideoPrerun({segments:[segment({duration:23})]}).ok,true);
 });

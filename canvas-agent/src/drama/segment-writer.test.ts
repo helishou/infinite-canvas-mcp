@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSegmentDraft, buildSegmentWriterPrompt, validateH3SixSectionPrompt, type SegmentWriterShot } from "./segment-writer.js";
+import { buildH3SixSectionCondensePrompt, buildSegmentDraft, buildSegmentWriterPrompt, restoreQuotedDialogueLines, validateH3SixSectionPrompt, writerPictureLegend, writerSpeechIssue, writerQualityWarnings, cleanWrittenPrompt, validH3Condensation, type SegmentWriterShot } from "./segment-writer.js";
 
 const shot = (overrides: Partial<SegmentWriterShot> = {}): SegmentWriterShot => ({
     startSec: 0,
@@ -215,3 +215,134 @@ test("可拍字段与台词共存：台词逐字保留，不被新字段挤掉",
     assert.ok(draft.includes("台词：路人：“你当真要去？”"));
 });
 
+test("撰写期把尾帧首状态锚点写进三章节义务，且禁止编造尾帧 Picture 编号", () => {
+    const { user } = buildSegmentWriterPrompt({
+        index: 1, count: 2, title: "第二段", totalSec: 5, shots: [shot()],
+        tailFrameReference: true,
+    });
+    assert.match(user, /nothing is appended at generation time/);
+    assert.match(user, /subject_definitions:[\s\S]*inherits the previous segment's ending pose/);
+    assert.match(user, /retention_analysis:[\s\S]*partial-preservation entry/);
+    assert.match(user, /detailed_description:[\s\S]*starts from that physical state/);
+    assert.match(user, /Never reset or repeat an action already completed/);
+    assert.match(user, /never invent a <Picture N> token/);
+    assert.match(user, /plus the authored physical-state continuity entry/);
+});
+
+test("撰写期把所选风格模板正文交给写作模型，未选风格时禁止预设风格词", () => {
+    const styleText = "Visual style: cold and ethereal xianxia, low-saturation Morandi tonality.";
+    const withStyle = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()], styleText,
+    }).user;
+    assert.ok(withStyle.includes(styleText), "所选风格正文必须进入撰写提示词");
+    assert.match(withStyle, /Write this exact visual style text in summary: immediately after the \[Ref2VA\] marker/);
+    assert.match(withStyle, /keep the opening style sentence of detailed_description consistent/);
+    assert.match(withStyle, /nothing is appended at generation time/);
+
+    const noStyle = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()], styleText: "",
+    }).user;
+    assert.match(noStyle, /no style template is selected\. Do not inject preset style wording/);
+
+    const undeclared = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()],
+    }).user;
+    assert.ok(!undeclared.includes("VISUAL STYLE:"), "源稿未声明风格时撰写提示词不擅自加风格要求");
+});
+
+test("撰写期把场景色卡与无字幕约束写进可见正文，运行时不再追加", () => {
+    const user = buildSegmentWriterPrompt({
+        index: 0, count: 1, title: "第一段", totalSec: 3, shots: [shot()],
+        sceneColorNotes: ["【场景色彩：龙宫】\n主色 青灰 #758A88"],
+    }).user;
+    assert.ok(user.includes("主色 青灰 #758A88"), "场景色卡必须交给写作模型");
+    assert.match(user, /nothing is appended at generation time/);
+    assert.match(user, /no-extra-captions \/ no-on-screen-text \/ no-watermark \/ no-logo/);
+});
+
+test("精简提示词保留撰写期写入的风格与尾帧连续性正文", () => {
+    const condense = buildH3SixSectionCondensePrompt("subject_definitions:\nsummary:\n[Ref2VA]\n", 1000);
+    assert.match(condense, /Authored visual style wording in summary:/);
+    assert.match(condense, /authored physical-state continuity wording/);
+    assert.match(condense, /none of them are re-injected at generation time/);
+    assert.match(condense, /authored scene color\/lighting wording/);
+    assert.match(condense, /authored no-extra-caption\/no-watermark\/no-logo constraint/);
+});
+
+
+test("writer uses exact formal owner and independent reference purposes", () => {
+    const legend = writerPictureLegend([
+        {id:"identity",ordinal:1,subjectId:"c1",role:"character_identity",picturePurpose:["identity"]},
+        {id:"wardrobe",ordinal:2,subjectId:"c1",role:"character_turnaround",picturePurpose:["wardrobe"],name:"unrelated model"},
+        {id:"tail",ordinal:3,role:"other",usage:"continuity_reference"},
+        {id:"disabled",ordinal:4,enabled:false},
+    ], {}, [{id:"c1",name:"凤凌霄",kind:"character"}]);
+    assert.equal(legend.length,3);
+    assert.match(legend[0], /<Picture 1>：凤凌霄 .*purpose=identity; formal owner=c1/);
+    assert.match(legend[1], /<Picture 2>：凤凌霄 .*purpose=clothing; formal owner=c1; only the listed purpose/);
+    assert.match(legend[2], /purpose=motion/);
+    const {user} = buildSegmentWriterPrompt({index:1,count:2,title:"test",totalSec:3,shots:[shot()],referenceLegend:legend,referenceCount:3,tailFrameReference:true});
+    assert.match(user,/govern appearance/);
+    assert.match(user,/no speech\/no narration/);
+    assert.match(user,/never replaces the official identity/);
+});
+
+test("model speech cannot add or discard any source words, including on silent clips", () => {
+    const prompt = (speech = "") => ["subject_definitions:\nS", "summary:\n[Ref2VA] S", "retention_analysis:\nR", "detailed_description:\n[Shot 1] " + speech, "overall_soundscape:\nRain", "non_diegetic_music:\nN/A"].join("\n\n");
+    const planned = [shot({dialogues:[{text:"看参考图 1，你听我说。",speaker:"甲"}]})];
+    const exact = prompt("<d>[Chinese] 看参考图 1，你听我说。</d>");
+    assert.equal(writerSpeechIssue(cleanWrittenPrompt(exact),planned),undefined);
+    assert.equal(writerSpeechIssue(prompt("<d>[Chinese] 看参考图 1，</d><d>[Chinese] 你听我说。</d>"),planned),undefined);
+    assert.match(writerSpeechIssue(exact,[shot()]) || "", /CLIP_DIALOGUE_MISMATCH/);
+    assert.equal(writerSpeechIssue(prompt("No speech."),[shot()]),undefined);
+    assert.match(writerSpeechIssue(prompt("<d>[Chinese] 固定</d>"),planned) || "", /CLIP_DIALOGUE_MISMATCH/);
+    assert.match(writerSpeechIssue(exact.replace("Rain","<d>固定</d>"),planned) || "", /CLIP_DIALOGUE_MISMATCH/);
+    assert.match(writerSpeechIssue(exact.replace("</d>",""),planned) || "", /CLIP_DIALOGUE_MISMATCH/);
+    assert.equal(validH3Condensation(exact,exact.replace("你听我说","听我说")),false);
+});
+
+test("restoreQuotedDialogueLines：写作模型剥掉的成对弯引号按源稿恢复，词面不同整段不动", () => {
+    const prompt = (speech: string) => ["subject_definitions:\nS", "summary:\n[Ref2VA] S", "retention_analysis:\nR", "detailed_description:\n[Shot 1] " + speech, "overall_soundscape:\nRain", "non_diegetic_music:\nN/A"].join("\n\n");
+    const planned = [
+        shot({ dialogues: [{ text: "“现在知道叫主人了？”", speaker: "陆沉" }] }),
+        shot({ dialogues: [{ text: "“现在知道叫主人了？”", speaker: "陆沉" }] }),
+    ];
+    const stripped = prompt("<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>\n<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>");
+    const fixed = restoreQuotedDialogueLines(stripped, planned);
+    assert.equal(writerSpeechIssue(fixed, planned), undefined, "恢复引号后逐字校验必须通过");
+    assert.equal(fixed.match(/<d>\[Chinese\] “现在知道叫主人了？”<\/d>/g)?.length, 2);
+    // 词面不同（多一个字）不是引号问题：整段原样交回校验拒收。
+    const wrongWords = prompt("<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>\n<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了吧？</d>");
+    assert.equal(restoreQuotedDialogueLines(wrongWords, planned), wrongWords);
+    // 条数不符也不动。
+    const fewer = prompt("<Subject 2> (S1) says: <d>[Chinese] 现在知道叫主人了？</d>");
+    assert.equal(restoreQuotedDialogueLines(fewer, planned), fewer);
+    // 已逐字（含引号）的原样通过。
+    const exact = prompt("<Subject 2> (S1) says: <d>[Chinese] “现在知道叫主人了？”</d>\n<Subject 2> (S1) says: <d>[Chinese] “现在知道叫主人了？”</d>");
+    assert.equal(restoreQuotedDialogueLines(exact, planned), exact);
+});
+
+test("selects only relevant director guides and preserves actual multi-shot contract", () => {
+    const input = {index:0,count:1,title:"test",totalSec:3,shots:[shot()],directorMethods:{shots:"SHOT METHOD",performance:"PERFORM METHOD",model:"MODEL METHOD",effects:"EFFECTS METHOD",assets:"ASSETS METHOD",continuity:"CONTINUITY METHOD"}};
+    const ordinary = buildSegmentWriterPrompt(input).user;
+    assert.match(ordinary,/SHOT METHOD/);
+    assert.match(ordinary,/PERFORM METHOD/);
+    assert.doesNotMatch(ordinary,/EFFECTS METHOD|ASSETS METHOD|CONTINUITY METHOD/);
+    const effects = buildSegmentWriterPrompt({...input,shots:[shot({features:{vfx:true}}),shot()],tailFrameReference:true,referenceLegend:["Picture"]}).user;
+    assert.match(effects,/EFFECTS METHOD/);
+    assert.match(effects,/ASSETS METHOD/);
+    assert.match(effects,/CONTINUITY METHOD/);
+    assert.match(effects,/trigger, path, contact\/reaction/);
+    assert.match(effects,/current multi-shot Clip contract/);
+});
+
+test("visible prompt quality diagnostics are scoped and do not mistake dialogue for direction", () => {
+    const p = "subject_definitions:\n<Subject 1> in <Picture 1>\nsummary:\n[Ref2VA] X\nretention_analysis:\nR\ndetailed_description:\n[Shot 1] 0–3s —\n固定。\n<Subject 3> moves. <d>[Chinese] 参考图9</d> <Picture 4>\noverall_soundscape:\nRain\nnon_diegetic_music:\nN/A";
+    const warnings = writerQualityWarnings(p,2).join("\n");
+    assert.match(warnings,/未覆盖参考图 2/);
+    assert.match(warnings,/未定义 Subject 3/);
+    assert.match(warnings,/参考图4/);
+    assert.doesNotMatch(warnings,/参考图9/);
+    assert.match(warnings,/摄影描述/);
+    assert.match(warnings,/对白标签外中文/);
+});

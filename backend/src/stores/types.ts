@@ -29,7 +29,7 @@ export type H3NodeMaterial = {
     createdAt: string;
 };
 export type CanvasProjectFilter = { episodeId?: string; id?: string };
-export type H3ProductionRequirements = { ownerId: string; revision: number; version: number; videoAspectRatio?: string; clips: Array<{ nodeId: string; segmentId: string; targetId?: string; numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number]; storyboardRequired: boolean; promptContentHash?: string; sourceHash?: string; literalDialogues?: Array<{ blockId: string; speaker: string; text: string }>; shots: Array<{ id: string; duration: number }> }> };
+export type H3ProductionRequirements = { ownerId: string; revision: number; version: number; videoAspectRatio?: string; boundaries?: import("../canvas/h3-boundary-source.js").H3FormalBoundary[]; clips: Array<{ nodeId: string; segmentId: string; targetId?: string; numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number]; storyboardRequired: boolean; shotSnapshot?: import("../drama/history-clip-inputs.js").ArchivedClipShots; promptContentHash?: string; sourceHash?: string; literalDialogues?: Array<{ blockId: string; speaker: string; text: string }>; shots: Array<{ id: string; duration: number }> }> };
 export type CanvasProjectStore = {
     getH3ProductionRequirements?(projectId: string, project?: CanvasProject): H3ProductionRequirements | null;
     /** Current draft requirements; used as the diagnosis baseline before a version is published. */
@@ -38,7 +38,7 @@ export type CanvasProjectStore = {
      * 制作稿 `shot.keyframes` → 画布分镜格的派生轨（segmentId → track）。
      * 读取时现算，画布上存的那份不作为权威。
      */
-    getStoryboardTracks?(projectId: string): Record<string, import("../drama/storyboard-track.js").StoryboardTrack> | undefined;
+    getStoryboardTrackResolver?(projectId: string): ((segments: Array<Record<string, any>>) => Record<string, import("../drama/storyboard-track.js").StoryboardTrack>) | undefined;
     list(): CanvasProject[];
     listSummaries(filter?: CanvasProjectFilter): CanvasProject[];
     get(id: string): CanvasProject | null;
@@ -123,7 +123,23 @@ export type Stores = {
     canvasFolders: CanvasFolderStore;
     assets: AssetStore;
     media: MediaStore;
-    tasks: TaskStore;
+    tasks: TaskStore & { listPendingEngineBatchJournalIds(afterId:string,limit:number):string[]; listParkedVideoReviewIds(afterId: string, limit: number): string[];
+        createFolderProductionRun: import("../db.js").BackendDatabase["createFolderProductionRun"];
+        folderProductionRun: import("../db.js").BackendDatabase["folderProductionRun"];
+        listFolderProductionRuns: import("../db.js").BackendDatabase["listFolderProductionRuns"];
+        controlFolderProductionRun: import("../db.js").BackendDatabase["controlFolderProductionRun"];
+        updateFolderProductionTarget: import("../db.js").BackendDatabase["updateFolderProductionTarget"];
+        finishFolderProductionRun: import("../db.js").BackendDatabase["finishFolderProductionRun"];
+        folderCaptureIntent: import("../db.js").BackendDatabase["folderCaptureIntent"];
+        reserveFolderCaptureIntent: import("../db.js").BackendDatabase["reserveFolderCaptureIntent"];
+        listPendingFolderBatchReportIds: import("../db.js").BackendDatabase["listPendingFolderBatchReportIds"];
+        listFolderCapturePending: import("../db.js").BackendDatabase["listFolderCapturePending"];
+        listFolderCaptureIntents: import("../db.js").BackendDatabase["listFolderCaptureIntents"];
+        settleFolderCaptureIntent: import("../db.js").BackendDatabase["settleFolderCaptureIntent"];
+        folderAdmission: import("../db.js").BackendDatabase["folderAdmission"];
+        reserveFolderAdmission: import("../db.js").BackendDatabase["reserveFolderAdmission"];
+        closeFolderAdmission: import("../db.js").BackendDatabase["closeFolderAdmission"];
+    };
     logs: GenerationLogStore;
     mcpObservability: McpObservabilityStore;
     settings: SettingStore;

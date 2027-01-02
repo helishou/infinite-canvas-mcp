@@ -13,6 +13,7 @@ import {
     segmentCardState,
     videoWaitLabel,
 } from "./studio-detail-panel.js";
+import { isPausedVideoQueueJob } from "./studio-clip-task-state.js";
 
 test("段状态只由本地真值派生，失败/排队/生成中/过期按 H3 段 status 细分", () => {
     assert.deepEqual(segmentCardState({ prompt: "" }), { tone: "idle", label: "待撰写提示词" });
@@ -142,7 +143,11 @@ test("draft segment.state 真值接进段卡片：状态细分与未附图原因
     const noState = structuredClone(production);
     delete noState.draft.director.source.segments[0].state;
     const legacy = boardData(noState, readyClip).cards[0];
-    assert.equal(legacy.state.label, "视频已生成");
+    assert.equal(legacy.state.label, "已选视频未核实", "legacy raw success + video key lacks proof of current inputs");
+    assert.equal(legacy.state.tone, "review");
+    const state = segmentCardState({ prompt: "p", outputState: "unverified", outputReviewReason: "missing_fingerprint" });
+    assert.match(state.detail ?? "", /没有留下生成时的输入记录.*仍可预览.*不计入当前成片/);
+    assert.equal(segmentCardState({ prompt: "p", outputState: "outdated" }).tone, "stale");
     assert.equal(legacy.thumbnails[0].sent, undefined);
     assert.equal(referenceMissingLabel(legacy.thumbnails[0]), null);
 });
@@ -249,7 +254,7 @@ test("boardData 透传 segment.state.custom / videoReprocessable 到卡片状态
         },
     } as any;
     // 手写段 stale 的用例同样需要真实 video: 产物，否则「视频已生成」是无真值编造。
-    const readyClip = [{ id: "c0", targetId: "seg1", title: "镜1", prompt: "真实手写正文", storageKey: "video:real", duration: 1, status: "success", inputOutdated: false }] as any;
+    const readyClip = [{ id: "c0", targetId: "seg1", title: "镜1", prompt: "真实手写正文", outputState: "current", storageKey: "video:real", duration: 1, status: "success", inputOutdated: false }] as any;
     // custom=true + stale：手写提示词不被判过期，有视频产物 → 视频已生成。
     const customProd = structuredClone(base);
     customProd.draft.director.source.segments[0].state = { promptStatus: "stale", custom: true };
@@ -490,4 +495,46 @@ test("空画布正文不能被成功状态或历史编译快照冒充为可生�
         assert.equal(board.cards[0].promptStateText, "未撰写");
         assert.equal(board.cards[1].state.label, "待生成视频");
     }
+});
+
+test("current exact video task outranks stale production state and preserves the previous playable archive", () => {
+    const production = { draft:{director:{source:{
+        shots:[{id:"shot",duration_frames:24}], segments:[{id:"seg",shot_ids:["shot"],state:{videoStatus:"stale",promptStatus:"failed"}}],
+    }}}} as any;
+    const clip = {id:"clip",nodeId:"node",targetId:"seg",title:"test",duration:1,prompt:"p",storageKey:"video:old",outputState:"outdated",status:"success",inputOutdated:true,canvasTaskId:"new",canvasTaskStatus:"running"} as any;
+    const running = boardData(production,[clip]).cards[0];
+    assert.equal(running.videoStatus,"running");
+    assert.equal(running.state.label,"生成视频中");
+    assert.match(running.videoUrl,/video%3Aold|video:old/);
+    const waiting=boardData(production,[{...clip,canvasTaskStatus:"queued",canvasTaskWaitReason:"等待渠道"}]).cards[0];
+    assert.equal(waiting.videoStatus,"queued");
+    assert.equal(waiting.state.label,"等待渠道");
+    const stale=boardData(production,[{...clip,canvasTaskStatus:"succeeded",canvasTaskId:"new"}]).cards[0];
+    assert.equal(stale.videoStatus,"stale");
+    assert.notEqual(stale.state.tone,"busy");
+});
+
+test("暂停中的排队作业仍保留等待原因，但标记 paused 供封面显示静态暂停而非运行中转圈", () => {
+    const production = { draft: { director: { source: {
+        shots: [{ id: "shot", duration_frames: 24 }],
+        segments: [{ id: "seg", shot_ids: ["shot"], state: {} }],
+    } } } } as any;
+    const clip = {
+        id: "clip", nodeId: "node", targetId: "seg", title: "test", duration: 4, prompt: "p",
+        status: "queued",
+        pipelineVideoJob: {
+            jobId: "job-1", status: "queued", waitKind: "paused",
+            waitReason: "制作已暂停，继续制作后恢复调度",
+        },
+    } as any;
+    const card = boardData(production, [clip]).cards[0];
+    assert.equal(card.videoWaitKind, "paused");
+    assert.equal(card.videoStatus, "queued");
+    assert.equal(card.state.tone, "blocked");
+    assert.equal(card.state.label, "制作已暂停");
+    assert.equal(card.state.detail, "制作已暂停，继续制作后恢复调度");
+    assert.equal(videoWaitLabel(card.state.detail), "制作已暂停");
+    assert.equal(isPausedVideoQueueJob({ waitKind: "paused" }), true);
+    assert.equal(isPausedVideoQueueJob({ waitKind: "channel" }), false);
+    assert.equal(isPausedVideoQueueJob(undefined), false);
 });

@@ -72,7 +72,8 @@ export function readSegmentExecutions(db: BackendDatabase, productionOwner: Segm
          FROM json_each(?) ids JOIN tasks t ON t.id=ids.value WHERE t.project_id=?`,
     ).all(JSON.stringify([...ids]), projectId) as Task[];
     const byId = new Map(tasks.map(task => [task.id, task]));
-    const parentPlans = new Map<string, Set<string>>();
+    const parentPlans = new Map<string, Map<string, number>>();
+    const settledByParent = new Map<string, Set<string>>();
     const taskParams = new Map<string, Record<string, unknown>>();
     const paramsOf = (task: Task) => {
         if (!taskParams.has(task.id)) taskParams.set(task.id, object(parsed(task.params_json)));
@@ -86,9 +87,33 @@ export function readSegmentExecutions(db: BackendDatabase, productionOwner: Segm
                 const row = db.db.prepare("SELECT input_json FROM tasks WHERE id=?").get(task.id) as { input_json?: unknown } | undefined;
                 plans = object(object(parsed(row?.input_json)).runPlan).plans;
             }
-            parentPlans.set(task.id, new Set(rows(plans).map(plan => scopedKey(str(plan.nodeId), str(plan.segmentId)))));
+            parentPlans.set(task.id, new Map(rows(plans).map((plan, index) => [scopedKey(str(plan.nodeId), str(plan.segmentId)), index])));
         }
         return parentPlans.get(task.id)!.has(scopedKey(target.nodeId, target.segmentId));
+    };
+    const isPendingPlan = (task: Task, target: SegmentExecutionTarget) => {
+        if (!isParentFor(task, target)) return false;
+        const key = scopedKey(target.nodeId, target.segmentId);
+        const position = parentPlans.get(task.id)!.get(key)!;
+        const result = object(parsed(task.result_json)), confirmation = object(result.confirmation);
+        if (typeof confirmation.cursor === "number" && position < confirmation.cursor) return false;
+        if (!settledByParent.has(task.id)) {
+            const events = db.db.prepare("SELECT type,payload_json FROM task_events WHERE task_id=? AND type IN ('clip_completed','clip_reused','specification_mismatch','child_intent') ORDER BY id")
+                .all(task.id) as { type: string; payload_json: unknown }[];
+            const settled = new Set<string>();
+            // A child intent on a later planned member also proves the
+            // earlier members have left the cursor (including failed Clips).
+            let furthest = -1;
+            for (const event of events) {
+                const data = object(parsed(event.payload_json)), eventKey = scopedKey(str(data.nodeId), str(data.segmentId));
+                const index = parentPlans.get(task.id)!.get(eventKey);
+                if (index !== undefined) furthest = Math.max(furthest, index);
+                if (event.type !== "child_intent") settled.add(eventKey);
+            }
+            for (const [member, index] of parentPlans.get(task.id)!) if (index < furthest) settled.add(member);
+            settledByParent.set(task.id, settled);
+        }
+        return !settledByParent.get(task.id)!.has(key);
     };
     const legacyWait = (taskId: string, target: SegmentExecutionTarget) => {
         const row = db.db.prepare(
@@ -110,10 +135,10 @@ export function readSegmentExecutions(db: BackendDatabase, productionOwner: Segm
         // every sibling look running while one of the plans holds the cursor.
         const nodeParent = byId.get(target.nodeTaskId);
         const candidates = new Map<string, Task>();
-        if (nodeParent?.status === "queued" && isParentFor(nodeParent, target)) candidates.set(nodeParent.id, nodeParent);
+        if (nodeParent && active.has(nodeParent.status) && isPendingPlan(nodeParent, target)) candidates.set(nodeParent.id, nodeParent);
         for (const row of receipts) {
             const task = byId.get(row.taskId);
-            if (task?.status === "queued" && isParentFor(task, target)) candidates.set(task.id, task);
+            if (task && active.has(task.status) && isPendingPlan(task, target)) candidates.set(task.id, task);
         }
         const queuedParent = !target.taskId && !target.parentTaskId && candidates.size === 1 ? candidates.values().next().value : undefined;
         const owner = boundParent ?? directParent ?? queuedParent;
@@ -129,7 +154,8 @@ export function readSegmentExecutions(db: BackendDatabase, productionOwner: Segm
             taskId: task.id, ...(owner ? { parentTaskId: owner.id } : {}), ...(runIds.size === 1 ? { runId: [...runIds][0] } : {}),
             // A child may finish before its parent archives the Clip. Parent
             // activity still governs until the owned run itself has terminated.
-            status: wait ? "queued" : task.status === "succeeded" && owner && active.has(owner.status) ? owner.status : task.status,
+            status: wait || task.status === "awaiting_confirmation" || !!queuedParent && task.id === queuedParent.id
+                || task.status === "succeeded" && owner && active.has(owner.status) ? "queued" : task.status,
             ...(wait ? { waitReason: wait } : {}),
             ...(task.status === "failed" && task.error ? { error: task.error } : {}),
         });

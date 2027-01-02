@@ -60,6 +60,22 @@ test("第三方生图 API 渠道的 gpt-image 不算引擎模型（回归：带�
     assert.equal(findEngineChannel(CONFIG, "eng::2.1")?.baseUrl, "http://127.0.0.1:8300");
 });
 
+test("Muse2API 的 muse-image-2.0 不算引擎模型（回归：请求 /v1/models/muse-image-2.0 得到 404 Not Found）", () => {
+    const muse = {
+        channels: [{
+            id: "muse2api-image", name: "muse2api-image", kind: "api", apiFormat: "openai",
+            baseUrl: "http://127.0.0.1:18610", apiKey: "fixture",
+            models: [{ name: "muse-image", capability: "image" }, { name: "muse-image-2.0", capability: "image" }],
+        }],
+    };
+    for (const model of ["muse-image", "muse-image-2.0"]) {
+        assert.equal(findEngineChannel(muse, `muse2api-image::${model}`), null);
+        assert.equal(findEngineChannel(muse, model), null);
+        assert.equal(isEngineModel(muse, model), false);
+    }
+    assert.equal(findEngineChannel(CONFIG, "eng::2.1")?.baseUrl, "http://127.0.0.1:8300");
+});
+
 test("findComfyuiEngineTarget 不把纯语音/文本渠道当引擎（回归：voiceStudio :3900 瞬失败）", () => {
     // 真实故障：voiceStudio（kind=local, apiFormat=openai, baseUrl=:3900，模型全是 audio/text）
     // 排在 engine-local 前面，被当成图片生成转发目标，端口已关 → 执行引擎不可用：fetch failed。
@@ -72,7 +88,8 @@ test("findComfyuiEngineTarget 不把纯语音/文本渠道当引擎（回归：v
               models: [{ name: "全能图片模型P", capability: "image" }, { name: "H3", capability: "video" }] },
         ],
     };
-    const target = findComfyuiEngineTarget(cfg, "全能图片模型P");
+    assert.equal(findComfyuiEngineTarget(cfg, "全能图片模型P"), null, "同名渠道必须明确选择");
+    const target = findComfyuiEngineTarget(cfg, "comfy::全能图片模型P");
     assert.ok(target, "comfyui 渠道模型应解析到引擎目标");
     assert.equal(target!.baseUrl, "http://127.0.0.1:8300", "必须选图像引擎渠道，不能选纯语音渠道 :3900");
 });
@@ -86,4 +103,57 @@ test("findChannelConfig 带出 apiFormat 与 extraBody（渠道级自定义参�
     const channel = findChannelConfig(withExtra, "eng::2.1");
     assert.equal(channel?.apiFormat, "openai");
     assert.deepEqual(channel?.extraBody, { params: { 加速: true } });
+});
+
+test("engineModel 覆盖：条目名不变、派发用引擎侧模型名（老模型路由到 Tela 预设）", () => {
+    const cfg = {
+        channels: [
+            {
+                id: "engine-local", kind: "local", apiFormat: "openai", baseUrl: "http://127.0.0.1:8300",
+                models: [
+                    { name: "H3 展开流", capability: "video", engineModel: "tela-h3-preset-766adb" },
+                    { name: "无覆盖", capability: "video" },
+                    { name: "空白覆盖", capability: "video", engineModel: "   " },
+                ],
+            },
+        ],
+    };
+    assert.equal(findEngineChannel(cfg, "engine-local::H3 展开流")?.model, "tela-h3-preset-766adb");
+    assert.equal(findEngineChannel(cfg, "H3 展开流")?.model, "tela-h3-preset-766adb", "无前缀按条目名定位后同样应用覆盖");
+    assert.equal(findEngineChannel(cfg, "无覆盖")?.model, "无覆盖");
+    assert.equal(findEngineChannel(cfg, "空白覆盖")?.model, "空白覆盖", "空白覆盖回退条目名");
+    // comfyui 渠道的模型经 findComfyuiEngineTarget 走引擎时同样应用覆盖
+    const comfyCfg = {
+        channels: [
+            { id: "comfy", kind: "comfyui", models: [{ name: "老模型", workflows: ["a.json"], engineModel: "new-model" }] },
+            { id: "engine", kind: "local", apiFormat: "openai", baseUrl: "http://127.0.0.1:8300", models: [{ name: "x", capability: "image" }] },
+        ],
+    };
+    assert.equal(findComfyuiEngineTarget(comfyCfg, "老模型")?.model, "new-model");
+});
+
+test("engine target cannot silently select an ambiguous model or removed registered model", () => {
+    const config = { channels: [...CONFIG.channels, { id: "legacy", kind: "local", baseUrl: "http://127.0.0.1:8300" }] };
+    assert.equal(findEngineChannel(config, "2.1"), null);
+    assert.equal(findComfyuiEngineTarget(config, "2.1"), null);
+    assert.equal(findChannelConfig(config, "2.1"), null);
+    assert.equal(findEngineChannel(config, "eng::removed"), null);
+    assert.equal(findComfyuiEngineTarget(config, "local::removed"), null);
+    assert.equal(findEngineChannel(config, "legacy::old")?.model, "old");
+    assert.equal(findEngineChannel(config, "eng::2.1")?.channelId, "eng");
+});
+
+test("gateway environment override never forwards an unrelated configured token", t => {
+    const envKeys = ["COMFYUI2API_URL", "MEDIA_ENGINE_URL", "COMFYUI2API_TOKEN", "MEDIA_ENGINE_TOKEN"] as const;
+    const before = Object.fromEntries(envKeys.map(key=>[key, process.env[key]]));
+    t.after(() => { for(const key of envKeys) { if(before[key] === undefined) delete process.env[key]; else process.env[key] = before[key]; } });
+    for (const key of envKeys) delete process.env[key];
+    const config = { channels: [{ id: "comfy", kind: "comfyui", models: [{ name: "v" }] }, { id: "engine", kind: "local", baseUrl: "http://127.0.0.1:8300", apiKey: "original" }] };
+    process.env.COMFYUI2API_URL = "http://127.0.0.1:8400";
+    assert.equal(findComfyuiEngineTarget(config, "comfy::v")?.token, undefined);
+    process.env.COMFYUI2API_URL = "http://127.0.0.1:8300/";
+    assert.equal(findComfyuiEngineTarget(config, "comfy::v")?.token, "original");
+    process.env.COMFYUI2API_URL = "http://127.0.0.1:8400";
+    process.env.COMFYUI2API_TOKEN = "explicit";
+    assert.equal(findComfyuiEngineTarget(config, "comfy::v")?.token, "explicit");
 });

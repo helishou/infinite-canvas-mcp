@@ -1,15 +1,19 @@
-import { cleanWrittenPrompt, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { cleanWrittenPrompt, formalClipScheduleIssue, projectWriterDialogue, renderWriterClipSchedule, validateH3SixSectionPrompt, writerSpeechIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
-import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
+import { SHARED_PROJECTION_OUTBOX_DDL } from "./canvas/shared-projection-outbox-schema.js";
+import { isSharedKind, resolveExactSharedIdentity } from "./drama/shared-identity.js";
+import { SHARED_IDENTITY_DDL } from "./drama/shared-identity-schema.js";
+import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, EPISODE_STRUCTURE_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL, FOLDER_ADMISSION_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
-import { markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
+import { markSegmentInputChanged, markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, segmentPromptTaskText, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
 import { resolveSharedAssetNode, type AssetNode } from "@basketikun/canvas-agent/shared-asset-reference";
-import { effectiveTargetInput, inputHash } from "./drama/canvas-inputs.js";
+import { effectiveTargetInput, inputHash, ordinaryH3ControlHash } from "./drama/canvas-inputs.js";
+import { applyStoryboardTracks, derivedStoryboardTracks, productionDraftForCanvas, splitStoryboardTracks } from "./drama/storyboard-track.js";
 import { h3Defaults } from "./canvas/h3-run-input.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -38,12 +42,13 @@ import { addedNodeIds, clipRecreated, collaborationError, commandFingerprint, ty
 import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import * as Y from "yjs";
 import { textSuggestionInputSchema, type CanvasTextSuggestion } from "@basketikun/canvas-agent/schemas";
-import { h3ResultHistory, restoredH3Output } from "./canvas/h3-task-writeback.js";
+import { h3ResultHistory, restoredH3Output, selectionAtStart, manualSelectionWins } from "./canvas/h3-task-writeback.js";
 import { H3_RUNTIME_SEGMENT_FIELDS, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { editedTextTargets, loadTextDocument, readText, replaceText, textKey, textOperation, textTargetSchema, type CanvasTextTarget } from "./canvas/collaborative-text.js";
 import { reconstructCanvasHistory } from "./canvas/history-maintenance.js";
-import { canonicalSharedAssetIds, captureAssetEdits, deleteDramaAsset, normalizeAssetInsertion, projectAsset, propagateAssetChanges, purgeOrphanedSharedAssets, resolveProjectAssets, stripProjectAssets, syncSharedCanvasAssetRecords, validateAssetOperation, writeDramaAsset, type AssetWriteCommand } from "./canvas/drama-asset-library.js";
+import { drainSharedProjections, enqueueSharedProjections } from "./canvas/shared-projection-outbox.js";
+import { canonicalSharedAssetIds, captureAssetEdits, deleteDramaAsset, normalizeAssetInsertion, projectAsset, propagateAssetChanges, resolveProjectAssets, stripProjectAssets, syncSharedCanvasAssetRecords, validateAssetOperation, writeDramaAsset, type AssetWriteCommand } from "./canvas/drama-asset-library.js";
 import type { RuntimeTask, RuntimeTaskStatus, RuntimeTaskEvent, GenerationLog, GenerationLogStatus, MediaFile, WorkflowFieldType, WorkflowField, WorkflowConfig, WorkflowRunTarget, WorkflowConfigRow } from "./engine-contract/contracts.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
@@ -231,6 +236,15 @@ export class BackendDatabase {
         this.db.exec(DRAMA_EPISODE_PLANNING_DDL);
         this.db.exec(CLIP_VIDEO_VERSIONS_DDL);
         this.db.exec(H3_TAIL_FRAME_DDL);
+        this.db.exec(DIRECTOR_SOURCE_MIGRATIONS_DDL);
+        // Legacy column-only readers need not initialize an executor. A complete
+        // runtime always installs both safety triggers; fail closed on DDL errors.
+        if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").get()) {
+            this.db.exec("BEGIN IMMEDIATE");
+            try { this.db.exec(FOLDER_ADMISSION_DDL); this.db.exec("COMMIT"); }
+            catch (error) { if (this.db.isTransaction) this.db.exec("ROLLBACK"); this.db.close(); throw error; }
+        }
+        this.ensureDirectorSourceMigrationsPrimaryKey();
         this.ensureEpisodePlanningColumns();
         this.ensureSourceChapterColumns();
         this.ensureGenerationLogSourceColumn();
@@ -240,6 +254,45 @@ export class BackendDatabase {
     }
 
     /** clip_video_versions 的 take 列补建（老库幂等 ALTER，不升 schema version）。 */
+    /** 迁移台账早期版本以 operation_id 单列作主键；旧库已建表时 IF NOT EXISTS 不会更新约束，按现定义重建并保留全部回执行。 */
+    private ensureDirectorSourceMigrationsPrimaryKey() {
+        const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='director_source_migrations'").get();
+        if (!table) return;
+        const pk = (this.db.prepare("PRAGMA table_info(director_source_migrations)").all() as Array<{ name: string; pk: number }>)
+            .filter(column => Number(column.pk) > 0).sort((a, b) => Number(a.pk) - Number(b.pk)).map(column => column.name);
+        if (pk.join(",") === "owner_kind,owner_id,operation_id") return;
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            this.db.exec(`CREATE TABLE director_source_migrations_next (
+                operation_id TEXT NOT NULL,
+                owner_kind TEXT NOT NULL,
+                owner_id TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                source_revision INTEGER NOT NULL,
+                result_revision INTEGER NOT NULL,
+                canvas_id TEXT,
+                canvas_revision INTEGER,
+                result_canvas_revision INTEGER,
+                before_snapshot_json TEXT NOT NULL,
+                after_snapshot_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'applied',
+                created_at TEXT NOT NULL,
+                rolled_back_at TEXT,
+                PRIMARY KEY (owner_kind, owner_id, operation_id)
+            )`);
+            this.db.exec(`INSERT OR REPLACE INTO director_source_migrations_next
+                (operation_id, owner_kind, owner_id, mode, source_revision, result_revision, canvas_id, canvas_revision, result_canvas_revision, before_snapshot_json, after_snapshot_json, status, created_at, rolled_back_at)
+                SELECT operation_id, owner_kind, owner_id, mode, source_revision, result_revision, canvas_id, canvas_revision, result_canvas_revision, before_snapshot_json, after_snapshot_json, status, created_at, rolled_back_at FROM director_source_migrations`);
+            this.db.exec("DROP TABLE director_source_migrations");
+            this.db.exec("ALTER TABLE director_source_migrations_next RENAME TO director_source_migrations");
+            this.db.exec("CREATE INDEX IF NOT EXISTS idx_director_source_migrations_owner ON director_source_migrations(owner_kind, owner_id, created_at)");
+            this.db.exec("COMMIT");
+        } catch (error) {
+            if (this.db.isTransaction) this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
     private ensureClipVideoTakeColumns() {
         const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clip_video_versions'").get();
         if (!exists) return;
@@ -249,6 +302,7 @@ export class BackendDatabase {
             ["adopted", "INTEGER NOT NULL DEFAULT 0"],
             ["sha256", "TEXT NOT NULL DEFAULT ''"],
             ["source_task_id", "TEXT NOT NULL DEFAULT ''"],
+            ["provenance_json", "TEXT"],
         ] as Array<[string, string]>) {
             if (!columns.some((column) => column.name === name)) {
                 this.db.exec(`ALTER TABLE clip_video_versions ADD COLUMN ${name} ${ddl}`);
@@ -283,6 +337,31 @@ export class BackendDatabase {
         if (!sets.length) return;
         sets.push("updated_at=?"); values.push(new Date().toISOString(), id);
         this.db.prepare(`UPDATE drama_episodes SET ${sets.join(", ")} WHERE id=?`).run(...values);
+    }
+
+    /**
+     * 段成片换件后核对集级成片清单：清单仍指向该段旧 storageKey 时把成片标过期（final_stale 真列）。
+     * 读取端 finalStale 为真列与制作稿 JSON stale 的或，写一列即可点亮界面与审片入口。
+     * 重跑/换件不会重合成 compose 快照；不核对会让成片永远「不 stale」，审片与交付读到旧链。
+     */
+    markFinalStaleOnResultMove(canvasProjectId: string, segmentId: string, newStorageKey: string): boolean {
+        if (!canvasProjectId || !segmentId || !newStorageKey) return false;
+        const ep = this.db.prepare("SELECT id FROM drama_episodes WHERE canvas_id=?").get(canvasProjectId) as { id?: string } | undefined;
+        if (!ep?.id) return false;
+        const prod = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(ep.id) as { draft_json?: unknown } | undefined;
+        let clips: unknown;
+        try {
+            const doc = decodeStoredJson<{ director?: { workflow?: { finalResource?: { clipManifest?: { clips?: unknown } } } } }>(prod?.draft_json);
+            clips = doc?.director?.workflow?.finalResource?.clipManifest?.clips;
+        } catch { return false; }
+        if (!Array.isArray(clips)) return false;
+        const hit = clips.find((item) => {
+            const entry = item as Record<string, unknown>;
+            return String(entry.segmentId || "") === segmentId || String(entry.targetId || "") === segmentId;
+        }) as Record<string, unknown> | undefined;
+        if (!hit || String(hit.storageKey || "") === String(newStorageKey)) return false;
+        this.setEpisodeFinalResource(ep.id, { stale: true });
+        return true;
     }
 
     /** 流水线行级租约补列（老库重开不丢队列）：幂等 ALTER，不升 schema version。 */
@@ -342,7 +421,7 @@ export class BackendDatabase {
         // schema 54（阶段1）：加 episode_segment_prompt_states 并回填。53 库直接走本步；52 库先跑存储格式收敛再走本步。
         // 旧库重开若只差本表（53→54），不重放 52 存储格式（该格式已在 53 收敛，重复执行会误判旧 gzip）。
         const PREVIOUS_SCHEMA_VERSION = 53;
-        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION && version !== PREVIOUS_SCHEMA_VERSION) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
+        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION && version !== PREVIOUS_SCHEMA_VERSION && version !== 54 && version !== 55) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
         if (!versions && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()) throw new Error("Unversioned existing database; refusing to initialize over user data.");
         if (versions && version === 0) throw new Error("Empty schema version history; refusing to modify existing data.");
         this.db.exec("BEGIN IMMEDIATE");
@@ -363,7 +442,7 @@ export class BackendDatabase {
                     )`);
                 this.db.exec("CREATE INDEX IF NOT EXISTS episode_segment_prompt_states_task ON episode_segment_prompt_states(task_id)");
                 backfillSegmentPromptStates(this.db, new Date().toISOString());
-            } else {
+            } else if (version === 53) {
                 // 53 → 54：仅建表 + 回填，不动 52 存储格式列。
                 this.db.exec(`CREATE TABLE IF NOT EXISTS episode_segment_prompt_states (
                         episode_id TEXT NOT NULL REFERENCES drama_episodes(id) ON DELETE CASCADE,
@@ -379,6 +458,8 @@ export class BackendDatabase {
                 this.db.exec("CREATE INDEX IF NOT EXISTS episode_segment_prompt_states_task ON episode_segment_prompt_states(task_id)");
                 backfillSegmentPromptStates(this.db, new Date().toISOString());
             }
+            this.db.exec(SHARED_IDENTITY_DDL + SHARED_PROJECTION_OUTBOX_DDL); // 54 → 55: additive only, no historical backfill.
+            this.db.exec(EPISODE_STRUCTURE_DDL); // 55 → 56: durable inheritance receipt tables, no historical backfill.
             this.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)").run(DATABASE_SCHEMA_VERSION, new Date().toISOString());
             this.db.exec("COMMIT");
         } catch (error) { if (this.db.isTransaction) this.db.exec("ROLLBACK"); throw error; }
@@ -491,6 +572,18 @@ export class BackendDatabase {
             }
             const connections = edgeIds.length ? readOrderedConnections(this.db, id, edgeIds) : [];
             return { id, title: String(header.title || ""), updatedAt: String(header.updatedAt || ""), revision: Number(header.revision || 0), nodeCount: Number(header.nodeCount || 0), connectionCount: Number(header.connectionCount || 0), nodes: resolveProjectAssets(this, { id, nodes }).nodes, connections };
+        });
+    }
+
+    /** Read one graph page in the same transaction as its counts and incident edges, not a full canvas. */
+    getCanvasGraphPage(id: string, offset: number, limit: number): Record<string, unknown> | null {
+        return withProjectRead(this.db, () => {
+            const ids = this.db.prepare("SELECT node_id FROM canvas_nodes WHERE project_id=? ORDER BY ordinal LIMIT ? OFFSET ?")
+                .all(id, limit, offset).map(row => String(row.node_id));
+            const project = this.getCanvasProjectNodeSnapshot(id, ids, false, { includeConnections: false });
+            if (!project) return null;
+            const entireGraph = offset === 0 && ids.length === Number(project.nodeCount);
+            return { ...project, connections: entireGraph ? readOrderedConnections(this.db, id) : ids.length ? readOrderedConnections(this.db, id, ids) : [] };
         });
     }
 
@@ -709,17 +802,17 @@ export class BackendDatabase {
         const segmentId = String(operation.segmentId || "");
         const requestedKey = String(operation.storageKey || "");
         const log = operation.generationLogId ? this.getGenerationLog(String(operation.generationLogId)) : null;
-        const logUsable = Boolean(log && log.projectId === projectId && log.nodeId === nodeId);
+        if (log && (log.projectId !== projectId || log.nodeId !== nodeId || (log.segmentId && log.segmentId !== segmentId) || log.status !== "success"))
+            throw new Error("历史输出不属于当前 H3 节点、Clip 或未成功");
+        const logUsable = Boolean(log);
         // 没有可用日志时仍可切换：H3 节点自己留存的结果（clip.results[]）是画布内生成/恢复的成品清单，
         // 生成日志被裁剪、或画布直接生成时只有这里还留着；下面按 storageKey 从本 Clip 的留存里定位。
         if (!logUsable && !requestedKey) throw new Error("历史输出不属于当前 H3 节点");
         const node = (Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : []).find((item) => String(item.id) === nodeId);
         if (!isH3CanvasNode(node)) throw new Error("找不到目标 H3 节点");
-        const activeTaskId = String(recordOf(node!.metadata).runtimeTaskId || "");
-        if (activeTaskId && ["queued", "running", "awaiting_confirmation"].includes(this.getTask(activeTaskId)?.status || "")) throw new Error("H3 节点正在运行，不能还原历史输出");
         const segment = (Array.isArray(recordOf(node!.metadata).segments) ? recordOf(node!.metadata).segments as Array<Record<string, unknown>> : []).find((item) => String(item.id) === segmentId);
         if (!segment) throw new Error("找不到目标 Clip");
-        if (["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || ""))) throw new Error("Clip 正在运行，不能还原历史输出");
+        if(segment.archived===true)throw Error("段已归档，只读；请先取消归档："+segmentId);
         const settings = recordOf(operation.settings);
         if (Object.keys(settings).some((key) => key === "id" || H3_RUNTIME_SEGMENT_FIELDS.includes(key as typeof H3_RUNTIME_SEGMENT_FIELDS[number]))) throw new Error("历史参数包含后台运行字段");
         let storageKey = "";
@@ -746,6 +839,7 @@ export class BackendDatabase {
         if (!media || !fs.existsSync(media.filePath)) throw new Error("历史输出媒体已丢失，不能还原");
         return { type: "update_h3_segment", nodeId, segmentId, patch: {
             ...withH3ParameterEdits(segment, settings),
+            ...(typeof settings.prompt === "string" && settings.prompt !== segment.prompt ? { storyboardPromptCues: settings.storyboardPromptCues ?? [] } : {}),
             ...restoredH3Output(segment, { storageKey, mimeType,
                 ...(generationLogId ? { generationLogId } : {}), ...(taskId ? { taskId } : {}) }),
         } };
@@ -872,11 +966,12 @@ export class BackendDatabase {
             .run(JSON.stringify(receipt), revision, new Date().toISOString(), operationId);
     }
 
-    listAssetsPage(options: { kind?: string; keyword?: string; page?: number; pageSize?: number } = {}) {
-        purgeOrphanedSharedAssets(this);
+    listAssetsPage(options: { kind?: string; folderId?: string; dramaId?: string; keyword?: string; page?: number; pageSize?: number } = {}) {
         const clauses: string[] = [];
         const values: Array<string | number> = [];
         if (options.kind && options.kind !== "all") { clauses.push("kind = ?"); values.push(options.kind); }
+        if (options.folderId) { clauses.push("folder_id = ?"); values.push(options.folderId); }
+        if (options.dramaId) { clauses.push("drama_id = ?"); values.push(options.dramaId); }
         if (options.keyword?.trim()) {
             clauses.push("(instr(lower(title || ' ' || COALESCE(json_extract(data_json, '$.description'), '') || ' ' || COALESCE(json_extract(data_json, '$.content'), '') || ' ' || COALESCE(json_extract(data_json, '$.data.description'), '') || ' ' || COALESCE(json_extract(data_json, '$.data.content'), '')), lower(?)) > 0 OR EXISTS (SELECT 1 FROM canvas_nodes n WHERE n.project_id=json_extract(assets.metadata_json, '$.sharedAssetSource.sourceProjectId') AND n.node_id=json_extract(assets.metadata_json, '$.sharedAssetSource.sourceNodeId') AND instr(lower(COALESCE(json_extract(n.node_json, '$.metadata.characterDescription'), json_extract(n.node_json, '$.metadata.sceneDescription'), json_extract(n.node_json, '$.metadata.content'), '')), lower(?)) > 0))");
             values.push(options.keyword.trim(), options.keyword.trim());
@@ -886,7 +981,7 @@ export class BackendDatabase {
         const pageSize = Math.max(1, Math.floor(options.pageSize || 20));
         const offset = (page - 1) * pageSize;
         const allRows = this.db.prepare(`SELECT id, kind, title, metadata_json, tags_json, folder_id, drama_id, updated_at, created_at, length(COALESCE(json_extract(data_json, '$.content'), json_extract(data_json, '$.data.content'), '')) AS content_chars, (cover_url <> '') AS has_cover, COALESCE(json_extract(data_json, '$.storageKey'), json_extract(data_json, '$.assetRef.storageKey'), json_extract(data_json, '$.data.storageKey')) AS storage_key, COALESCE(json_extract(data_json, '$.mimeType'), json_extract(data_json, '$.assetRef.mimeType'), json_extract(data_json, '$.data.mimeType')) AS mime_type FROM assets ${where} ORDER BY updated_at DESC, id ASC`).all(...values) as Array<Record<string, unknown>>;
-        const canonicalIds = canonicalSharedAssetIds(this, allRows.map(row => ({ id: String(row.id), createdAt: String(row.created_at || ""), metadata: JSON.parse(String(row.metadata_json || "{}")) })));
+        const canonicalIds = canonicalSharedAssetIds(this, allRows.map(row => ({ id: String(row.id), kind: String(row.kind), createdAt: String(row.created_at || ""), metadata: JSON.parse(String(row.metadata_json || "{}")) })));
         const visibleRows = allRows.filter(row => canonicalIds.has(String(row.id)));
         const total = visibleRows.length;
         const rows = visibleRows.slice(offset, offset + pageSize);
@@ -1015,7 +1110,15 @@ export class BackendDatabase {
             if (!current) throw new Error(`画布不存在: ${id}`);
             if (context?.referenceSourceBefore) {
                 const before = context.referenceSourceBefore;
-                current = { ...current, nodes: (current.nodes as AssetNode[]).map(node => node.metadata?.sharedAssetReference?.sourceProjectId === before.sourceProjectId && node.metadata.sharedAssetReference.sourceNodeId === before.sourceNodeId ? resolveSharedAssetNode(node, before.node) : node) };
+                current = { ...current, nodes: (current.nodes as AssetNode[]).map(node => {
+                    const ref=node.metadata?.sharedAssetReference;
+                    if(!ref || ref.sourceProjectId!==before.sourceProjectId) return node;
+                    if(!isSharedKind(node.type))return ref.sourceNodeId===before.sourceNodeId?resolveSharedAssetNode(node,before.node):node;
+                    const proof=resolveExactSharedIdentity(this,{consumerOwner:{kind:"canvas",id:ref.sourceProjectId},kind:node.type,
+                        dramaId:ref.dramaId,assetId:ref.assetId,sourceProjectId:ref.sourceProjectId,sourceNodeId:ref.sourceNodeId});
+                    return proof.status==="resolved" && proof.canonical.sourceNodeId===before.sourceNodeId
+                        ? resolveSharedAssetNode(node,before.node) : node;
+                }) };
             }
             const currentRevision = Number(current.revision || 0);
             // Check only explicitly frozen plans, and only after a matching receipt
@@ -1062,8 +1165,6 @@ export class BackendDatabase {
             const project = current as CanvasProject;
             const assetBefore = structuredClone(current);
             const sourceAssetsBefore = this.listSharedAssetRecordsForProject(id);
-            const editorialCheck = operations.some(operation => ["connect_nodes", "disconnect_nodes", "delete_connections", "delete_node", "update_h3_segment", "replace_h3_segments"].includes(operation.type) || operation.type === "update_node" && (operation.metadata || operation.metadataDelete));
-            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? assetBefore : null;
             const formalImageNodes = !context?.runtimeWrite ? (project.nodes as Record<string, any>[] || []).filter(node => node.metadata?.productionImageInput) : [];
             const formalSourceIds = new Set(formalImageNodes.map(node => node.metadata.productionImageInput.sourceNodeId));
             const imageInputBaseline = formalImageNodes.length ? structuredClone({
@@ -1206,7 +1307,7 @@ export class BackendDatabase {
                 else if (isText) operations[index] = this.applyCanvasTextOperation(id, project, operation);
                 if (!context?.runtimeWrite && operation.type !== "restore_h3_output") prepareClientCanvasOperation(project, operations[index]);
                 const derivedOperations: CanvasOperation[] = [];
-                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate });
+                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate, protectedPictureBindingIds: context?.protectedPictureBindingIds, archivedBoundaryEdit: context?.runtimeWrite === true && context.archivedBoundaryEdit === true, trackDraftReferenceEdits: !context?.runtimeWrite && operation.type !== "restore_h3_output" });
                 committedOperations.push(operations[index], ...derivedOperations);
                 committedOperations.push(...captureAssetEdits(this, project, operations[index], { ...context, operationId, deferredCommits: dependentCommits }, previousNodeSnapshot));
                 if (!isText) {
@@ -1242,6 +1343,9 @@ export class BackendDatabase {
                     committedOperations.push(operation);
                 }
             }
+            // Collaborative text writes and accepted suggestions have now been lowered to real field edits.
+            const editorialCheck = operations.some(operation => ["connect_nodes", "disconnect_nodes", "delete_connections", "delete_node", "update_h3_segment", "replace_h3_segments"].includes(operation.type) || operation.type === "update_node" && (operation.metadata || operation.metadataDelete));
+            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? assetBefore : null;
             if (editorialBefore) {
                 const defaults = this.canvasEditorDefaults(id);
                 const oldNodes = new Map((editorialBefore.nodes as any[]).map(node => [node.id, node]));
@@ -1251,7 +1355,7 @@ export class BackendDatabase {
                     if (!old) continue;
                     for (const segment of node.metadata?.segments || []) {
                         const previous = old.metadata?.segments?.find((previous: any) => previous.id === segment.id);
-                        if (!previous?.resultStorageKey) continue;
+                        if (!previous?.resultStorageKey && !previous?.result) continue;
                         try { if (inputHash(effectiveTargetInput(editorialBefore, node.id, segment.id, defaults)) !== inputHash(effectiveTargetInput(project as CanvasProject, node.id, segment.id, defaults))) stale.push({ type: "update_h3_segment", nodeId: node.id, segmentId: segment.id, patch: { inputOutdated: true } }); }
                         catch { stale.push({ type: "update_h3_segment", nodeId: node.id, segmentId: segment.id, patch: { inputOutdated: true } }); }
                     }
@@ -1278,22 +1382,50 @@ export class BackendDatabase {
                     committedOperations.push(operation); operationResults.push(...result);
                 }
             }
-            for (const operation of syncH3SceneImageReferences(assetBefore, project)) {
+            for (const operation of syncH3SceneImageReferences(assetBefore, project, new Set(context?.protectedPictureBindingIds || []))) {
                 const result = applyCanvasProjectOperations(project, [operation]);
                 committedOperations.push(operation);
                 operationResults.push(...result);
             }
-            if (!context?.runtimeWrite) this.syncCommittedClipPrompts(id, assetBefore, project, committedOperations);
+            if (!context?.runtimeWrite) {
+                const episode = this.getDramaEpisodeByCanvasId(id);
+                if (episode && editorialCheck) {
+                    const owner = { kind: "episode" as const, id: episode.id };
+                    const previousTargets = segmentExecutionTargets(assetBefore.nodes, owner);
+                    const currentTargets = segmentExecutionTargets(project.nodes, owner);
+                    const promptInputFields = ["referenceBindings", "referenceOrder", "referenceOverrides", "h3CharacterGroups", "storyboardShots", "storyboardDurations", "tailFrameContinuation", "motionContextEnabled", "videoContinuation", "taskMode"];
+                    const inputFields = (clip: Record<string, unknown>) => inputHash(Object.fromEntries(promptInputFields.map(key => [key, clip[key] ?? null])));
+                    for (const [targetId, previous] of previousTargets) {
+                        const next = currentTargets.get(targetId);
+                        const acceptedWrite = committedOperations.some(op => op.type === "update_h3_segment" && op.nodeId === next?.nodeId
+                            && op.segmentId === next?.segmentId && op.promptWriteTaskId !== undefined);
+                        if (acceptedWrite) continue;
+                        if (!next || next.nodeId !== previous.nodeId || next.segmentId !== previous.segmentId || inputFields(next.clip) !== inputFields(previous.clip)) {
+                            const state = this.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(episode.id,targetId);
+                            if (state?.prompt_status === "running" || state?.prompt_status === "queued" || !next) markSegmentInputChanged(this.db, episode.id, targetId);
+                            else if (state) {
+                                // The saved prompt remains available and can be reviewed against
+                                // the newly selected references. Retire old approvals, not the body.
+                                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_revision=prompt_revision+1,updated_at=? WHERE episode_id=? AND segment_id=?")
+                                    .run(new Date().toISOString(),episode.id,targetId);
+                            }
+                        }
+                    }
+                }
+                this.syncCommittedClipPrompts(id, assetBefore, project, committedOperations);
+            }
             const revision = currentRevision + 1;
             project.revision = revision;
             project.updatedAt = new Date().toISOString();
             if (!previousRows) throw new Error(`画布不存在: ${id}`);
             writeStoredProjectDelta(this.db, previousRows, stripProjectAssets(project));
             this.invalidateProjectReadCache(id);
-            // 嵌套调用（已有外层活动事务）时，派生同步需随外层一起提交，保留原路径；
-            // 非嵌套（普通提交）时改在 COMMIT 后的独立短事务执行，见下方派生同步块。
+            syncSharedCanvasAssetRecords(this, id, project as CanvasProject, assetBefore);
+            context?.persistSharedMediaVersion?.(revision);
+            // Nested explicit writes retain all-or-nothing propagation. For ordinary edits only the
+            // directory identity and recoverable work item share the authoritative transaction.
+            const projectionEvents = context?.withinTransaction ? [] : enqueueSharedProjections(this, assetBefore, project as CanvasProject, context?.originatingProjectId);
             if (context?.withinTransaction) {
-                syncSharedCanvasAssetRecords(this, id, project as CanvasProject);
                 productionUpdates.push(...propagateAssetChanges(this, id, assetBefore, project, dependentCommits, context?.originatingProjectId));
             }
             const source = context?.source || { clientId: "system:backend", kind: "system", label: "后台" };
@@ -1321,22 +1453,21 @@ export class BackendDatabase {
                 this.completeMcpCommand(operationId, revision, committedOperations);
             }
             this.db.exec(commitSql);
-            // 主画布写已提交。资产目录登记与共享资产消费者投影是最终一致的派生索引，
-            // 放到 COMMIT 后的独立短事务里执行，不再占用主画布的写锁（SQLite 单写者串行），
-            // 从而缩短同一项目内不同节点并发提交的相互等待。失败仅影响派生索引，下次改动会重触发。
-            // JSON 压缩也在写锁外完成（decodeStoredJson 兼容明文、gzip 与 Brotli）。
+            // Bounded fast path keeps ordinary small edits visible immediately. The serving worker
+            // independently recovers an interrupted claim or larger fan-out, without another edit.
             if (!context?.withinTransaction) {
                 try {
+                    if (projectionEvents.length) {
+                        const projected = drainSharedProjections(this, projectionEvents);
+                        productionUpdates.push(...projected.updates);
+                        dependentCommits.push(...projected.commits);
+                        derivedSyncError = projected.error;
+                    }
                     const encodedOperations = encodeStoredJsonText(operationsJson);
                     const encodedResults = encodeStoredJsonText(resultsJson);
-                    this.db.exec("BEGIN IMMEDIATE");
-                    syncSharedCanvasAssetRecords(this, id, project as CanvasProject);
-                    productionUpdates.push(...propagateAssetChanges(this, id, assetBefore, project, dependentCommits, context?.originatingProjectId));
                     this.db.prepare("UPDATE canvas_operation_batches SET operations_json = ?, results_json = ? WHERE operation_id = ?")
                         .run(encodedOperations, encodedResults, operationId);
-                    this.db.exec("COMMIT");
                 } catch (error) {
-                    if (this.db.isTransaction) this.db.exec("ROLLBACK");
                     derivedSyncError = error instanceof Error ? error.message : String(error);
                     console.error("画布主写已提交，但派生同步/历史压缩失败", error);
                 }
@@ -1373,7 +1504,7 @@ export class BackendDatabase {
             ? this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episode.id)
             : this.db.prepare("SELECT draft_json FROM canvas_productions WHERE project_id=?").get(projectId);
         if (!row?.draft_json) return defaults;
-        const data = JSON.parse(String(row.draft_json));
+        const data = decodeStoredJson<Record<string,any>>(row.draft_json);
         const settings = data.settings || {};
         return { ...defaults, canvasImageModels: Object.fromEntries(Object.entries(data.director?.assets || {}).flatMap(([id, value]) => {
             const asset = value as any;
@@ -1413,30 +1544,75 @@ export class BackendDatabase {
         const segments = Array.isArray(metadata.segments) ? metadata.segments as Array<Record<string, unknown>> : [];
         const index = segments.findIndex((segment) => String(segment.id || "") === binding.segmentId);
         const currentTaskId = index >= 0 ? String(segments[index].runtimeTaskId || "") : "";
-        if (index < 0 || (currentTaskId && currentTaskId !== task.id)) return null;
-        const frozenHash = recordOf(recordOf(task.input).params).canvasControlHash || recordOf(recordOf(task.input).params).canvasInputHash;
+        if (index < 0) return null;
+        const original = task.params?.parentTaskId
+            ? selectionAtStart(this.getTask(String(task.params.parentTaskId)), binding.nodeId, binding.segmentId)
+            : String(task.params?.historySelectionAtStart || "");
+        const historyOnly = manualSelectionWins(segments[index], original);
+        const exactReceipt = (Array.isArray(segments[index].results) ? segments[index].results as Array<Record<string, unknown>> : [])
+            .some(t => t.taskId === task.id && t.generationLogId === binding.generationLogId && t.storageKey === output?.storageKey);
+        if (historyOnly && currentTaskId !== task.id) {
+            // Detached/replaced/replayed task: at most append its exact receipt. Do not
+            // release the newer owner or publish its media as the node's active output.
+            if (exactReceipt || !output || task.status !== "succeeded") return { project, log, operations: [] };
+            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId: binding.nodeId, segmentId: binding.segmentId,
+                expectedFields: { historySelectionId: segments[index].historySelectionId, runtimeTaskId: segments[index].runtimeTaskId },
+                patch: { results: h3ResultHistory(segments[index], { ...output, taskId: task.id, generationLogId: binding.generationLogId, name: `Clip ${index + 1}` }) } }];
+            this.applyCanvasProjectOperations(binding.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "H3 历史结果" } });
+            return { project: this.getCanvasProject(binding.projectId)!, log, operations };
+        }
+        if (currentTaskId && currentTaskId !== task.id) return null;
+        const inputParams = recordOf(recordOf(task.input).params);
+        const frozenHash = inputParams.canvasControlHash || inputParams.canvasInputHash;
+        const ordinaryHash = inputParams.ordinaryH3ControlHash;
         const defaults = this.canvasEditorDefaults(binding.projectId);
         let inputOutdated = false;
-        if (frozenHash) {
-            try { inputOutdated = frozenHash !== inputHash(effectiveTargetInput(project, binding.nodeId, binding.segmentId, defaults)); }
+        if ((frozenHash || ordinaryHash) && !historyOnly) {
+            try {
+                if (ordinaryHash) {
+                    // Match the planner's authoritative derived storyboard, not a
+                    // possibly unmaterialized canvas slot projection. Do not write
+                    // the derived view or accept an incompatible reference order.
+                    let current = project;
+                    const formal = productionDraftForCanvas(this, binding.projectId);
+                    if (formal) {
+                        const source = decodeStoredJson<Record<string, any>>(formal.snapshot);
+                        const ownerNode = (current.nodes as any[]).find(node => node.id === binding.nodeId);
+                        const currentClip = ownerNode?.metadata?.segments?.find((clip: any) => clip.id === binding.segmentId);
+                        if (currentClip?.productionClipProjection?.targetId) {
+                            const tracks = derivedStoryboardTracks(source, [currentClip]);
+                            const split = splitStoryboardTracks([currentClip], tracks);
+                            if (!tracks[binding.segmentId] || split.stale.length) throw new Error("Current storyboard no longer matches the accepted Clip");
+                            const copy = structuredClone(ownerNode);
+                            applyStoryboardTracks({ nodes: [copy] }, split.applicable);
+                            current = { ...project, nodes: (project.nodes as any[]).map((node: any) => node.id === binding.nodeId ? copy : node) };
+                        }
+                    }
+                    inputOutdated = ordinaryHash !== ordinaryH3ControlHash(current, binding.nodeId, binding.segmentId, defaults);
+                } else inputOutdated = frozenHash !== inputHash(effectiveTargetInput(project, binding.nodeId, binding.segmentId, defaults));
+            }
             catch { inputOutdated = true; }
         }
-        const terminalStatus = task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
+        const terminalStatus = historyOnly || task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
         const active = segments.find((segment) => ["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || "")) && String(segment.id || "") !== binding.segmentId);
         const segmentPatch: Record<string, unknown> = {
-            ...(!inputOutdated && completion?.cacheFingerprint !== undefined ? { cacheFingerprint: completion.cacheFingerprint } : {}),
             ...(completion?.firstPassReady !== undefined ? { firstPassReady: completion.firstPassReady } : {}),
-            inputOutdated,
+            // A failed/unselected attempt cannot make the older selected take current.
+            inputOutdated: inputOutdated || segments[index].inputOutdated === true,
             status: terminalStatus,
-            progress: task.progress,
+            progress: historyOnly ? 1 : task.progress,
             runtimeTaskId: "",
             parentTaskId: "",
-            ...(task.error ? { errorDetails: task.error } : {}),
+            ...(historyOnly ? { errorDetails: "", failureLayer: "" } : task.error ? { errorDetails: task.error } : {}),
         };
         if (output) {
-            const select = task.status === "succeeded" && !inputOutdated &&
+            const select = !historyOnly && task.status === "succeeded" && !inputOutdated &&
                 (task.result?.specification as Record<string, unknown> | undefined)?.status !== "mismatch";
             if (select) {
+                segmentPatch.inputOutdated = false;
+                // The child can finish before its parent records the fingerprint.
+                // Never let a newly selected take inherit proof from an older take.
+                segmentPatch.cacheFingerprint = completion?.cacheFingerprint ?? "";
                 segmentPatch.result = output.url;
                 segmentPatch.resultStorageKey = output.storageKey;
                 segmentPatch.generationLogId = binding.generationLogId || "";
@@ -1485,6 +1661,13 @@ export class BackendDatabase {
                 nodeId: binding.nodeId, segmentId: binding.segmentId,
                 generationLogId: binding.generationLogId ? String(binding.generationLogId) : "",
             });
+        }
+        // 成片换件后核对集级成片清单：compose 快照的 manifest 仍指向本段旧 key 时点亮 final_stale，
+        // 避免重跑后的成片继续以「未过期」身份进入审片与交付。核对失败不阻断回写。
+        if (output && segmentPatch.resultStorageKey) {
+            try {
+                this.markFinalStaleOnResultMove(binding.projectId, binding.segmentId, String(segmentPatch.resultStorageKey));
+            } catch { /* 核对属旁路，失败只影响 stale 标记 */ }
         }
         return { project: this.getCanvasProject(binding.projectId)!, log, operations };
     }
@@ -1670,9 +1853,9 @@ export class BackendDatabase {
             if (!project) return null;
             const nodes = Array.isArray(project.nodes) ? structuredClone(project.nodes) as Array<Record<string, any>> : [];
             const source = nodes.find((item) => String(item.id || "") === input.nodeId);
-            if (!source) return null;
+
             // 与 writeBackCanvasImageTask 同口径：目标未持有时按源节点回退，避免源节点残留 loading。
-            const runtimeTaskId = String(recordOf(source.metadata).runtimeTaskId || "");
+            const runtimeTaskId = String(recordOf(source?.metadata).runtimeTaskId || "");
             const sourceNodeId = String(recordOf(task.input).sourceNodeId || "");
             const sourceCarrier = sourceNodeId && sourceNodeId !== input.nodeId
                 ? nodes.find((item) => String(item.id || "") === sourceNodeId)
@@ -1681,6 +1864,12 @@ export class BackendDatabase {
             if (runtimeTaskId !== task.id && !sourceCarriesTask) return null;
             const status = task.status === "cancelled" ? "cancelled" : "error";
             const errorDetails = task.status === "cancelled" ? undefined : error;
+            if (!source || (runtimeTaskId && runtimeTaskId !== task.id)) {
+                const operations = imageSourceStatus(project, input.nodeId, sourceNodeId, task.id, status);
+                if (!operations.length) return null;
+                const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, {runtimeWrite: true, source: {clientId: `task:${task.id}`, kind: "task", label: "图片旧任务解绑"}});
+                return {project: result.project, operations: result.operations};
+            }
             const failedIds = Array.isArray(task.input.imageIds) ? task.input.imageIds.map(String).filter(Boolean) : [];
             const dropPatch = dropImageSlots(project, input.nodeId, failedIds);
             const metadataPatch = { status, runtimeTaskId: undefined, errorDetails, ...dropPatch };
@@ -1697,8 +1886,11 @@ export class BackendDatabase {
             if (!project) return null;
             const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, any>> : [];
             const node = nodes.find((item) => String(item.id || "") === input.nodeId);
-            if (!node || String(recordOf(node.metadata).runtimeTaskId || "") !== task.id) return null;
+            if (!node) return null;
             const metadata = recordOf(node.metadata);
+            const ownCancelledSlot = !metadata.runtimeTaskId && metadata.status === "cancelled"
+                && metadata.recoverableVideoTaskId === task.id && task.result?.recoveredCancelledVideo === true;
+            if (metadata.runtimeTaskId !== task.id && !ownCancelledSlot) return null;
             const initialSize = recordOf(task.params.videoTargetSize);
             const naturalWidth = Number(media.width || 0);
             const naturalHeight = Number(media.height || 0);
@@ -1711,7 +1903,7 @@ export class BackendDatabase {
                 bytes: media.bytes, naturalWidth: media.width, naturalHeight: media.height, durationMs: media.durationMs,
                 prompt: input.prompt, model: input.model,
             };
-            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, patch: size, metadata: patch, metadataDelete: ["runtimeTaskId", "errorDetails"] }];
+            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, patch: size, metadata: patch, metadataDelete: ["runtimeTaskId", "recoverableVideoTaskId", "errorDetails"] }];
             operations.push(...canvasMediaSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, "success"));
             const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
                 { runtimeWrite: true, operationId: `video-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
@@ -1724,11 +1916,16 @@ export class BackendDatabase {
             const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item) => String((item as Record<string, unknown>).id || "") === input.nodeId) as Record<string, any> | undefined;
             if (!node || String(recordOf(node.metadata).runtimeTaskId || "") !== task.id) return null;
             const status = task.status === "cancelled" ? "cancelled" : "error";
-            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: { status, errorDetails: status === "error" ? error : undefined },
-                metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }];
+            const held = task.result?.engineSubmissionPending === true;
+            const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: {
+                    status, errorDetails: status === "error" ? error : undefined,
+                    ...(status === "cancelled" && held ? { recoverableVideoTaskId: task.id } : {}),
+                },
+                metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails", ...(held ? [] : ["recoverableVideoTaskId"])]
+                    : held ? [] : ["runtimeTaskId", "recoverableVideoTaskId"] }];
             operations.push(...canvasMediaSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, status));
             const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
-                { runtimeWrite: true, operationId: `video-task-failed:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
+                { runtimeWrite: true, operationId: `video-task-${status === "cancelled" ? "cancelled" : held ? "held" : "failed"}:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "视频生成任务" } });
             return { project: result.project, operations: result.operations };
     }
 
@@ -1748,10 +1945,10 @@ export class BackendDatabase {
         const project = this.getCanvasProject(input.projectId);
         if (!project) return null;
         const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item) => String((item as Record<string, unknown>).id || "") === input.nodeId) as Record<string, any> | undefined;
-        if (!node || String(recordOf(node.metadata).runtimeTaskId || "") !== task.id) return null;
         const status = task.status === "cancelled" ? "cancelled" : "error";
-        const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: { status, errorDetails: status === "error" ? error : undefined }, metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }];
+        const operations: CanvasOperation[] = node && recordOf(node.metadata).runtimeTaskId === task.id ? [{ type: "update_node", id: input.nodeId, metadata: { status, errorDetails: status === "error" ? error : undefined }, metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }] : [];
         operations.push(...canvasMediaSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, status));
+        if (!operations.length) return null;
         const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, operationId: `audio-task-failed:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "音频生成任务" } });
         return { project: result.project, operations: result.operations };
     }
@@ -1866,12 +2063,12 @@ export class BackendDatabase {
      * 首次切章写入 source_chapters 并给出持久 ID；指纹未变时直接复用，不再重跑切章。
      * 稳定 ID 按 (drama_id, chapter_index) 落库，正文变了也保留同一 ID（只更新 hash/title）。
      */
-    syncSourceChapters(dramaId: string, sourceScript: string, split: { excluded: readonly number[]; maxChars: number }, episodeMode = "chapter"): { chapters: SourceChapter[]; fingerprint: string; reused: boolean } {
+    syncSourceChapters(dramaId: string, sourceScript: string, split: { excluded: readonly number[]; maxChars: number }, episodeMode = "chapter", sourceFormat?: "novel" | "script" | "storyboard"): { chapters: SourceChapter[]; fingerprint: string; reused: boolean } {
         const excluded = new Set((split.excluded || []).map(Number));
         const maxChars = Number(split.maxChars) || 3000;
         const fingerprint = crypto.createHash("sha256")
             .update("source-chapters-v1").update("\0").update(String(sourceScript || "")).update("\0")
-            .update(JSON.stringify({ maxChars, excluded: [...excluded].sort((left, right) => left - right) })).digest("hex");
+            .update(JSON.stringify({ maxChars, excluded: [...excluded].sort((left, right) => left - right), sourceFormat })).digest("hex");
         const now = new Date().toISOString();
         this.db.exec("BEGIN IMMEDIATE");
         try {
@@ -1891,10 +2088,10 @@ export class BackendDatabase {
                 const bodyHash = crypto.createHash("sha256").update(chapter.body).digest("hex");
                 const prior = this.db.prepare("SELECT id FROM source_chapters WHERE drama_id=? AND chapter_index=?").get(dramaId, chapter.index) as { id: string } | undefined;
                 if (prior) {
-                    this.db.prepare("UPDATE source_chapters SET title=?, body=?, body_hash=?, chars=?, revision=revision+1, updated_at=? WHERE id=?").run(chapter.title, chapter.body, bodyHash, chapter.body.length, now, prior.id);
+                    this.db.prepare("UPDATE source_chapters SET title=?, body=?, body_hash=?, chars=?, source_format=COALESCE(?, source_format), revision=revision+1, updated_at=? WHERE id=?").run(chapter.title, chapter.body, bodyHash, chapter.body.length, sourceFormat ?? null, now, prior.id);
                 } else {
-                    this.db.prepare("INSERT INTO source_chapters (id, drama_id, chapter_index, title, body, body_hash, chars, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
-                        .run(crypto.randomUUID(), dramaId, chapter.index, chapter.title, chapter.body, bodyHash, chapter.body.length, now, now);
+                    this.db.prepare("INSERT INTO source_chapters (id, drama_id, chapter_index, title, body, body_hash, chars, source_format, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+                        .run(crypto.randomUUID(), dramaId, chapter.index, chapter.title, chapter.body, bodyHash, chapter.body.length, sourceFormat ?? "", now, now);
                 }
             }
             if (state) {
@@ -2125,7 +2322,7 @@ export class BackendDatabase {
     // upsertDramaEpisode 接受传入的 episode 对象，若 id 未填则随机生成；
     // 同 (drama_id, episode_number) 已存在时按 id 替换（保留原 id）。
 
-    upsertDramaEpisode(input: { id?: string; dramaId: string; episodeNumber: number; title: string; synopsis: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; canvasId?: string | null }): DramaEpisode {
+    upsertDramaEpisode(input: { id?: string; dramaId: string; episodeNumber: number; title: string; synopsis: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; chapterIds?: readonly string[]; canvasId?: string | null }): DramaEpisode {
         const now = new Date().toISOString();
         const id = input.id || `episode-${input.dramaId}-${input.episodeNumber}-${Math.random().toString(36).slice(2, 8)}`;
         const existing = this.getDramaEpisodeByNumber(input.dramaId, input.episodeNumber);
@@ -2142,8 +2339,8 @@ export class BackendDatabase {
             return this.getDramaEpisode(existing.id)!;
         }
         this.db.prepare(
-            "INSERT INTO drama_episodes (id, drama_id, episode_number, title, synopsis, full_plot, source_format, source_text, canvas_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ).run(id, input.dramaId, input.episodeNumber, input.title, input.synopsis, fullPlot, sourceFormat, sourceText, canvasId, createdAt, now);
+            "INSERT INTO drama_episodes (id, drama_id, episode_number, title, synopsis, full_plot, source_format, source_text, chapter_ids_json, canvas_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).run(id, input.dramaId, input.episodeNumber, input.title, input.synopsis, fullPlot, sourceFormat, sourceText, JSON.stringify(input.chapterIds ?? []), canvasId, createdAt, now);
         return this.getDramaEpisode(id)!;
     }
 
@@ -2173,34 +2370,82 @@ export class BackendDatabase {
      * 分集六段进度的证据计数：制作稿镜/段/关键帧/资产绑定、画布逐段成片、整集成片。
      * 游标（listEpisodeProductionStages）缺失时由 stage-contract 用它派生阶段，界面不再各自猜。
      */
-    listEpisodeProductionSignals(episodeIds: readonly string[]): Record<string, EpisodeProductionSignals> {
+    listEpisodeProductionSignals(episodeIds: readonly string[], verifySelectedOutputs?: (canvasId: string) =>
+        readonly { nodeId: string; segmentId: string; state: import("./canvas/h3-run-planner.js").H3SelectedOutputState }[]
+    ): Record<string, EpisodeProductionSignals> {
         const ids = episodeIds.filter(Boolean);
         if (!ids.length) return {};
         const placeholders = ids.map(() => "?").join(",");
         const episodes = this.db.prepare(`SELECT id, canvas_id, final_resource FROM drama_episodes WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: string; canvas_id?: string | null; final_resource?: string | null }>;
         const canvasIds = episodes.map((episode) => String(episode.canvas_id || "")).filter(Boolean);
         const clipRows = canvasIds.length
-            ? this.db.prepare(`SELECT n.project_id AS canvasId, COUNT(*) AS clips FROM canvas_nodes n, json_each(n.node_json, '$.metadata.segments') s WHERE n.project_id IN (SELECT value FROM json_each(?)) AND (json_extract(s.value, '$.resultStorageKey') IS NOT NULL OR json_type(s.value, '$.result') IS NOT NULL) GROUP BY n.project_id`).all(JSON.stringify(canvasIds)) as Array<{ canvasId: string; clips: number }>
+            ? this.db.prepare(`SELECT n.project_id AS canvasId, n.node_id AS nodeId, json_extract(s.value, '$.id') AS segmentId,
+                COALESCE(NULLIF(json_extract(s.value, '$.productionClipProjection.targetId'), ''), json_extract(s.value, '$.id')) AS targetId,
+                json_extract(s.value, '$.productionClipProjection.targetId') AS projectedId,
+                json_extract(n.node_json, '$.metadata.productionOwnerKind') AS ownerKind,
+                json_extract(n.node_json, '$.metadata.productionOwnerId') AS ownerId,
+                CASE WHEN trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) <> '' AND trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) NOT LIKE 'DRAFT — prompt assembly failed%' AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasPrompt,
+                CASE WHEN m.storage_key IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM json_each(s.value, '$.results') r JOIN media_files old
+                    ON old.storage_key = (CASE WHEN r.type = 'object' THEN r.value ->> 'storageKey' END) AND old.mime_type LIKE 'video/%'
+                ) THEN 1 ELSE 0 END AS hasArchivedVideo
+                FROM canvas_nodes n JOIN json_each(n.node_json, '$.metadata.segments') s
+                LEFT JOIN media_files m ON m.storage_key = json_extract(s.value, '$.resultStorageKey') AND m.mime_type LIKE 'video/%'
+                WHERE n.project_id IN (SELECT value FROM json_each(?))
+                    AND instr(COALESCE(json_extract(n.node_json, '$.type'), ''), 'minimax') > 0
+                    AND COALESCE(json_extract(n.node_json, '$.metadata.productionArchiveLabel'), '') = ''`).all(JSON.stringify(canvasIds)) as Array<{
+                        canvasId: string; nodeId: string; segmentId: string; targetId: string; projectedId?: string; ownerKind?: string; ownerId?: string; hasPrompt: number; hasArchivedVideo: number;
+                    }>
             : [];
-        const clipsByCanvas = new Map(clipRows.map((row) => [String(row.canvasId), Number(row.clips) || 0]));
+        const clipsByCanvas = new Map<string, typeof clipRows>();
+        for (const row of clipRows) {
+            const rows = clipsByCanvas.get(row.canvasId);
+            if (rows) rows.push(row);
+            else clipsByCanvas.set(row.canvasId, [row]);
+        }
         const draftRows = this.db.prepare(`SELECT episode_id, draft_json FROM episode_productions WHERE episode_id IN (${placeholders})`).all(...ids) as Array<{ episode_id: string; draft_json?: string | null }>;
         const out: Record<string, EpisodeProductionSignals> = {};
+        const draftByEpisode = new Map(draftRows.map(row => [row.episode_id, row]));
+        const countArchivedAssets = this.db.prepare("SELECT count(*) AS total FROM json_each(?) a WHERE EXISTS (SELECT 1 FROM media_files m WHERE m.storage_key = a.value)");
         for (const episode of episodes) {
-            const draftRow = draftRows.find((row) => row.episode_id === episode.id);
+            const draftRow = draftByEpisode.get(episode.id);
             let draft: Record<string, any> = {};
             try { draft = draftRow?.draft_json ? JSON.parse(String(draftRow.draft_json)) : {}; } catch { draft = {}; }
             const source = (draft?.director?.source || {}) as Record<string, any>;
             const segments = Array.isArray(source.segments) ? source.segments : [];
-            const assetPlan = Array.isArray(source.asset_plan) ? source.asset_plan : [];
-            const bindings = Array.isArray(source.subject_registry)
-                ? source.subject_registry.reduce((total: number, subject: Record<string, any>) => total + (Array.isArray(subject?.pictureBindings) ? subject.pictureBindings.length : 0), 0)
-                : 0;
+            const currentIds = new Set(segments.map((segment: Record<string, unknown>) => String(segment.id || "")).filter(Boolean));
+            const canvasId = String(episode.canvas_id || "");
+            const owned = (clipsByCanvas.get(canvasId) || []).filter(clip => (!clip.ownerKind || clip.ownerKind === "episode")
+                && (!clip.ownerId || clip.ownerId === episode.id));
+            const clips = owned.filter(clip => currentIds.has(clip.targetId));
+            const key = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
+            const addresses = new Map<string, number>(), claims = new Map<string, number>();
+            for (const clip of owned) {
+                const address = key(clip.nodeId, clip.segmentId);
+                addresses.set(address, (addresses.get(address) || 0) + 1);
+                if (clip.projectedId) claims.set(clip.projectedId, (claims.get(clip.projectedId) || 0) + 1);
+            }
+            // An archive can survive an edit; only one unambiguous formal carrier can deliver that target.
+            const live = clips.filter(clip => clip.projectedId && claims.get(clip.projectedId) === 1 && addresses.get(key(clip.nodeId, clip.segmentId)) === 1);
+            const count = (rows: typeof clips, field: "hasPrompt" | "hasArchivedVideo") =>
+                new Set(rows.filter(clip => clip[field]).map(clip => clip.targetId)).size;
+            const selectedOutputs = new Map(clips.some(clip => clip.hasArchivedVideo) && verifySelectedOutputs
+                ? verifySelectedOutputs(canvasId).map(row => [key(row.nodeId, row.segmentId), row.state] as const) : []);
+            const currentVideoIds = new Set(live.filter(clip => selectedOutputs.get(key(clip.nodeId, clip.segmentId)) === "current").map(clip => clip.targetId));
+            const reviewVideoIds = new Set(live.filter(clip => !currentVideoIds.has(clip.targetId) &&
+                selectedOutputs.get(key(clip.nodeId, clip.segmentId)) === "unverified").map(clip => clip.targetId));
+            const assetKeys = Object.values(draft?.director?.assets || {}).flatMap((asset: any) => typeof asset?.storageKey === "string" && asset.storageKey ? [asset.storageKey] : []);
+            const archivedAssets = assetKeys.length ? Number(countArchivedAssets.get(JSON.stringify(assetKeys))?.total || 0) : 0;
             out[episode.id] = {
                 shots: Array.isArray(source.shots) ? source.shots.length : 0,
                 segments: segments.length,
-                videoClips: clipsByCanvas.get(String(episode.canvas_id || "")) || 0,
+                videoClips: currentVideoIds.size,
+                archivedVideoClips: count(clips, "hasArchivedVideo"),
+                reviewVideoClips: reviewVideoIds.size,
+                promptClips: count(live, "hasPrompt"),
+                keyframesSkipped: draft?.settings?.storyboardImageMode === "skip",
                 keyframes: draft?.keyframes && typeof draft.keyframes === "object" ? Object.keys(draft.keyframes).length : 0,
-                assets: assetPlan.filter((asset: Record<string, any>) => String(asset?.storageKey || asset?.draftStorageKey || "")).length + bindings,
+                assets: archivedAssets,
                 hasFinal: Boolean(episode.final_resource || draft?.director?.workflow?.finalResource?.storageKey),
             };
         }
@@ -2412,7 +2657,7 @@ export class BackendDatabase {
     }
 
     /** 成片真列为空的老数据回退到制作稿 JSON（不迁移、不写回，避免双真值）。 */
-    private finalFromProduction(episodeId: string): { resource: string; stale: boolean; srt: string } {
+    finalFromProduction(episodeId: string): { resource: string; stale: boolean; srt: string } {
         try {
             const production = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json?: string } | undefined;
             const doc = JSON.parse(String(production?.draft_json || "{}")) as { director?: { workflow?: { finalResource?: Record<string, unknown> } } };
@@ -2748,10 +2993,9 @@ export class BackendDatabase {
     }
 
     listAssets(options: { kind?: string; folderId?: string; dramaId?: string } = {}): Asset[] {
-        purgeOrphanedSharedAssets(this);
         const clauses: string[] = [];
         const values: Array<string | null> = [];
-        if (options.kind) { clauses.push("kind = ?"); values.push(options.kind); }
+        if (options.kind && options.kind !== "all") { clauses.push("kind = ?"); values.push(options.kind); }
         if (options.folderId) { clauses.push("folder_id = ?"); values.push(options.folderId); }
         if (options.dramaId) { clauses.push("drama_id = ?"); values.push(options.dramaId); }
         const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -2843,6 +3087,26 @@ export class BackendDatabase {
         ).run(folder.id, folder.name, folder.parentId, folder.createdAt);
     }
 
+    /** Folder removal is a scoped directory edit, never a full asset rewrite. */
+    deleteAssetFolderWithContents(id: string) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const folders = this.listAssetFolders();
+            const removed = new Set(folders.filter(folder => folder.id === id || folder.parentId === id).map(folder => folder.id));
+            const movedAssetIds: string[] = [];
+            let deleted = 0;
+            for (const folder of removed) this.db.prepare("UPDATE asset_folders SET parent_id = NULL WHERE parent_id = ?").run(folder);
+            for (const folder of removed) {
+                const rows = this.db.prepare("SELECT id FROM assets WHERE folder_id = ?").all(folder) as {id:string}[];
+                movedAssetIds.push(...rows.map(row=>row.id));
+                this.db.prepare("UPDATE assets SET folder_id = NULL, updated_at = ? WHERE folder_id = ?").run(new Date().toISOString(),folder);
+                deleted += this.deleteAssetFolder(folder);
+            }
+            this.db.exec("COMMIT");
+            return {deleted, movedAssetIds, folders:this.listAssetFolders()};
+        } catch (error) {this.db.exec("ROLLBACK");throw error;}
+    }
+
     deleteAssetFolder(id: string): number {
         return Number(this.db.prepare("DELETE FROM asset_folders WHERE id = ?").run(id).changes);
     }
@@ -2903,6 +3167,160 @@ export class BackendDatabase {
         ).run(taskId, kind, terminalStatus, createdAt, terminalAt, new Date().toISOString(), policyVersion);
     }
 
+    /** New folder attempt reservation precedes the portable history write.
+     * Only a matching row in the original database can establish non-admission. */
+    folderAdmission(taskId: string) {
+        const row = this.db.prepare("SELECT scope,attempt_id,input_hash,state,closed_at FROM folder_execution_admissions WHERE task_id=?").get(taskId);
+        return row ? {scope:String(row.scope),attemptId:String(row.attempt_id),inputHash:String(row.input_hash),
+            state:String(row.state) as "reserved"|"admitted"|"closed",closedAt:row.closed_at?String(row.closed_at):null} : null;
+    }
+
+    reserveFolderAdmission(taskId: string, scope: string, attemptId: string, inputHash: string) {
+        // Atomic INSERT...SELECT, and never reserve a previously admitted/pruned ID.
+        this.db.prepare(`INSERT INTO folder_execution_admissions(task_id,scope,attempt_id,input_hash,state,created_at)
+            SELECT ?,?,?,?,'reserved',?
+            WHERE NOT EXISTS(SELECT 1 FROM tasks WHERE id=?)
+              AND NOT EXISTS(SELECT 1 FROM task_history_tombstones WHERE task_id=?)
+            ON CONFLICT(task_id) DO NOTHING`).run(taskId,scope,attemptId,inputHash,new Date().toISOString(),taskId,taskId);
+        const row=this.folderAdmission(taskId);
+        if(!row||row.scope!==scope||row.attemptId!==attemptId||row.inputHash!==inputHash||row.state!=="reserved")
+            throw Error("Folder task admission is already used, closed or not provable: "+taskId);
+        return row;
+    }
+
+    closeFolderAdmission(taskId: string, scope: string, attemptId: string, inputHash: string) {
+        // The same SQLite writer lock serializes this UPDATE with the task
+        // INSERT trigger. A task ever admitted retains its state after pruning.
+        this.db.prepare(`UPDATE folder_execution_admissions SET state='closed',closed_at=?
+            WHERE task_id=? AND scope=? AND attempt_id=? AND input_hash=? AND state='reserved'
+              AND NOT EXISTS(SELECT 1 FROM tasks WHERE id=?)
+              AND NOT EXISTS(SELECT 1 FROM task_history_tombstones WHERE task_id=?)`)
+            .run(new Date().toISOString(),taskId,scope,attemptId,inputHash,taskId,taskId);
+        const row=this.folderAdmission(taskId);
+        if(row?.state!=="closed"||row.scope!==scope||row.attemptId!==attemptId||row.inputHash!==inputHash)
+            throw Error("Original executor cannot prove non-admission; reconcile the original receipt");
+        return row;
+    }
+
+    /** Background capture is an immutable, original-root local write intent,
+     * independent of runtime task admission and generation. */
+    folderCaptureIntent(taskId:string) {
+        const row=this.db.prepare("SELECT * FROM folder_capture_intents WHERE task_id=?").get(taskId);
+        return row?{taskId:String(row.task_id),root:String(row.root),projectId:String(row.project_id),episodeId:String(row.episode_id),clipId:String(row.clip_id),
+            attemptId:String(row.attempt_id),scope:String(row.scope),inputHash:String(row.input_hash),selectionVersion:row.selection_version?String(row.selection_version):undefined,
+            state:String(row.state) as "pending"|"blocked"|"captured"|"selected"|"selection-skipped"|"terminal",reason:row.reason?String(row.reason):undefined}:null;
+    }
+    reserveFolderCaptureIntent(input:{taskId:string;root:string;projectId:string;episodeId:string;clipId:string;attemptId:string;scope:string;inputHash:string;selectionVersion?:string}) {
+        this.db.prepare(`INSERT INTO folder_capture_intents(task_id,root,project_id,episode_id,clip_id,attempt_id,scope,input_hash,selection_version,state,updated_at)
+            VALUES(?,?,?,?,?,?,?,?,?,'pending',?) ON CONFLICT(task_id) DO NOTHING`).run(input.taskId,input.root,input.projectId,input.episodeId,input.clipId,input.attemptId,input.scope,input.inputHash,input.selectionVersion??null,new Date().toISOString());
+        const row=this.folderCaptureIntent(input.taskId);
+        if(!row||(["taskId","root","projectId","episodeId","clipId","attemptId","scope","inputHash","selectionVersion"] as const).some(key=>row[key]!==input[key]))throw Error("Folder capture intent already has different identity or selection policy");
+        return row;
+    }
+    /** A compact queue projection; filter by exact original scope before joins. */
+    listFolderCaptureIntents(scope:string) {
+        return this.db.prepare(`SELECT c.task_id,c.root,c.project_id,c.episode_id,c.clip_id,c.attempt_id,c.input_hash,c.state,c.reason,
+            a.scope admission_scope,a.attempt_id admission_attempt_id,a.input_hash admission_input_hash,a.state admission_state,a.created_at admission_created_at,
+            t.kind task_kind,t.status task_status,t.model,t.progress,t.error,t.updated_at task_updated_at,h.terminal_status pruned_status
+            FROM folder_capture_intents c
+            LEFT JOIN folder_execution_admissions a ON a.task_id=c.task_id
+            LEFT JOIN tasks t ON t.id=c.task_id LEFT JOIN task_history_tombstones h ON h.task_id=c.task_id
+            WHERE c.scope=? ORDER BY c.updated_at DESC,c.task_id`).all(scope).map(row=>({
+                taskId:String(row.task_id),root:String(row.root),projectId:String(row.project_id),episodeId:String(row.episode_id),clipId:String(row.clip_id),attemptId:String(row.attempt_id),inputHash:String(row.input_hash),
+                state:String(row.state),reason:row.reason?String(row.reason):undefined,admissionScope:row.admission_scope,admissionAttemptId:row.admission_attempt_id,admissionInputHash:row.admission_input_hash,admissionState:row.admission_state,
+                taskKind:row.task_kind,taskStatus:row.task_status?String(row.task_status):undefined,model:row.model?String(row.model):undefined,progress:Number(row.progress??0),error:row.error?String(row.error):undefined,updatedAt:row.task_updated_at?String(row.task_updated_at):undefined,prunedStatus:row.pruned_status,createdAt:row.admission_created_at?String(row.admission_created_at):undefined
+            }));
+    }
+    listPendingFolderBatchReportIds(afterId:string,limit:number) {
+        // 驱动表必须是 folder_capture_intents（小表、游标走 PK）：先取候选窗口，再逐 id
+        // 探 tasks。写成单条 JOIN 时 SQLite 会选 tasks 全表扫（id>'' 覆盖全部行），对每个
+        // task 解压 input_json 后才探测空意图表——每 3 秒白烧数秒主线程，事件循环被占满，
+        // 前端查询全部排队（制作台一直「查询中」）。
+        const candidates = this.db.prepare(`SELECT task_id id, state FROM folder_capture_intents
+            WHERE state<>'pending' AND task_id>? ORDER BY task_id LIMIT ?`).all(afterId,limit) as Array<{id:string;state:string}>;
+        if(!candidates.length)return {ids:[] as string[],cursor:""};
+        const probe = this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
+            JOIN tasks t ON t.id=c.task_id WHERE c.task_id=? AND t.status IN ('succeeded','failed','cancelled')
+            AND json_extract(stored_json_text(t.input_json),'$.folderBatchJournal.binding.id') IS NOT NULL
+            AND (coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedCaptureState'),'')<>?
+                OR coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedTaskStatus'),'')<>t.status)`);
+        const ids:string[]=[];
+        for(const candidate of candidates){
+            const row=probe.get(candidate.id,candidate.state) as {id?:string}|undefined;
+            if(row?.id)ids.push(String(row.id));
+        }
+        return {ids,cursor:candidates.length===limit?candidates.at(-1)!.id:""};
+    }
+    listFolderCapturePending(limit:number) {
+        return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
+            JOIN tasks t ON t.id=c.task_id
+            WHERE (c.state='pending' AND t.status IN ('succeeded','failed','cancelled'))
+                OR (c.state='blocked' AND t.status='succeeded')
+            ORDER BY c.updated_at,c.task_id LIMIT ?`).all(limit).map(row=>String(row.id));
+    }
+    settleFolderCaptureIntent(taskId:string,state:"blocked"|"captured"|"selected"|"selection-skipped"|"terminal",reason?:string) {
+        // A retry cannot change a settled selection decision.
+        this.db.prepare(`UPDATE folder_capture_intents SET state=?,reason=?,updated_at=? WHERE task_id=? AND state IN ('pending','blocked')`)
+            .run(state,reason??null,new Date().toISOString(),taskId);
+    }
+
+    /** Reviewed production intent is durable local scheduling state, not a
+     * second execution queue. Each target's attempt ID is immutable. */
+    createFolderProductionRun(input:{planId:string;root:string;scope:string;projectId:string;plan:unknown;targets:{attemptId:string;state:string;reason?:string}[]}) {
+        this.db.exec("BEGIN IMMEDIATE");
+        try{
+            const existing=this.db.prepare("SELECT plan_json,root,scope,project_id FROM folder_production_runs WHERE plan_id=?").get(input.planId);
+            if(existing){
+                if(existing.plan_json!==JSON.stringify(input.plan)||existing.root!==input.root||existing.scope!==input.scope||existing.project_id!==input.projectId)throw Error("Reviewed production plan identity already used");
+            }else{
+                const active=this.db.prepare("SELECT plan_id FROM folder_production_runs WHERE scope=? AND state IN ('running','paused')").get(input.scope);
+                if(active)throw Error("Original production run remains active or paused");
+                const now=new Date().toISOString();
+                this.db.prepare("INSERT INTO folder_production_runs VALUES(?,?,?,?,?,'running',?,?)").run(input.planId,input.root,input.scope,input.projectId,JSON.stringify(input.plan),now,now);
+                for(let i=0;i<input.targets.length;i++){
+                    const target=input.targets[i];
+                    this.db.prepare("INSERT INTO folder_production_targets(plan_id,ordinal,state,attempt_id,reason) VALUES(?,?,?,?,?)").run(input.planId,i,target.state,target.attemptId,target.reason??null);
+                }
+            }
+            this.db.exec("COMMIT");
+        }catch(error){this.db.exec("ROLLBACK");throw error;}
+    }
+    folderProductionRun(planId:string){
+        const row=this.db.prepare("SELECT * FROM folder_production_runs WHERE plan_id=?").get(planId);
+        if(!row)return null;
+        const targets=this.db.prepare("SELECT * FROM folder_production_targets WHERE plan_id=? ORDER BY ordinal").all(planId).map(r=>({
+            ordinal:Number(r.ordinal),state:String(r.state),attemptId:String(r.attempt_id),taskId:r.task_id?String(r.task_id):undefined,expectedHash:r.expected_hash?String(r.expected_hash):undefined,reason:r.reason?String(r.reason):undefined}));
+        return {planId:String(row.plan_id),root:String(row.root),scope:String(row.scope),projectId:String(row.project_id),state:String(row.state),createdAt:String(row.created_at),plan:JSON.parse(String(row.plan_json)) as unknown,targets};
+    }
+    listFolderProductionRuns(scope?:string){
+        const rows=scope===undefined?this.db.prepare("SELECT plan_id FROM folder_production_runs r WHERE state IN ('running','paused') OR (state='cancelled' AND EXISTS(SELECT 1 FROM folder_production_targets t WHERE t.plan_id=r.plan_id AND t.state NOT IN ('completed','skipped','blocked','failed','cancelled'))) ORDER BY created_at,plan_id").all():
+            this.db.prepare("SELECT plan_id FROM folder_production_runs WHERE scope=? ORDER BY created_at DESC,plan_id").all(scope);
+        return rows.map(r=>String(r.plan_id));
+    }
+    controlFolderProductionRun(planId:string,action:"pause"|"resume"|"cancel"){
+        const state=action==="pause"?"paused":action==="resume"?"running":"cancelled";
+        this.db.exec("BEGIN IMMEDIATE");
+        try{
+            if(action==="resume"){
+                const row=this.db.prepare("SELECT scope,state FROM folder_production_runs WHERE plan_id=?").get(planId);
+                if(row?.state==="paused"&&this.db.prepare("SELECT plan_id FROM folder_production_runs WHERE scope=? AND plan_id<>? AND state IN ('running','paused')").get(String(row.scope),planId))throw Error("Another run is active");
+            }
+            this.db.prepare("UPDATE folder_production_runs SET state=?,updated_at=? WHERE plan_id=? AND state IN ('running','paused')").run(state,new Date().toISOString(),planId);
+            if(action==="cancel")this.db.prepare("UPDATE folder_production_targets SET state='cancelled',reason='Remaining production cancelled' WHERE plan_id=? AND state IN ('pending','waiting-tailframe')").run(planId);
+            this.db.exec("COMMIT");
+        }catch(error){this.db.exec("ROLLBACK");throw error;}
+    }
+    updateFolderProductionTarget(planId:string,ordinal:number,expectedState:string,patch:{state:string;expectedHash?:string;taskId?:string;reason?:string},requireRunning=false){
+        const result=this.db.prepare(`UPDATE folder_production_targets SET state=?,expected_hash=COALESCE(?,expected_hash),task_id=COALESCE(?,task_id),reason=?
+            WHERE plan_id=? AND ordinal=? AND state=? AND (?=0 OR EXISTS(SELECT 1 FROM folder_production_runs WHERE plan_id=? AND state='running'))`)
+            .run(patch.state,patch.expectedHash??null,patch.taskId??null,patch.reason??null,planId,ordinal,expectedState,requireRunning?1:0,planId);
+        return Number(result.changes)===1;
+    }
+    finishFolderProductionRun(planId:string){
+        this.db.prepare(`UPDATE folder_production_runs SET state='finished',updated_at=? WHERE plan_id=? AND state='running'
+            AND NOT EXISTS(SELECT 1 FROM folder_production_targets WHERE plan_id=? AND state NOT IN ('completed','skipped','blocked','failed','cancelled'))`)
+            .run(new Date().toISOString(),planId,planId);
+    }
     // ── tasks ─────────────────────────────────────────────────────────────
 
     createTask(idOrKind: string, inputOrKindOrInput?: string | Record<string, unknown>, paramsOrInput?: Record<string, unknown>, paramsOrParams?: Record<string, unknown>): RuntimeTask {
@@ -2928,6 +3346,8 @@ export class BackendDatabase {
         }
         const now = new Date().toISOString();
         const taskFields = taskSearchFields(kind, input, params);
+        const studioTarget = this.studioPromptTarget(kind, input);
+        if (studioTarget) this.requireStudioPromptTarget(taskFields.projectId, taskFields.segmentId, studioTarget);
         try {
             const fields = taskFields;
             this.db.prepare(
@@ -3031,6 +3451,71 @@ export class BackendDatabase {
             else if (st === "failed" || st === "cancelled" || st === "error") this.db.prepare("UPDATE drama_pipeline_jobs SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?").run(error || "撰写失败", now, now, row.id);
         } catch { /* 作业行表缺失不阻断任务终态写入 */ }
     }
+    private studioPromptTarget(kind: string, input: Record<string, unknown>) {
+        if (kind !== "canvas-text" && !(kind === "canvas-browser-script" && input.mode === "text")) return;
+        const marker = recordOf(input.params).studioPromptTarget;
+        if (marker === undefined) return;
+        const { nodeId, clipId, sourceHash } = recordOf(marker);
+        if (input.nodeId || typeof nodeId !== "string" || !nodeId || typeof clipId !== "string" || !clipId || typeof sourceHash !== "string") {
+            throw collaborationError("PROMPT_WRITE_STALE", "提示词撰写缺少有效的 H3 段目标");
+        }
+        return { nodeId, clipId, sourceHash };
+    }
+
+    private requireStudioPromptTarget(projectId: string | null | undefined, segmentId: string | null | undefined,
+        target: { nodeId: string; clipId: string; sourceHash: string }) {
+        const ep = projectId && this.getDramaEpisodeByCanvasId(projectId);
+        const project = ep && this.getCanvasProject(projectId!);
+        const live = project && segmentId && segmentExecutionTargets(project.nodes, { kind: "episode", id: ep!.id }).get(segmentId);
+        if (!live || live.nodeId !== target.nodeId || live.segmentId !== target.clipId) {
+            throw collaborationError("PROMPT_WRITE_STALE", "本段没有唯一可写入的 H3 Clip，请在制作台同步分镜到画布");
+        }
+        const draft = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(ep!.id);
+        const director = recordOf(recordOf(parseJsonObject(draft?.draft_json)).director);
+        const segments = recordOf(director.source).segments;
+        if (String(director.sourceHash || "") !== target.sourceHash ||
+            (Array.isArray(segments) && !segments.some(segment => String(recordOf(segment).id) === segmentId))) {
+            throw collaborationError("PROMPT_WRITE_STALE", "本段制作稿已变化，请刷新制作台");
+        }
+        return { project: project as CanvasProject, source: recordOf(director.source) };
+    }
+
+    /** A Studio provider result is written through ordinary canvas ops. The task
+     * status remains the provider's result; the writeback receipt reports storage. */
+    private finishStudioPrompt(task: RuntimeTask) {
+        const target = this.studioPromptTarget(task.kind, task.input);
+        if (!target) return;
+        let writeback: Record<string, unknown>;
+        try {
+            let prompt = segmentPromptTaskText(task.result);
+            const check = validateH3SixSectionPrompt(prompt);
+            if (!prompt || !check.ok) throw new Error(uncommittedSegmentPromptError(task.result));
+            const { project, source } = this.requireStudioPromptTarget(task.projectId, task.segmentId, target);
+            prompt = renderWriterClipSchedule(source, task.segmentId!, prompt);
+            const operationId = `studio-segment-prompt:${task.id}`;
+            const commit = this.applyCanvasProjectOperations(project.id, undefined, [{
+                type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.clipId,
+                promptWriteTaskId: task.id,
+                patch: { prompt, promptCustom: false, ...(target.sourceHash ? { promptSourceHash: target.sourceHash } : {}) },
+            }], { operationId, source: { clientId: `task:${task.id}`, kind: "system", label: "制作台提示词" } }, "delta");
+            if (!commit.operationResults.some(result => result.updatedSegmentIds?.includes(target.clipId))) {
+                throw new Error("后端没有确认本段提示词已写入");
+            }
+            writeback = { ok: true, operationId: commit.operationId, revision: commit.revision };
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            writeback = { ok: false, error: message };
+            const ep = task.projectId && this.getDramaEpisodeByCanvasId(task.projectId);
+            if (ep && task.segmentId) {
+                const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='failed', prompt_error=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
+                    .run(message, new Date().toISOString(), ep.id, task.segmentId, task.id);
+                if (changed.changes) this.syncSegmentPromptJobRow(task.id, "failed", message);
+            }
+        }
+        this.db.prepare("UPDATE tasks SET result_json=? WHERE id=?")
+            .run(JSON.stringify({ ...task.result, studioPromptWriteback: writeback }), task.id);
+    }
+
     /** Only the current attempt may update prompt/queue state, and a terminal
      * text task is never a durable Clip write. The status change below reports
      * the actual missing output or the pending canvas commit after a reload. */
@@ -3046,6 +3531,10 @@ export class BackendDatabase {
                 .run(next, now, ep.id, task.segmentId, task.id);
             if (changed.changes) this.syncSegmentPromptJobRow(task.id, task.status, null);
         } else if (["succeeded", "failed", "cancelled"].includes(task.status)) {
+            if (task.status === "succeeded" && this.studioPromptTarget(task.kind, task.input)) {
+                this.finishStudioPrompt(task);
+                return;
+            }
             const error = task.status === "succeeded" ? uncommittedSegmentPromptError(task.result) : task.error || "撰写失败";
             const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='failed', prompt_error=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
                 .run(error, now, ep.id, task.segmentId, task.id);
@@ -3083,6 +3572,8 @@ export class BackendDatabase {
                 .get(ep.id, target.targetId) as { task_id: string | null; prompt_status: string; prompt_revision: number } | undefined;
             const text = String(target.clip.prompt || "");
             const check = validateH3SixSectionPrompt(text);
+            const schedule = formalClipScheduleIssue(recordOf(director.source), target.targetId, text);
+            if (schedule) throw collaborationError(schedule.code, schedule.message);
             let receiptTaskId: string | undefined;
             if (taskId !== undefined) {
                 const task = typeof taskId === "string" && taskId === row?.task_id ? this.getTask(taskId) : null;
@@ -3091,6 +3582,11 @@ export class BackendDatabase {
                     || row?.prompt_status === "none" || row?.prompt_status === "stale"
                     || (director.sourceHash && director.sourceHash !== patch.promptSourceHash)) {
                     throw collaborationError("PROMPT_WRITE_STALE", "本段提示词任务或制作稿已更新，请重新读取本段后撰写或保存");
+                }
+                const studio = this.studioPromptTarget(task.kind, task.input);
+                if (studio && (studio.nodeId !== target.nodeId || studio.clipId !== target.segmentId
+                    || studio.sourceHash !== String(director.sourceHash || "") || renderWriterClipSchedule(recordOf(director.source), target.targetId, segmentPromptTaskText(task.result)) !== text)) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "已写出的提示词不再属于当前段或版本，请重新读取本段");
                 }
                 if (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text) {
                     throw collaborationError("PROMPT_WRITE_STALE", "这次撰写任务已经写回；更改现稿请在编辑器中保存");
@@ -3104,12 +3600,31 @@ export class BackendDatabase {
                 // the current task can finish a write without its explicit ID.
                 const task = row?.task_id ? this.getTask(row.task_id) : null;
                 const output = Array.isArray(task?.result?.texts) ? task.result.texts.map(item => recordOf(item).content || "").join("\n") : "";
-                if (task?.status !== "succeeded" || !check.ok || cleanWrittenPrompt(output) !== text
+                // 显式采用编译正文（adoptCompiledPrompts）没有撰写任务：正文是编译器产物，
+                // 清空的 promptSourceHash 是采用的签名；六段校验在下方统一执行。
+                const adoptedCompilation = !task && patch.promptSourceHash === "" && check.ok;
+                if (!adoptedCompilation
+                    && (task?.status !== "succeeded" || !check.ok || cleanWrittenPrompt(output) !== text
                     || row?.prompt_status === "none" || row?.prompt_status === "stale"
-                    || (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text)) {
+                    || (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text))) {
                     throw collaborationError("PROMPT_WRITE_STALE", "无法核对本轮提示词任务，请刷新制作台后重新保存");
                 }
-                receiptTaskId = task.id;
+                receiptTaskId = task?.id;
+            }
+            // Only model-authored task writeback is checked here. Explicit manual
+            // repairs keep their existing authority and old drafts their compatibility.
+            const source = recordOf(director.source);
+            if (receiptTaskId && recordOf(source.prompt_assembly).version === 2) {
+                const segments = Array.isArray(source.segments) ? source.segments.map(recordOf) : [];
+                const segment = segments.find(item => String(item.id) === target.targetId);
+                const ids = Array.isArray(segment?.shot_ids) ? segment.shot_ids.map(String) : [];
+                const allShots = Array.isArray(source.shots) ? source.shots.map(recordOf) : [];
+                const ordered = ids.map(id => allShots.find(shot => String(shot.id) === id));
+                if (ids.length && ordered.every(Boolean)) {
+                    const speech = writerSpeechIssue(text, projectWriterDialogue(source, ordered as Record<string, unknown>[],
+                        Number(source.fps_num || 24) / Number(source.fps_den || 1)));
+                    if (speech) throw collaborationError("CLIP_DIALOGUE_MISMATCH", speech);
+                }
             }
             if (!text.trim()) {
                 this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='none', prompt_error=NULL, task_id=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
@@ -3207,9 +3722,33 @@ export class BackendDatabase {
         return row ? this.taskFromRow(row) : null;
     }
 
+    /** Status polling must not load or decode task input, results or history. */
+    getTaskStatus(id: string): Pick<RuntimeTask, "id" | "status"> | null {
+        return (this.db.prepare("SELECT id, status FROM tasks WHERE id = ?").get(id) as
+            Pick<RuntimeTask, "id" | "status"> | undefined) ?? null;
+    }
+
     getTaskSequence(id: string): number | undefined {
         const row = this.db.prepare("SELECT rowid AS sequence FROM tasks WHERE id = ?").get(id) as { sequence?: number } | undefined;
         return row && Number.isSafeInteger(Number(row.sequence)) ? Number(row.sequence) : undefined;
+    }
+
+    /** Keyset cursor over just the stopped reviews; do not decode prompt/plan/history
+     * or let a permanently unavailable old receipt starve a later one. */
+    listPendingEngineBatchJournalIds(afterId: string, limit: number): string[] {
+        return (this.db.prepare(`SELECT id FROM tasks t WHERE kind='canvas-h3-run'
+            AND status IN ('succeeded','failed','cancelled') AND id>?
+            AND json_extract(stored_json_text(params_json),'$.engineBatchJournalPending')=1 ORDER BY id LIMIT ?`).all(afterId,limit) as Array<{id:string}>).map(row=>row.id);
+    }
+
+    listParkedVideoReviewIds(afterId: string, limit: number): string[] {
+        return (this.db.prepare(`SELECT id FROM tasks t WHERE status IN ('failed','cancelled') AND id>?
+            AND (result_json IS NULL OR json_valid(result_json))
+            AND NOT COALESCE(json_extract(result_json, '$.submissionReviewDisposition') IN ('archived_unverified','released_cancelled'),0)
+            AND ((status='failed' AND kind='canvas-h3-run' AND json_type(result_json, '$.submissionReviewChildTaskId')='text')
+              OR (kind='canvas-video' AND (json_extract(result_json, '$.engineSubmissionPending')=1
+                  OR error LIKE '%ENGINE_VIDEO_STATUS_UNVERIFIED%'
+                  OR (status='cancelled' AND EXISTS (SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.type IN ('engine_video_request','engine_submitted','submission_unknown')))))) ORDER BY id LIMIT ?`).all(afterId, limit) as Array<{ id: string }>).map(row => row.id);
     }
 
     /** 启动恢复只读取最新候选；已结束任务仅限仍被 H3 画布绑定或日志未收口。 */
@@ -3220,6 +3759,13 @@ export class BackendDatabase {
                OR (t.kind = 'canvas-h3-run'
                    AND t.status IN ('succeeded', 'failed', 'cancelled')
                    AND t.id IN (SELECT value FROM json_each(?)))
+               OR (t.kind = 'canvas-video' AND t.status = 'failed'
+                   AND json_valid(t.result_json)
+                   AND json_extract(t.result_json, '$.engineSubmissionPending') = 1
+                   AND COALESCE(CASE
+                       WHEN typeof(t.params_json) = 'blob' THEN json_extract(stored_json_text(t.params_json), '$.canvasBinding.segmentId')
+                       WHEN json_valid(t.params_json) THEN json_extract(t.params_json, '$.canvasBinding.segmentId')
+                   END, '') = '')
                OR (t.kind IN ('comfyui:minimax-h3', 'runninghub:minimax-h3', 'runninghub:workflow')
                    AND t.status IN ('succeeded', 'failed', 'cancelled')
                    AND EXISTS (
@@ -3312,8 +3858,9 @@ export class BackendDatabase {
             : `SELECT id AS task_id FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`;
         const rows = this.db.prepare(`WITH page AS MATERIALIZED (${page})
             SELECT id, kind, status, progress, error, created_at, updated_at, project_id, node_id, segment_id, model, result_json,
-            CASE WHEN typeof(params_json) = 'blob' THEN json_extract(stored_json_text(params_json), '$.parentTaskId')
-                WHEN json_valid(params_json) THEN json_extract(params_json, '$.parentTaskId') END AS parent_task_id,
+            CASE WHEN typeof(params_json) = 'blob' THEN json_extract(stored_json_text(params_json), '$.parentTaskId', '$.waitReason')
+                WHEN json_valid(params_json) THEN json_extract(params_json, '$.parentTaskId', '$.waitReason')
+                ELSE '[null,null]' END AS params_summary_json,
             CASE WHEN typeof(input_json) = 'blob' THEN json_extract(stored_json_text(input_json), '$.projectId', '$.scope')
                 WHEN json_valid(input_json) THEN json_extract(input_json, '$.projectId', '$.scope')
                 ELSE '[null,null]' END AS input_summary_json
@@ -3322,6 +3869,7 @@ export class BackendDatabase {
             .all(...(exact ? [JSON.stringify(exact)] : [...values, limit, offset])) as Array<Record<string, unknown>>;
         return rows.map((row) => {
             const [projectId, scope] = JSON.parse(String(row.input_summary_json)) as unknown[];
+            const [parentTaskId, waitReason] = JSON.parse(String(row.params_summary_json)) as unknown[];
             const inputScope = typeof scope === "string" && scope ? scope : undefined;
             const inputProjectId = typeof projectId === "string" && projectId ? projectId : undefined;
             const result = row.result_json ? parseJsonObject(row.result_json) : null;
@@ -3343,13 +3891,12 @@ export class BackendDatabase {
                 nodeId: String(row.node_id || "") || undefined,
                 segmentId: String(row.segment_id || "") || undefined,
                 model: String(row.model || "") || undefined,
-                parentTaskId: String(row.parent_task_id || "") || undefined,
+                parentTaskId: String(parentTaskId || "") || undefined,
                 executor: kind.startsWith("comfyui:") ? "comfy" : kind,
-                // 只回传路由所需的两个标量，prompt/params 等大字段不入响应体。
-                // RuntimeTask 的 input/params/result 必填：摘要里是空值占位（不是缺失数据），
-                // 完整原文仍从 listTasks / getTask 获取。
+                // Only routing identifiers and the current channel wait, not prompt/params blobs.
+                // An explicitly empty wait clears older channel-wait evidence.
                 input: inputProjectId || inputScope ? { ...(inputProjectId ? { projectId: inputProjectId } : {}), ...(inputScope ? { scope: inputScope } : {}) } : {},
-                params: {},
+                params: typeof waitReason === "string" ? { waitReason } : {},
                 result: texts.length ? { texts } : null,
                 outputs,
                 error: row.error ? String(row.error) : null,

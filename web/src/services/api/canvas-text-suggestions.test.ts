@@ -16,7 +16,9 @@ const { canvasDraftPersistence } = await import("../../lib/canvas/canvas-draft-p
 test("强化已返回但存储读取失败时先保留内存结果，重试原候选且不重复提交", async () => {
     const originalFetch = globalThis.fetch;
     const requests: Array<{ operationId: string; operations: unknown[] }> = [];
-    globalThis.fetch = (async (_input, init) => {
+    const lease = () => Response.json({ lease: { active: true, owned: true, expiresAt: Date.now() + 600_000 } });
+    globalThis.fetch = (async (input, init) => {
+        if (String(input).includes("/draft-sessions/")) return lease();
         if (init?.method === "POST") {
             requests.push(JSON.parse(String(init.body)));
             return Response.json({ revision: 1, operations: [], project: { id: "storage-failure" } });
@@ -47,7 +49,8 @@ test("项目级候选列表可查看已删除目标并用稳定操作忽略", as
     const originalFetch = globalThis.fetch;
     const candidate = { id: "orphan", target: { nodeId: "deleted-node", field: "prompt" }, documentId: "doc", base: "原文", text: "保留的候选", status: "pending", revision: 2 };
     let submitted: Record<string, unknown> | undefined;
-    globalThis.fetch = (async (_input, init) => {
+    globalThis.fetch = (async (input, init) => {
+        if (String(input).includes("/draft-sessions/")) return Response.json({ lease: { active: true, owned: true, expiresAt: Date.now() + 600_000 } });
         if (init?.method === "POST") {
             submitted = JSON.parse(String(init.body));
             return Response.json({ revision: 3, operations: [{ textSuggestion: { ...candidate, status: "dismissed", revision: 3 } }], project: { id: "candidate-manager" } });

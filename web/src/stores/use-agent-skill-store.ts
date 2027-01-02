@@ -5,6 +5,7 @@ import { fetchCodexSkills, type AgentSkillDraft, type AgentSkillSummary } from "
 import { useAgentStore } from "@/stores/use-agent-store";
 
 let loadSequence = 0;
+let reloadOnDemand = false;
 
 type AgentSkillStore = {
     skills: AgentSkillSummary[];
@@ -18,6 +19,7 @@ type AgentSkillStore = {
     loaded: boolean;
     errors: string[];
     loadSkills: (endpoint: string, token: string, forceReload?: boolean) => Promise<void>;
+    invalidate: (forceReload: boolean) => void;
     selectSkill: (skill: AgentSkillSummary | null, prompt?: string) => void;
     clearSelection: (expectedRevision?: number) => void;
     setDraft: (draft: AgentSkillDraft | null) => void;
@@ -40,7 +42,9 @@ export const useAgentSkillStore = create<AgentSkillStore>((set, get) => ({
         const sequence = ++loadSequence;
         set({ loading: true });
         try {
-            const response = await fetchCodexSkills(endpoint, token, forceReload);
+            const refresh = forceReload || reloadOnDemand;
+            reloadOnDemand = false;
+            const response = await fetchCodexSkills(endpoint, token, refresh);
             if (sequence !== loadSequence) return;
             const skills = response.data || [];
             const current = get();
@@ -56,6 +60,11 @@ export const useAgentSkillStore = create<AgentSkillStore>((set, get) => ({
             if (sequence !== loadSequence) return;
             set({ loading: false, loaded: true, errors: [error instanceof Error ? error.message : i18n.t("agent.state.skillReadFailed")] });
         }
+    },
+    invalidate: (forceReload) => {
+        loadSequence++;
+        reloadOnDemand ||= forceReload;
+        set({ loaded: false, loading: false });
     },
     selectSkill: (selectedSkill, prompt) => {
         const current = get();
@@ -88,6 +97,7 @@ export const useAgentSkillStore = create<AgentSkillStore>((set, get) => ({
     setGeneratingSource: (generatingSource) => set({ generatingSource }),
     reset: () => {
         loadSequence += 1;
+        reloadOnDemand = false;
         const current = get();
         clearSelectedSkillPrompt(current);
         set({ skills: [], selectedSkill: null, selectionRevision: current.selectionRevision + 1, connectionRevision: current.connectionRevision + 1, autoPrompt: "", draft: null, generatingSource: null, loading: false, loaded: false, errors: [] });

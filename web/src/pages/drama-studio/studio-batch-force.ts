@@ -24,19 +24,26 @@ export function batchForcePrompt(input: { ok: number; plannedClips: number }): B
     if (!ok || planned > 0) return null;
     return {
         skipped: ok,
-        title: `这 ${ok} 段都已有最新成片，本次没有排队生成`,
-        content: "强制重拍会重新提交这些段的视频生成，并替换当前激活成片（历史结果与生成日志保留）。",
+        title: `这 ${ok} 段的成片参数都一致，本次没有排队生成`,
+        content: "强制重拍会重新生成这些段并消耗额度。新结果成功后才会更新当前成片，历史结果与生成日志保留。",
         okText: "强制重拍",
     };
 }
 
 /** 强制重拍提交回来的收口文案；planned=0 说明这些段没有可执行计划（多为没同步到画布 H3 节点）。 */
-export function forcedBatchResult(input: { plannedClips: number; failures: number }): { tone: "success" | "warning"; text: string } {
+export function forcedBatchResult(input: { plannedClips: number; failures: number; notScheduled?: number }): { tone: "success" | "warning"; text: string } {
     const planned = Math.max(0, Math.trunc(input.plannedClips));
     const failures = Math.max(0, Math.trunc(input.failures));
     if (planned > 0) {
-        return { tone: "success", text: `已提交 ${planned} 段强制重拍${failures ? `（另有 ${failures} 段提交失败）` : ""}` };
+        const notScheduled = Math.max(0, Math.trunc(input.notScheduled ?? 0));
+        const details = [failures ? `${failures} 段提交失败` : "", notScheduled ? `${notScheduled} 段未排入本次生成` : ""].filter(Boolean);
+        return { tone: details.length ? "warning" : "success", text: `已提交 ${planned} 段强制重拍${details.length ? `（${details.join("，")}）` : ""}` };
     }
     if (failures > 0) return { tone: "warning", text: `强制重拍提交失败：${failures} 段未进入执行` };
     return { tone: "warning", text: "强制重拍没有产生可执行计划，请确认这些段已同步到画布 H3 节点" };
+}
+
+/** Explicit re-shoots must neither skip completed clips nor reuse an archived output. */
+export function batchGenerationFlags(force: boolean) {
+    return force ? { skipCompleted: false, forceRegenerate: true } : { skipCompleted: true };
 }

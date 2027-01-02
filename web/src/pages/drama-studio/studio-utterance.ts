@@ -25,9 +25,9 @@ export type SpeakerRegistry = {
     utterancesByStartShot: Map<string, StudioRow[]>;
 };
 
-export function speakerRegistryOf(source: StudioSource): SpeakerRegistry {
+export function speakerRegistryOf(source: StudioSource, subjects = studioRows(source.subject_registry)): SpeakerRegistry {
     const subjectById = new Map<string, StudioRow>();
-    for (const s of studioRows(source.subject_registry)) {
+    for (const s of subjects) {
         const id = studioStr(s.id);
         if (id) subjectById.set(id, s);
     }
@@ -96,6 +96,9 @@ export function utterancesOfShot(
         for (const ref of refs) {
             const uid = studioStr(ref.utteranceId);
             if (!uid || seen.has(uid)) continue;
+            // 拆镜产生的跨切对白按文字切片重复挂在多个镜头上；整句只在句首镜头（textStart 0）展示一次，
+            // 后续镜头的切片引用不再重复整句台词。
+            if (Number(ref.textStart || 0) > 0) continue;
             const u = reg.utteranceById.get(uid);
             if (!u) continue;
             const text = studioStr(u.text).trim();

@@ -376,3 +376,31 @@ test("queue navigation matches a unique production segment inside the requested 
     assert.equal(resolveInboxSegmentFocus(item, { ...episode, segments: [{ id: "s1" }, { id: "s1" }] }), null);
     assert.equal(resolveInboxSegmentFocus(item, { ...episode, segments: [{ id: "s2" }] }), null);
 });
+
+test("outdated decision count accepts exact selected current targets only", async()=> {
+    const {countInboxChangedInputs}=await import("./studio-inbox-failures");
+    const targets=new Set(["a","b","c","d","e"]);
+    assert.equal(countInboxChangedInputs(targets,undefined),undefined);
+    assert.equal(countInboxChangedInputs(targets,[
+        {targetId:"a",storageKey:"video:a",inputOutdated:true},
+        {targetId:"b",storageKey:"video:b",outputState:"outdated"},
+        {targetId:"c",storageKey:"video:c",inputOutdated:true},
+        {targetId:"c",storageKey:"video:c-duplicate",inputOutdated:true},
+        {targetId:"d",storageKey:"",inputOutdated:true},
+        {targetId:"e",storageKey:"video:e",outputState:"unverified"},
+        {targetId:"removed",storageKey:"video:old",inputOutdated:true},
+    ]),2);
+});
+
+test("an unresolved observation is a separate matter from a retryable execution", async()=> {
+    const {inboxSectionOf}=await import("./studio-inbox-failures");
+    const observations=groupInboxFailures([
+        failureItem({id:"observer",kind:"segment_failed",detail:"查询 ComfyUI 任务状态失败",observationOnly:true,jobId:"A",retryBlocked:"原任务待核对"}),
+        failureItem({id:"execute",kind:"segment_failed",detail:"查询 ComfyUI 任务状态失败",jobId:"B"}),
+    ]);
+    assert.equal(observations.length,2);
+    assert.match(observations.find(g=>g.items[0].id==="observer")!.detail,/原任务状态待核对/);
+    assert.equal(inboxSectionOf(observations[0]),"generation");
+    assert.equal(inboxSectionOf({...observations[0],kind:"review",key:"changed:ep"}),"decision");
+    assert.equal(inboxSectionOf({...observations[0],kind:"review",key:"quality:composition:ep"}),"review");
+});

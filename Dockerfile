@@ -28,8 +28,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=production-deps /deploy/backend ./backend
-COPY --from=build /app/scripts/acheng-engine.mjs ./scripts/acheng-engine.mjs
-COPY --from=build /app/scripts/acheng ./scripts/acheng
 # 视频节点的镜头切分检测在 Backend 进程内调用 Python worker，依赖须随镜像声明安装。
 RUN python3 -m pip install --break-system-packages --no-cache-dir \
     -r ./backend/workers/requirements-video-shot-detection.txt
@@ -40,8 +38,7 @@ ENV NODE_ENV=production \
     INFINITE_CANVAS_DATA_DIR=/data/backend \
     INFINITE_CANVAS_AGENT_CONFIG_DIR=/data/agent \
     CODEX_HOME=/data/codex \
-    ACHENG_PYTHON=/usr/bin/python3 \
-    ACHENG_SOURCE=/data/codex/skill-sources/acheng-director
+    CANVAS_PYTHON=/usr/bin/python3
 RUN mkdir -p /data/backend /data/agent /data/codex && chown -R node:node /data
 USER node
 EXPOSE 17370

@@ -40,3 +40,5 @@
 
 - Canvas projects, My Assets, generation records, and structured settings use the local Backend SQLite database as their authority. Media stays in the Backend media directory, while WebDAV is an optional synchronized copy.
 - AI API keys are stored with channel settings in Backend SQLite. The browser loads those settings and still calls the configured OpenAI-compatible endpoints directly.
+
+- [Agent production operations / 正式工程操作索引](agent-operations/index.md) — official CLI paths for scoped inspection, asset editing, audit and recovery.

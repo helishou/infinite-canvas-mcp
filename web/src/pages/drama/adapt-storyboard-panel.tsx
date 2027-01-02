@@ -22,16 +22,11 @@ import {
     type DraftShot,
 } from "@/lib/drama/adapt-storyboard";
 import {
-    applyProductionCompilation,
-    compileProduction,
+    ensureEpisodeCanvas,
     editEpisodeProduction,
     fetchBackendTask,
     fetchEpisodeProduction,
-    fetchProductionCompilation,
-    fetchProductionReadiness,
-    prepareProductionTargets,
     publishEpisodeProduction,
-    request,
     startCanvasGeneration,
     syncEpisodeProductionClips,
     updateBackendDramaEpisode,
@@ -87,7 +82,7 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
     const [rows, setRows] = useState<DraftShot[]>([]);
     const [meta, setMeta] = useState<{ sceneName: string; timeOfDay: string }>({ sceneName: "", timeOfDay: "" });
     const [diagnostics, setDiagnostics] = useState<string[]>([]);
-    const [busy, setBusy] = useState<"idle" | "generating" | "writing">("idle");
+    const [busy, setBusy] = useState<"idle" | "generating" | "writing" | "promoting">("idle");
     const [status, setStatus] = useState("");
     const [envOptions, setEnvOptions] = useState<Array<{ id: string; name: string }>>([]);
 
@@ -145,30 +140,10 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
         setStatus(`${t("drama.adapt.storyboard.generating")} · ${modelLabel}`);
         try {
             const prompt = buildChapterDemandPrompt({ chapterTitle: episode.title, chapterBody: body, environments: envOptions });
-            // 注入本项目 Acheng Director 的分镜方法文件：面板链路此前只靠硬编码规则。
-            // 不读空壳入口 SKILL.md（只有路由和回包协议），改读含具体方法的 references 文件。
-            // 读不到技能不阻断生成，只去掉方法约束（保留原有兜底行为）。
-            let skillBlock = "";
-            try {
-                const methodFiles = [
-                    "121-user-shot-preferences.md",
-                    "20-storyboard-compiler.md",
-                    "22-movie-storyboard-shot-cutting.md",
-                ];
-                const parts: string[] = [];
-                for (const file of methodFiles) {
-                    const res = await request<{ ok: boolean; content?: string }>("GET", "/api/acheng-skills/file?path=" + encodeURIComponent(`.agents/skills/acheng-director/references/${file}`));
-                    const content = String(res?.content || "").trim();
-                    if (res?.ok && content) parts.push(`<skill name="acheng-director/${file}">\n${content}\n</skill>`);
-                }
-                if (parts.length) {
-                    skillBlock = `\n\n【本轮基于 Acheng Director 分镜方法（多切镜偏好、分镜编译、剪辑法），按其镜头设计、机位、跨镜动作桥接与连续性拆解；技能讲的是方法，最终输出结构一律以本提示词给定的 JSON schema 为准，不要改用技能里的 shots / segments 字段名】\n${parts.join("\n\n")}`;
-                }
-            } catch { /* 技能不可读时按原规则生成，不阻断 */ }
             const started = await startCanvasGeneration({
                 mode: "text",
                 model,
-                prompt: [prompt.system, skillBlock, prompt.user].filter(Boolean).join("\n"),
+                prompt: [prompt.system, prompt.user].filter(Boolean).join("\n"),
                 count: 1,
             });
             const task = await waitTask(started.taskId, value => setStatus(`${t("drama.adapt.storyboard.generating")} · ${value}`));
@@ -220,6 +195,7 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
         const issues = shotIssues(rows);
         if (issues.length) return void message.error(issues[0]);
 
+        let storyboardSaved = false;
         setBusy("writing");
         setStatus(t("drama.adapt.storyboard.writing"));
         try {
@@ -257,50 +233,45 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
             const ops = toWriteOps({ plan, sceneId: scene.id, environmentId: scene.environmentId, fps, reuseClipIds });
 
             await editEpisodeProduction(episode.id, production.revision, ops as never);
+            storyboardSaved = true;
             message.success(t("drama.adapt.storyboard.written", { shots: plan.shots.length, clips: plan.segments.length }));
 
-            // 写稿不等于上画布：发布 → 编译 → 应用 → 再发布 → 准备节点 → 同步 Clip，
-            // 缺任何一步画布上都不会出现 H3 节点（探针实测，见 promoteStoryboardToCanvas 注释）。
-            setStatus(t("drama.adapt.storyboard.promoting"));
-            const promote = await promoteStoryboardToCanvas({
-                segmentTargets: async () => {
-                    const { readiness } = await fetchProductionReadiness(episode.id);
-                    return (readiness.targets || [])
-                        .filter(target => target.kind === "segment")
-                        .map(target => ({ id: target.id, status: target.status, blockers: target.blockers }));
-                },
-                publish: async () => {
-                    const fresh = (await fetchEpisodeProduction(episode.id)).production;
-                    const result = await publishEpisodeProduction(episode.id, fresh.revision, "director");
-                    return { publishedVersion: result.production.publishedVersion };
-                },
-                compile: async () => {
-                    const fresh = (await fetchEpisodeProduction(episode.id)).production;
-                    const { compilation } = await compileProduction(episode.id, fresh.revision, `adapt-compile-${Date.now()}`);
-                    return { operationId: compilation.operationId };
-                },
-                pollCompilation: async operationId => {
-                    const { compilation } = await fetchProductionCompilation(episode.id, operationId);
-                    return {
-                        status: compilation.status,
-                        preparedId: (compilation.nextAction?.input?.preparedId as string | undefined) || compilation.preparedId,
-                        blockedMessage: compilation.blockingDiagnostic?.message,
-                    };
-                },
-                applyCompilation: preparedId => applyProductionCompilation(episode.id, preparedId).then(() => undefined),
-                prepareTargets: async targets => {
-                    const fresh = (await fetchEpisodeProduction(episode.id)).production;
-                    await prepareProductionTargets(episode.id, fresh.revision, targets, `adapt-prepare-${Date.now()}`);
-                },
-                syncClips: () => syncEpisodeProductionClips(episode.id).then(() => undefined),
-            }, step => setStatus(step));
-            message.success(t("drama.adapt.storyboard.promoted", { clips: promote.segments }));
-            onWritten?.();
         } catch (error) {
             message.error(error instanceof Error ? error.message : String(error));
         } finally {
             setBusy("idle");
             setStatus("");
+            if (storyboardSaved) onWritten?.();
+        }
+    };
+
+    // Use the same direct Clip projection as the new production studio.
+    const syncStoryboardToCanvas = async () => {
+        if (!episode || busy !== "idle") return;
+        setBusy("promoting");
+        try {
+            setStatus(t("drama.adapt.promoting"));
+            const promote = await promoteStoryboardToCanvas({
+                segmentIds: async () => {
+                    const { production } = await fetchEpisodeProduction(episode.id);
+                    const segments = production.draft.director?.source.segments;
+                    return Array.isArray(segments) ? segments.map(segment => String(segment.id)) : [];
+                },
+                ensureCanvas: () => ensureEpisodeCanvas(episode.id).then(() => undefined),
+                publish: async () => {
+                    const fresh = (await fetchEpisodeProduction(episode.id)).production;
+                    await publishEpisodeProduction(episode.id, fresh.revision, "director");
+                },
+                syncClips: options => syncEpisodeProductionClips(episode.id, options).then(() => undefined),
+            });
+            message.success(t("drama.adapt.promoted", { clips: promote.segments }));
+        } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error);
+            message.error(detail);
+        } finally {
+            setBusy("idle");
+            setStatus("");
+            onWritten?.();
         }
     };
 
@@ -324,6 +295,9 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
                 </Button>
                 <Button size="small" type="primary" loading={busy === "writing"} disabled={busy !== "idle" || !rows.length} onClick={() => void writeDraft()}>
                     {t("drama.adapt.storyboard.write")}
+                </Button>
+                <Button size="small" loading={busy === "promoting"} disabled={busy !== "idle" || !episodeId} onClick={() => void syncStoryboardToCanvas()}>
+                    {t("drama.adapt.syncToCanvas")}
                 </Button>
                 <span className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
                     {rows.length ? <Tag>{t("drama.adapt.storyboard.summary", { shots: rows.length, seconds: Math.round(totalSeconds) })}</Tag> : null}

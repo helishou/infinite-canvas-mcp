@@ -1,6 +1,6 @@
 /**
  * 段参考图绑定自动派生的纯函数单测：
- * 顺序/编号/去重、entity→asset 映射、缺 storageKey 跳过、9 张截断、id 稳定、
+ * 顺序/编号/去重、entity→asset 映射、缺 storageKey 跳过、9 张超限保留、id 稳定、
  * 中文参考图编号对齐与越界剔除。
  */
 import assert from "node:assert/strict";
@@ -125,7 +125,27 @@ test("多场景时章节占位不再回退第一张场景图", () => {
     assert.ok(derived.warnings.some((warning) => warning.includes("已跳过场景参考")));
 });
 
-test("超过 9 张参考图截断到 9，编号 1..9 且有告警", () => {
+test("多场景只有一张归档图时，也不能把它套给未解析场景的镜头", () => {
+    const { source, director } = fixture();
+    delete (director.assets as Record<string, unknown>)[SCENE_B];
+    const shots = [{ id: "shot-x", scene_id: "CHAPTER_TITLE", characters: ["CHAR_1"] }];
+    const result = deriveSegmentReferenceBindings(source, director, "seg-x", ["shot-x"], shots);
+    assert.deepEqual(result.bindings.map(binding => binding.assetId), [CHAR_1]);
+    assert.deepEqual(result.referencesByShot["shot-x"], [1]);
+    assert.ok(result.warnings.some(warning => warning.includes("已跳过场景参考")));
+});
+
+test("失效或非场景的镜头级覆盖不掩盖已登记的镜头场景", () => {
+    for (const sceneAssetId of ["STALE_SCENE", CHAR_2]) {
+        const { source, director } = fixture();
+        const withOverride = { ...director, shotInputs: { ...director.shotInputs, "shot-1": { assetIds: [], sceneAssetId } } };
+        const result = deriveSegmentReferenceBindings(source, withOverride, "seg-x", ["shot-1"], source.shots);
+        assert.deepEqual(result.bindings.map(binding => binding.assetId), [SCENE_A, CHAR_1]);
+        assert.deepEqual(result.referencesByShot["shot-1"], [1, 2]);
+    }
+});
+
+test("超过 9 张参考图全部保留，完整编号与告警", () => {
     const ids = Array.from({ length: 11 }, (_, i) => `PROP_${i + 1}`);
     const source = { asset_plan: ids.map((id) => ({ id, kind: "prop", asset_name: `道具${id}` })), shots: [{ id: "shot-1" }] };
     const director = {
@@ -133,9 +153,10 @@ test("超过 9 张参考图截断到 9，编号 1..9 且有告警", () => {
         shotInputs: { "shot-1": { assetIds: ids } },
     };
     const derived = deriveSegmentReferenceBindings(source, director, "seg-many", ["shot-1"], source.shots as any);
-    assert.equal(derived.bindings.length, 9);
-    assert.deepEqual(derived.bindings.map((b) => b.order), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-    assert.equal(derived.bindings.at(-1)!.label, "<Picture 9>");
+    assert.equal(derived.bindings.length, 11);
+    assert.equal(derived.requiredImageCount, 11);
+    assert.deepEqual(derived.bindings.map((b) => b.order), Array.from({length:11}, (_,i)=>i));
+    assert.equal(derived.bindings.at(-1)!.label, "<Picture 11>");
     assert.ok(derived.warnings.some((warning) => warning.includes("超过 H3 上限 9 张")));
 });
 
@@ -160,15 +181,15 @@ test("alignPromptPictures：中文参考图编号转 <Picture N>，越界编号�
 });
 
 
-test("去重：不同 asset 但同一 storageKey（场景图重复绑定）只保留一个，编号不重复", () => {
+test("去重：不同正式资产即使同一 storageKey 也保留独立编号", () => {
     const { source, director } = fixture();
     // 两个场景资产指向同一张归档图：实网 ep1 段1 的 <图1><图1> 重复，根因是按 assetId 去重漏掉这种情况。
     director.assets[SCENE_B] = { storageKey: "image:sceneA" };
     const derived = deriveSegmentReferenceBindings(source, director, "seg-dup", ["shot-1", "shot-2"], source.shots as any);
     const sceneBindings = derived.bindings.filter((b) => b.role === "scene");
-    assert.equal(sceneBindings.length, 1, "同一张场景图只绑定一次");
+    assert.equal(sceneBindings.length, 2, "不同正式场景资产不得只凭媒体去重");
     const keys = derived.bindings.map((b) => b.storageKey);
-    assert.equal(new Set(keys).size, keys.length, "所有绑定的 storageKey 不重复");
+    assert.equal(keys.filter(key => key === "image:sceneA").length, 2);
     assert.deepEqual(derived.bindings.map((b) => b.label), derived.bindings.map((_, i) => `<Picture ${i + 1}>`), "编号连续不跳号/不重复");
 });
 
@@ -235,4 +256,218 @@ test("PROPERTY: 任意共享前缀组合下造型图按唯一实体键回查", (
         assert.deepEqual(derived.bindings.map((b) => b.assetId), [planId], `iter=${i}`);
         assert.equal(derived.bindings[0].storageKey, `image:c${i}`);
     }
+});
+
+test("visible borrowed clothing uses its formal binding even with legacy characters present", () => {
+    const { source, director } = fixture();
+    const black = { id: "black", assetId: CHAR_1, sourceNode: { nodeId: "black-node" }, provides: ["identity"], defaultFor: ["identity"] };
+    const white = { id: "borrow-white", assetId: CHAR_2, sourceNode: { nodeId: "white-node" }, provides: ["clothing"] };
+    const stale = { id: "old-look", assetId: CHAR_1, sourceNode: { nodeId: "black-node" }, provides: ["clothing"] };
+    const formal = { ...source, subject_registry: [
+        { id: "HOST", kind: "character", entityRef: { id: "CHAR_1" }, pictureBindings: [black, white, stale] },
+        { id: "LENDER", kind: "character", entityRef: { id: "CHAR_2" }, pictureBindings: [
+            { id: "lender-portrait", assetId: CHAR_2, sourceNode: { nodeId: "white-node" }, provides: ["identity"] },
+        ] },
+    ] };
+    const usage = { subjectId: "HOST", presentation: "visible", pictureBindingMode: "explicit",
+        pictureBindingIds: ["borrow-white"], referencePurpose: ["clothing"] };
+    const shots = [
+        { id: "white", scene_id: "ENV_A", characters: ["CHAR_1"], subject_usages: [usage] },
+        { id: "black", scene_id: "ENV_A", characters: ["CHAR_1"], subject_usages: [{ subjectId: "HOST", presentation: "visible" }] },
+    ];
+    const { bindings, referencesByShot } = deriveSegmentReferenceBindings(formal, director, "clip", ["white", "black"], shots);
+    assert.deepEqual(bindings.map(row => [row.storageKey, row.subjectId, row.pictureBindingId, row.sourceNodeId]), [
+        ["image:sceneA", undefined, undefined, undefined],
+        ["image:char2", "HOST", "borrow-white", "white-node"],
+        ["image:char1", "HOST", "black", "black-node"],
+    ]);
+    assert.deepEqual(referencesByShot, { white: [1, 2], black: [1, 3] });
+    const outsidePlan = { ...formal, asset_plan: formal.asset_plan.filter(row => row.id !== CHAR_2) };
+    assert.equal(deriveSegmentReferenceBindings(outsidePlan, director, "clip", ["white"], shots).bindings[1].storageKey, "image:char2");
+    for (const rejected of [
+        { ...usage, pictureBindingIds: [] },
+        { ...usage, pictureBindingIds: ["missing"] },
+        { ...usage, presentation: "state_context" },
+        { ...usage, presentation: "offscreen_voice" },
+    ]) {
+        const result = deriveSegmentReferenceBindings(formal, director, "clip", ["white"], [{ ...shots[0], subject_usages: [rejected] }]);
+        assert.deepEqual(result.bindings.map(row => row.storageKey), ["image:sceneA"]);
+    }
+    const legacy = deriveSegmentReferenceBindings(formal, director, "clip", ["white"], [{ ...shots[0], subject_usages: [] }]);
+    assert.equal(legacy.bindings[1].pictureBindingId, "black", "later same-asset look entries do not overwrite the identity");
+});
+
+test("two pinned outfits from one asset retain separate Picture identities and never use its cover", () => {
+    const { source, director } = fixture();
+    const formal = { ...source, subject_registry: [{ id: "actor", kind: "character", entityRef: { id: "CHAR_1" },
+        pictureBindings: ["white", "red"].map(color => ({ id: color, assetId: CHAR_1, sourceNode: { nodeId: "actor-node" },
+            provides: ["clothing"], selection: { mode: "selected_result", resultId: `actor-node:character-image:image:${color}` } })),
+    }] };
+    const shots = ["white", "red"].map(color => ({ id: color, scene_id: "ENV_A", subject_usages: [{
+        subjectId: "actor", presentation: "visible", referencePurpose: ["clothing"], pictureBindingIds: [color],
+    }] }));
+    const result = deriveSegmentReferenceBindings(formal, director, "clip", ["white", "red"], shots);
+    assert.deepEqual(result.bindings.map(row => row.storageKey), ["image:sceneA", "image:white", "image:red"]);
+    assert.equal(new Set(result.referenceOrder).size, 3);
+    assert.deepEqual(result.referencesByShot, { white: [1, 2], red: [1, 3] });
+});
+
+test("mixed legacy shotInputs cannot re-add a character's cover or attribute a borrowed image to its lender", () => {
+    const { source, director } = fixture();
+    const portraits = [
+        { id: "default-black", assetId: CHAR_1, provides: ["identity"], defaultFor: ["identity"], sourceNode: { nodeId: "host" } },
+        { id: "borrow-white", assetId: CHAR_2, provides: ["clothing"], sourceNode: { nodeId: "lender" } },
+    ];
+    const formal = { ...source, subject_registry: [
+        { id: "HOST", name: "宿主", kind: "character", entityRef: { id: "CHAR_1" }, pictureBindings: portraits },
+        { id: "LENDER", kind: "character", entityRef: { id: "CHAR_2" }, pictureBindings: [{ ...portraits[0], id: "lender", assetId: CHAR_2 }] },
+    ] };
+    const mixed = { ...director, shotInputs: { ...director.shotInputs, s: { assetIds: [CHAR_1 + "-legacyhash", CHAR_2, PROP] } } };
+    const usage = { subjectId: "HOST", presentation: "visible", referencePurpose: ["clothing"], pictureBindingMode: "explicit" };
+    const derive = (ids: string[], characters = ["CHAR_1"]) => deriveSegmentReferenceBindings(formal, mixed, "clip", ["s"],
+        [{ id: "s", scene_id: "ENV_A", characters, subject_usages: [{ ...usage, pictureBindingIds: ids }] }]);
+    for (const ids of [[], ["missing"]]) {
+        const result = derive(ids);
+        assert.deepEqual(result.bindings.map(row => row.assetId), [SCENE_A, PROP]);
+        assert.deepEqual(result.referencesByShot, { s: [1, 2] });
+    }
+    const result = derive(["borrow-white"]);
+    assert.deepEqual(result.bindings.map(row => [row.assetId, row.subjectId]), [[SCENE_A, undefined], [CHAR_2, "HOST"], [PROP, undefined]]);
+    assert.equal(result.legend[1].name, "宿主的服装参考（仅取服装，不取图中人物的身份或面容）");
+    assert.equal(result.bindings[1].name, result.legend[1].name);
+    // Independently listing the lender in the cast is real evidence they appear too.
+    const together = derive(["borrow-white"], ["CHAR_1", "CHAR_2"]);
+    assert.deepEqual(together.bindings.filter(row => row.assetId === CHAR_2).map(row => row.subjectId), ["HOST", "LENDER"]);
+    const legacy = deriveSegmentReferenceBindings(formal, mixed, "clip", ["s"], [{ id: "s", scene_id: "ENV_A" }]);
+    assert.deepEqual(legacy.bindings.map(row => row.assetId), [SCENE_A, CHAR_1, CHAR_2, PROP]);
+});
+
+test("voice-only character explicitly marked on a shot never receives a visual reference", () => {
+    const {source,director}=fixture();
+    const shots=[{id:"voice-shot",scene_id:"ENV_A",offscreen_character_ids:["CHAR_1"],dialogues:[{speaker:"崇良",text:"听见了吗？"}]}];
+    const result=deriveSegmentReferenceBindings(source,director,"voice",["voice-shot"],shots);
+    assert.ok(!result.bindings.some(b=>b.assetId===CHAR_1));
+});
+
+test("explicit missing canonical image never falls through to stale director cache", () => {
+    const { source, director } = fixture();
+    const result=deriveSegmentReferenceBindings(source,director,"clip",["shot-1"],source.shots,new Map([[CHAR_1,""]]),true);
+    assert.equal(result.bindings.find(row=>row.assetId===CHAR_1)?.storageKey,"");
+    assert.deepEqual(result.missingImageAssetIds,[CHAR_1]);
+});
+test("dialogue-only mention and mixed legacy references do not resurrect explicitly offscreen cast", () => {
+    const { source, director } = fixture();
+    const shots=[{id:"s",scene_id:"ENV_A",visual:"空镜",dialogues:[{speaker:"崇良",text:"提到巨蟒"}],offscreen_character_ids:["CHAR_1"]}];
+    const projected=deriveSegmentReferenceBindings(source,{...director,shotInputs:{s:{assetIds:[CHAR_1]}}},"clip",["s"],shots);
+    assert.deepEqual(projected.bindings.map(row=>row.assetId),[SCENE_A]);
+});
+
+test("formal scene and prop selections supersede repeated legacy scene/prop IDs in the same shot", () => {
+    const { source, director } = fixture();
+    const formal = { ...source, subject_registry: [
+        { id: "ROOM", kind: "scene", entityRef: { id: "ENV_A", kind: "scene" }, pictureBindings: [
+            { id: "night", assetId: SCENE_A, sourceNode: { nodeId: "scene-node" }, provides: ["environment"],
+                selection: { mode: "selected_result", resultId: "image:night" } },
+        ] },
+        { id: "OBJECT", kind: "prop", entityRef: { id: PROP, kind: "asset" }, pictureBindings: [
+            { id: "detail", assetId: PROP, sourceNode: { nodeId: "prop-node" }, provides: ["prop"],
+                selection: { mode: "selected_result", resultId: "image:detail" } },
+        ] },
+    ] };
+    const usages = [
+        { subjectId: "ROOM", presentation: "state_context", referencePurpose: ["environment"], pictureBindingIds: ["night"] },
+        { subjectId: "OBJECT", presentation: "visible", referencePurpose: ["prop"], pictureBindingIds: ["detail"] },
+    ];
+    const shots = [{ id: "shot-1", scene_id: "ENV_A", subject_usages: usages }];
+    const result = deriveSegmentReferenceBindings(formal, director, "clip", ["shot-1"], shots);
+    assert.deepEqual(result.bindings.map(row => [row.role, row.subjectId, row.pictureBindingId, row.storageKey]), [
+        ["scene", "ROOM", "night", "image:night"], ["prop", "OBJECT", "detail", "image:detail"],
+    ]);
+    assert.deepEqual(result.referencesByShot, { "shot-1": [1, 2] });
+    const removed = deriveSegmentReferenceBindings(formal, director, "clip", ["shot-1"], [
+        { ...shots[0], subject_usages: usages.map(usage => ({ ...usage, pictureBindingMode: "explicit", pictureBindingIds: [] })) },
+    ]);
+    assert.deepEqual(removed.bindings, [], "explicit unbinding cannot be undone by scene_id/legacy props");
+    const singleton = { ...formal, asset_plan: formal.asset_plan.filter(row => row.id !== SCENE_B) };
+    assert.deepEqual(deriveSegmentReferenceBindings(singleton, director, "clip", ["shot-1"], [
+        { ...shots[0], scene_id: "", subject_usages: usages.map(usage => ({ ...usage, pictureBindingMode: "explicit", pictureBindingIds: [] })) },
+    ]).bindings, [], "single-scene fallback cannot override deliberate unbinding");
+});
+
+test("formal scene state-context defaults select environment and prop defaults select prop", () => {
+    const { source, director } = fixture();
+    const formal = { ...source, subject_registry: [
+        { id: "ROOM", kind: "scene", entityRef: { id: "ENV_B", kind: "scene" }, pictureBindings: [
+            { id: "S", assetId: SCENE_B, sourceNode: { nodeId: "scene" }, provides: ["environment"], defaultFor: ["environment"] },
+        ] },
+        { id: "OBJECT", kind: "prop", entityRef: { id: PROP, kind: "asset" }, pictureBindings: [
+            { id: "P", assetId: PROP, sourceNode: { nodeId: "prop" }, provides: ["prop"], defaultFor: ["prop"] },
+        ] },
+    ] };
+    const result = deriveSegmentReferenceBindings(formal, director, "clip", ["s"], [{
+        id: "s", scene_id: "ENV_A", subject_usages: [
+            { subjectId: "ROOM", presentation: "state_context", referencePurpose: ["environment"] },
+            { subjectId: "OBJECT", presentation: "visible", referencePurpose: ["prop"] },
+        ],
+    }]);
+    assert.deepEqual(result.bindings.map(row => [row.role, row.pictureBindingId, row.storageKey]), [
+        ["scene", "S", "image:sceneB"], ["prop", "P", "image:prop"],
+    ]);
+});
+
+test("Hermes partial structured references retain exact late cast and prop bindings without duplicating formal slots", () => {
+    const {source,director}=fixture();
+    const expanded={...source, asset_plan:[...source.asset_plan,{id:"PROP_LATE",kind:"prop",entity_id:"PROP_ENTITY",asset_name:"竹篮"}],
+        subject_registry:[{id:"CHAR_1",kind:"character",entityRef:{kind:"character",id:"CHAR_1"},pictureBindings:[
+            {id:"p1",assetId:CHAR_1,sourceNode:{nodeId:"node1"},provides:["identity"],selection:{mode:"node_selection"}}]}]};
+    const shot={id:"s",scene_id:"ENV_A",characters:["CHAR_1"],hermesReferenceTraceMode:"unresolved",hermesCharacterNames:["崇良","蟒妻"],hermesPropNames:["油纸伞","竹篮"],
+        subject_usages:[{subjectId:"CHAR_1",presentation:"visible",pictureBindingIds:["p1"],referencePurpose:["identity"]}]};
+    const actual={...director,assets:{...director.assets,PROP_LATE:{storageKey:"image:basket"}},shotInputs:{s:{assetIds:[PROP]}}};
+    const result=deriveSegmentReferenceBindings(expanded,actual,"seg",["s"],[shot]);
+    assert.deepEqual(result.bindings.map(b=>b.assetId),[SCENE_A,CHAR_1,CHAR_2,PROP,"PROP_LATE"]);
+    assert.deepEqual(result.referencesByShot.s,[1,2,3,4,5]);
+    const voice=deriveSegmentReferenceBindings(expanded,actual,"seg",["s"],[{...shot,offscreen_character_ids:["CHAR_2"]}]);
+    assert.deepEqual(voice.bindings.map(b=>b.assetId),[SCENE_A,CHAR_1,PROP,"PROP_LATE"]);
+    const legacy=deriveSegmentReferenceBindings(expanded,actual,"seg",["s"],[{...shot,hermesReferenceTraceMode:undefined}]);
+    assert.deepEqual(legacy.bindings.map(b=>b.assetId),[SCENE_A,CHAR_1,PROP],"old resolved labels cannot undo structured edits");
+});
+
+test("shot-specific purpose slots preserve identity and exact reference order even for identical media", () => {
+    const { source, director } = fixture();
+    const purposeList = ["identity", "body", "clothing", "motion", "composition", "expression"];
+    const pictures = purposeList.map(purpose => ({ id: purpose, assetId: CHAR_1, sourceNode: { nodeId: "actor" },
+        provides: [purpose], defaultFor: [purpose], selection: { mode: "node_selection" } }));
+    const formal = { ...source, subject_registry: [{ id: "P", name: "Host", kind: "character", entityRef: { id: "CHAR_1" }, pictureBindings: pictures }] };
+    const shots = [
+        { id: "close", scene_id: "ENV_A", characters: ["CHAR_1"], subject_usages: [{ subjectId: "P", presentation: "visible", referencePurpose: ["identity", "expression"] }] },
+        { id: "wide", scene_id: "ENV_A", subject_usages: [{ subjectId: "P", presentation: "visible", referencePurpose: ["identity", "body", "clothing", "motion", "composition"] }] },
+    ];
+    const result = deriveSegmentReferenceBindings(formal, director, "clip", ["close", "wide"], shots);
+    assert.deepEqual(result.bindings.slice(1).map(row => [row.pictureBindingId, row.role]), [
+        ["identity", "character_identity"], ["expression", "other"], ["body", "character_turnaround"],
+        ["clothing", "character_turnaround"], ["motion", "motion_reference"], ["composition", "blocking"],
+    ]);
+    assert.equal(new Set(result.referenceOrder).size, 7);
+    assert.deepEqual(result.referencesByShot, { close: [1, 2, 3], wide: [1, 2, 4, 5, 6, 7] });
+    assert.deepEqual(result.legend.slice(1).map(row => [row.subjectId, row.pictureBindingId, row.picturePurpose]), result.bindings.slice(1).map(row => [row.subjectId, row.pictureBindingId, row.picturePurpose]));
+    assert.match(result.legend[2].name, /表情.*不取图中人物的身份/);
+    assert.deepEqual(result.warnings, []);
+});
+
+test("Chinese reference normalization leaves literal dialogue untouched", () => {
+    assert.deepEqual(alignPromptPictures("按参考图1拍摄。<d>请看看参考图9和参考图1</d>", 1),
+        { text: "按<Picture 1>拍摄。<d>请看看参考图9和参考图1</d>", warnings: [] });
+});
+
+test("explicit Agent shot cast and props stay empty despite names in the authored visual text", () => {
+    const {source,director}=fixture();
+    const explicit={...source,subject_registry:[
+        {id:"S",kind:"scene",entityRef:{id:"ENV_A",kind:"scene"},pictureBindings:[{id:"scene",assetId:SCENE_A,sourceNode:{nodeId:"scene"},provides:["environment"],defaultFor:["environment"]}]},
+        {id:"Voice",kind:"character",entityRef:{id:"CHAR_2",kind:"character"},pictureBindings:[{id:"voice",assetId:CHAR_2,sourceNode:{nodeId:"voice"},provides:["identity"],defaultFor:["identity"]}]}
+    ]};
+    const shot={id:"s",scene_id:"ENV_A",referenceAuthority:"explicit",characters:[],offscreen_character_ids:["CHAR_2"],visual:"崇良的油纸伞已拿走。远处传来蟒妻声音。",
+        subject_usages:[{subjectId:"S",presentation:"state_context",referencePurpose:["environment"]},{subjectId:"Voice",presentation:"offscreen_voice",pictureBindingMode:"explicit",pictureBindingIds:[]}]};
+    const result=deriveSegmentReferenceBindings(explicit,{...director,shotInputs:{s:{sceneAssetId:SCENE_A,assetIds:[]}}},"clip",["s"],[shot]);
+    assert.deepEqual(result.bindings.map(b=>b.assetId),[SCENE_A]);
+    assert.deepEqual(result.referencesByShot.s,[1]);
 });

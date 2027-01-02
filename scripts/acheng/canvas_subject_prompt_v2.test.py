@@ -17,6 +17,18 @@ source_contract_spec.loader.exec_module(source_contract)
 
 
 class SubjectPromptV2ProjectionTest(unittest.TestCase):
+    def test_clothing_does_not_satisfy_a_visible_identity_requirement(self):
+        subject = {"id": "hero", "entityRef": {"kind": "character"}, "pictureBindings": [
+            {"id": "concealment", "provides": ["clothing"]},
+            {"id": "confirmed-face", "provides": ["identity"]},
+        ]}
+        usage = {"presentation": "visible", "referencePurpose": ["identity"], "pictureBindingIds": ["concealment"]}
+        with self.assertRaisesRegex(ValueError, "confirmed-face"):
+            binding_ids(subject, usage)
+        self.assertEqual(binding_ids(subject, usage, allow_missing=True), ["concealment"])
+        self.assertEqual(binding_ids(subject, {**usage, "pictureBindingIds": ["concealment", "confirmed-face"]}),
+                         ["concealment", "confirmed-face"])
+
     def test_background_music_is_opt_in_and_cannot_leak_from_old_segment_text(self):
         from canvas_subject_prompt_v2 import effective_non_diegetic_music
         score = "Low taiko pulses and guqin tremolo."
@@ -762,6 +774,63 @@ class ShotVisualSourceTest(unittest.TestCase):
         prompt = _shot_prompt_v2({"fps_num": 24, "fps_den": 1, "subject_registry": []},
                                  {"start_frame": 0, "subjects": []}, shot, 1, [])
         self.assertIn("旧画面描述。", prompt)
+
+
+class LegacyShotDialoguesTest(unittest.TestCase):
+    """旧形状台词（shot.dialogues 直写、无 utterance_refs）：编译要带出 <d> 正文，SourceMap 要指回原行。"""
+
+    def test_legacy_dialogues_compile_and_map_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "picture.png"
+            image_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII=")
+            image.write_bytes(image_bytes)
+            digest = hashlib.sha256(image_bytes).hexdigest()
+            source = {
+                "prompt_assembly": {"version": 2},
+                "_canvas_subject_source_hash": "a" * 64,
+                "_canvas_subject_picture_sources": {
+                    "CHAR_IMG": {"assetId": "CHAR_ASSET", "subjectId": "CHAR", "kind": "subject", "role": "identity",
+                                 "file": str(image), "sha256": digest, "storageKey": "image:char", "nodeId": "CHAR_NODE",
+                                 "retain": ["face and hair"], "exclude": ["pose and background"], "defaultFor": ["identity"]},
+                    "SCENE_IMG": {"assetId": "SCENE_ASSET", "subjectId": "SCENE", "kind": "subject", "role": "scene",
+                                  "file": str(image), "sha256": digest, "storageKey": "image:scene", "nodeId": "SCENE_NODE",
+                                  "retain": ["coop layout"], "exclude": ["people and original blocking"], "defaultFor": ["identity"]},
+                },
+                "fps_num": 24, "fps_den": 1, "brief": "A child investigates a real egg.",
+                "character_registry": [{"id": "CHILD", "name": "Child", "prompt_description": "A small child in a blue cotton shirt.",
+                                        "appearance": "A small child in a blue cotton shirt.", "description": "A small child in a blue cotton shirt."}],
+                "scene_registry": [{"id": "COOP", "name": "Chicken coop", "prompt_description": "A mud-brick coop with a straw nest behind a small opening.",
+                                    "description": "A mud-brick coop with a straw nest behind a small opening."}],
+                "subject_registry": [
+                    {"id": "CHAR", "kind": "character", "entityRef": {"kind": "character", "id": "CHILD", "ownerKind": "episode", "ownerId": "EP"}, "pictureBindings": [
+                        {"id": "CHAR_IMG", "assetId": "CHAR_ASSET", "provides": ["identity"], "retain": ["face and hair"], "exclude": ["pose and background"], "defaultFor": ["identity"]}]},
+                    {"id": "SCENE", "kind": "scene", "entityRef": {"kind": "scene", "id": "COOP", "ownerKind": "episode", "ownerId": "EP"}, "pictureBindings": [
+                        {"id": "SCENE_IMG", "assetId": "SCENE_ASSET", "provides": ["scene"], "retain": ["coop layout"], "exclude": ["people and original blocking"], "defaultFor": ["identity"]}]},
+                ],
+                "asset_plan": [], "asset_cards": [], "shots": [
+                    {"id": "SHOT_1", "timeline_id": "main", "story_order": 0, "duration_frames": 96,
+                     "visual": "The child stays outside the coop window and watches the hen in the nest.",
+                     "camera": {"framing": "MCU", "attention_subject_ids": ["CHAR"], "editorial_reason": "Read the child's cautious reaction."},
+                     "subject_usages": [
+                         {"subjectId": "CHAR", "presentation": "visible", "pictureBindingIds": [], "referencePurpose": ["identity"], "continuityFactIds": [], "stateRequirements": []},
+                         {"subjectId": "SCENE", "presentation": "state_context", "pictureBindingIds": ["SCENE_IMG"], "referencePurpose": ["identity"], "continuityFactIds": [], "stateRequirements": []},
+                     ],
+                     "keyframes": [], "dialogues": [{"speaker": "CHILD", "text": "Look at the real egg"}]},
+                ],
+                "segments": [{"id": "CLIP_1", "shot_ids": ["SHOT_1"], "mode": "Ref2VA", "mode_lock": "Ref2VA", "mode_selection_reason": "Use the registered identity and coop references."}],
+                "utterances": [],
+                "ledger": {"contract_version": 2, "facts": [], "timelines": [{"id": "main", "start_frame": 0}], "initial": [], "events": [], "requirements": [], "coverage": []},
+            }
+            authored_snapshot = repr(source)
+            projected = adapt_production(source)
+            self.assertEqual(repr(source), authored_snapshot)
+            segment = projected["segments"][0]
+            prompt = compile_prompt_v2(projected, segment)
+            self.assertGreaterEqual(prompt.count("Look at the real egg"), 1, "旧形状台词行必须进入编译正文")
+            source_map = build_source_map(prompt, projected["_canvas_subject_v2_source_maps"]["CLIP_1"])
+            entries = [item for item in source_map["entries"] if item["field"] == "dialogues"]
+            self.assertEqual([(item["sourceKind"], item["sourceId"], item["sourceText"]) for item in entries],
+                             [("shot", "SHOT_1", "Look at the real egg")])
 
 
 if __name__ == "__main__":

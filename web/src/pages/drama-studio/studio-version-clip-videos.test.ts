@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildClipVideoRows, formatClipDuration, type ClipVideoRow } from "./studio-version-clip-videos";
+import { compareTakeEvidence, takePromptEvidence, buildClipVideoRows, formatClipDuration, listPlayableSegmentVersions, type ClipVideoRow } from "./studio-version-clip-videos";
 import type { ClipVideoTruth, CompareClipVideoDiff } from "@/services/backend-api";
 
 const clip = (clipId: string, storageKey: string, durationMs: number | null, title = clipId): ClipVideoTruth => ({
@@ -47,4 +47,29 @@ test("逐clip行：仅旧版有记录时如实标注，不拿当前画布顶替"
     assert.equal(rows[0].status, "仅旧版有成片记录");
     assert.equal(rows[0].to, undefined);
     assert.equal(rows[0].current, undefined);
+});
+
+test("本段视频版本排除失败、取消和运行中的尝试，保留原编号与画布留存", () => {
+    const row = (id: string, status: string, version: number | null, storageKey = "", canvasKept = false) => ({
+        id, status, version, storageKey, url: storageKey ? "/media/" + storageKey : "", canvasKept,
+    });
+    const failed = row("fail", "failed", null, "video:partial");
+    const v19 = row("current", "succeeded", 19, "video:current");
+    const v18 = row("previous", "success", 18, "video:previous");
+    const kept = row("canvas", "success", null, "video:kept", true);
+    const rows = [failed, v19, row("cancel", "cancelled", null), row("running", "running", null),
+        row("missing", "success", 17), v18, kept];
+    assert.deepEqual(listPlayableSegmentVersions(rows), [v19, v18, kept]);
+    assert.deepEqual(listPlayableSegmentVersions([failed]), []);
+    assert.equal(rows.length, 7, "保留底层任务记录");
+});
+
+test("同一归档的不同生成回执保留各自正文；未知不代表相同", () => {
+    const a = takePromptEvidence({ params: { submission: { authoredPrompt: "  old  ", compiledPrompt: "compiled A" }, providerSubmission: {prompt: "wire A"} } });
+    const b = takePromptEvidence({ params: { submission: { authoredPrompt: "new", compiledPrompt: "compiled A" } } });
+    assert.equal(a.authoredPrompt, "  old  ");
+    assert.deepEqual(compareTakeEvidence({storageKey:"video:same",evidence:a},{storageKey:"video:same",evidence:b}),
+        {sameStorage:true,authoredPrompt:"different",compiledPrompt:"same",providerPrompt:"unavailable"});
+    assert.deepEqual(compareTakeEvidence({storageKey:"video:one",evidence:takePromptEvidence({prompt:"legacy"})},{storageKey:"video:two",evidence:a}),
+        {sameStorage:false,authoredPrompt:"unavailable",compiledPrompt:"unavailable",providerPrompt:"unavailable"});
 });

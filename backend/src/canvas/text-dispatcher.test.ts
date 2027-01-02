@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CanvasTextDispatcher, requestOpenAiText, resolveTextProvider } from "./text-dispatcher.js";
+import { CanvasTextDispatcher, requestOpenAiText, resolveTextProvider, setHermesTextRunner } from "./text-dispatcher.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 
@@ -442,5 +442,78 @@ test("段提示词撰写任务（projectId+segmentId、无 nodeId）落任务与
         assert.equal(logs[0].status, "failed");
         assert.match(logs[0].error || "", /local is not ready/);
         assert.equal(logs[0].nodeId, undefined);
+    } finally { db.close(); }
+});
+
+test("Hermes 直连文本收到取消信号，已取消请求不重复提交", async () => {
+    const controller = new AbortController();
+    const provider = resolveTextProvider({ channels: [{ id: "hermes", kind: "hermes", models: [{ name: "test", capability: "text" }] }] }, "hermes::test");
+    let calls = 0;
+    setHermesTextRunner(async ({ signal }) => {
+        calls++;
+        assert.equal(signal, controller.signal);
+        return new Promise<string>((_resolve, reject) => {
+            signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+        });
+    });
+    const result = requestOpenAiText(provider, "test", [], controller.signal);
+    controller.abort();
+    await assert.rejects(result, { name: "AbortError" });
+    await assert.rejects(requestOpenAiText(provider, "test", [], controller.signal), { name: "AbortError" });
+    assert.equal(calls, 1);
+});
+
+test("text model identity and credentials cannot fall back to a different configured channel", () => {
+    const config = { apiKey: "must-not-leak", baseUrl: "https://global.invalid", channels: [
+        { id: "a", baseUrl: "https://a.invalid", apiKey: "a-key", models: [{ name: "same" }] },
+        { id: "b", baseUrl: "http://127.0.0.1:8000", apiKey: "", models: [{ name: "same" }] },
+    ] };
+    assert.throws(() => resolveTextProvider(config, "same"), { code: "MODEL_AMBIGUOUS" });
+    assert.throws(() => resolveTextProvider(config, "a::removed"), { code: "MODEL_NOT_FOUND" });
+    assert.throws(() => resolveTextProvider(config, "removed"), { code: "MODEL_NOT_FOUND" });
+    assert.equal(resolveTextProvider(config, "b::same").apiKey, "");
+    assert.equal(resolveTextProvider(config, "a::same").apiKey, "a-key");
+});
+
+
+test("无画布节点的相同拆镜输入在途去重，不重复提交上游模型", async () => {
+    const db = new BackendDatabase(":memory:");
+    try {
+        const stores = createStores(db);
+        stores.settings.set("ai.config", { channels: [{ id: "hermes", kind: "hermes", models: [{ name: "test", capability: "text" }] }] });
+        let calls = 0;
+        const dispatcher = new CanvasTextDispatcher({ url: "http://unused" } as any, stores, undefined, 60_000);
+        dispatcher.setHermesRunner(async () => {
+            calls++;
+            return new Promise<string>(() => {}); // 故意挂起，模拟上游不返回
+        });
+        const input = { model: "hermes::test", prompt: "相同拆镜批次 1" };
+        const first = dispatcher.start(input);
+        const second = dispatcher.start(input);
+        assert.equal(second.taskId, first.taskId);
+        assert.equal(calls, 0); // 异步 execute 尚未进入 runner
+        await new Promise(resolve => setTimeout(resolve, 30));
+        assert.equal(calls, 1);
+        dispatcher.cancel(first.taskId);
+    } finally { db.close(); }
+});
+
+test("Hermes 无产出看门狗终止挂起文本任务并给出可操作诊断", async () => {
+    const db = new BackendDatabase(":memory:");
+    try {
+        const stores = createStores(db);
+        stores.settings.set("ai.config", { channels: [{ id: "hermes", kind: "hermes", models: [{ name: "test", capability: "text" }] }] });
+        let aborted = false;
+        const dispatcher = new CanvasTextDispatcher({ url: "http://unused" } as any, stores, undefined, 60);
+        dispatcher.setHermesRunner(async ({ signal }) => new Promise<string>((_resolve, reject) => {
+            signal?.addEventListener("abort", () => { aborted = true; reject(new Error("aborted")); }, { once: true });
+        }));
+        const started = dispatcher.start({ model: "hermes::test", prompt: "挂起批次" });
+        const deadline = Date.now() + 3000;
+        while (stores.tasks.get(started.taskId)?.status === "running" && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+        const task = stores.tasks.get(started.taskId);
+        assert.equal(task?.status, "failed");
+        assert.match(task?.error || "", /HERMES_TEXT_TASK_STALLED/);
+        assert.equal(aborted, true);
     } finally { db.close(); }
 });

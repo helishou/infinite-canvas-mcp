@@ -21,7 +21,7 @@ const draft = {
     settings: {},
 };
 
-async function harness(t: TestContext) {
+async function harness(t: TestContext, duplicate = false) {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     const stores = createStores(db);
@@ -33,11 +33,16 @@ async function harness(t: TestContext) {
             // 画布上停在旧图：制作台把关键帧换成了 image:fresh。
             storyboardShots: [{ id: "S1", duration: 2, referenceBindingId: "slot" }],
             referenceBindings: [{ id: "slot", role: "storyboard", mediaType: "image", storageKey: "image:old" }],
-        }] } }],
+        }] } }, ...(duplicate ? [{ id: "other", type: "minimax-h3:video", metadata: { segments: [{
+            id: "clip-1", duration: 9, productionClipProjection: { targetId: "CLIP-2" },
+        }] } }] : [])],
         connections: [],
     } as never);
     db.db.prepare("INSERT INTO canvas_productions (project_id, revision, draft_json, published_json, published_version, updated_at) VALUES (?,?,?,?,?,?)")
-        .run("canvas", 7, JSON.stringify(draft), null, 0, new Date().toISOString());
+        .run("canvas", 7, JSON.stringify(duplicate ? { ...draft, director: { ...draft.director, source: { ...draft.director.source,
+            shots: [...draft.director.source.shots, { id: "S2", duration_frames: 192 }],
+            segments: [...draft.director.source.segments, { id: "CLIP-2", shot_ids: ["S2"] }],
+        } } } : draft), null, 0, new Date().toISOString());
     const { app } = startServer(db, { url: "http://127.0.0.1", token: "fixture-token", port: 0, origins: [] }, { stores });
     const server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -68,4 +73,15 @@ test("clips without an authored keyframe are not reported, and unknown canvases 
     assert.deepEqual((await scoped.json() as { tracks: Record<string, unknown> }).tracks, {});
     const missing = await request(`/canvas/projects/nope/storyboard-track`);
     assert.equal(missing.status, 404);
+});
+
+test("node-scoped track reads preserve same-named Clips; an ambiguous unscoped read is rejected", async t => {
+    const request = await harness(t, true);
+    for (const [id, expected] of [["h3", 2], ["other", 8]] as const) {
+        const body = await (await request("/canvas/projects/canvas/storyboard-track?nodeId=" + id)).json();
+        assert.equal(body.tracks["clip-1"].duration, expected);
+    }
+    const ambiguous = await request("/canvas/projects/canvas/storyboard-track");
+    assert.equal(ambiguous.status, 409);
+    assert.equal((await ambiguous.json()).code, "AMBIGUOUS_SEGMENT_ID");
 });

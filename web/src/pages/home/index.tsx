@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App, Button, Drawer, Empty, Input, Modal, Popconfirm, Progress, Skeleton, Tag } from "antd";
-import { ArrowRight, Clapperboard, ImagePlus, LayoutGrid, Pencil, RefreshCw, Trash2, Workflow, Sparkles } from "lucide-react";
+import { ArrowRight, Clapperboard, FolderOpen, ImagePlus, LayoutGrid, Pencil, RefreshCw, Trash2, Workflow, Sparkles } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { nanoid } from "nanoid";
@@ -406,8 +406,8 @@ function HomeWorkbench() {
     );
 
     const creationActions = (
-        <section className={hasWork ? "flex flex-wrap items-center gap-2" : "mb-5 grid gap-3 sm:grid-cols-2"} aria-label={t("productionCanvas.entryTitle")}>
-            {[{ path: "/drama-studio", title: "dramaEntry", description: "dramaEntryHint", icon: Clapperboard }, { path: "/canvas", title: "canvasEntry", description: "canvasEntryHint", icon: LayoutGrid }].map(({ path, title, description, icon: Icon }) => (
+        <section className={hasWork ? "flex flex-wrap items-center gap-2" : "mb-5 grid gap-3 sm:grid-cols-3"} aria-label={t("productionCanvas.entryTitle")}>
+            {[{ path: "/drama-studio", title: "dramaEntry", description: "dramaEntryHint", icon: Clapperboard }, { path: "/canvas", title: "canvasEntry", description: "canvasEntryHint", icon: LayoutGrid }, { path: "/drama-studio?source=folder", title: "folderEntry", description: "folderEntryHint", icon: FolderOpen }].map(({ path, title, description, icon: Icon }) => (
                 <Link
                     key={path}
                     to={path}
@@ -435,7 +435,7 @@ function HomeWorkbench() {
         return () => { document.body.style.overflow = previous; };
     }, [threadOverlayOpen]);
     // 画布覆盖层（z-900）打开时同样给出制作台/画布视图切换器：首页没有制作台工作台，
-    // 「切回制作台视图」按当前画布归属导航——分集画布进分集制作台，共享资产画布进剧目规划。
+    // 「切回制作台视图」按当前画布归属导航——分集画布进分集制作台，共享资产画布进新版制作台。
     const overlayOwner = overlayProjectId ? data.canvasOwners.get(overlayProjectId) : undefined;
     const overlayEpisode = overlayProjectId ? data.canvasEpisodes.get(overlayProjectId) : undefined;
     const canSwitchToProduction = Boolean(canvasHost?.visible && overlayProjectId && (overlayOwner || overlayEpisode));

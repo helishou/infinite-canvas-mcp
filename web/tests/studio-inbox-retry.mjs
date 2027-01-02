@@ -29,7 +29,7 @@ try {
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: { width: 1450, height: 900 } });
-    const writes = [], errors = [], done = new Set();
+    const writes = [], originalTaskReads = [], errors = [], done = new Set();
     let refuseB = true;
     let dropA = false;
     let retryVersion;
@@ -57,9 +57,14 @@ try {
             { id: "old-prompt", projectId: "canvas4", nodeId: "text-node", segmentId: "PROMPT", platform: "canvas-text", status: "failed", error: "Hermes ACP session/prompt 超时" },
             { id: "old-video", runtimeTaskId: "old-engine-task", projectId: "canvas4", nodeId: "h3", segmentId: "physical-video", platform: "comfyui", status: "failed", error: "查询 ComfyUI 任务状态失败" },
         ];
-        if (url.pathname === "/tasks" && url.searchParams.get("taskId") === "old-engine-task") json.tasks = [
-            { id: "old-engine-task", kind: "canvas-video", projectId: "canvas4", nodeId: "h3", segmentId: "physical-video", status: "running", params: { engineObservationBlocked: true } },
-        ];
+        if (url.pathname === "/tasks/old-engine-task" || (url.pathname === "/tasks" && url.searchParams.get("taskId") === "old-engine-task")) {
+            const view = url.searchParams.get("view");
+            originalTaskReads.push({ method: request.method(), path: url.pathname, view });
+            if (request.method() === "GET" && url.pathname === "/tasks/old-engine-task" && view === "receipt") {
+                json.task = { id: "old-engine-task", kind: "canvas-video", projectId: "canvas4", nodeId: "h3", segmentId: "physical-video",
+                    status: "running", params: { engineObservationBlocked: true } };
+            }
+        }
         if (url.pathname === "/drama/demo/pipeline/retry-job") {
             const { jobId } = request.postDataJSON();
             if (jobId === "job-real-b" && refuseB) return route.fulfill({ status: 409, json: { ok: false, error: "该项状态已变化" } });
@@ -79,6 +84,7 @@ try {
     await inbox.getByRole("button", { name: "检查原任务", exact: true }).click();
     const dialog = page.getByRole("dialog");
     await dialog.getByText("原任务状态尚不能确认", { exact: false }).waitFor();
+    assert.deepEqual(originalTaskReads, [{ method: "GET", path: "/tasks/old-engine-task", view: "receipt" }]);
     assert.deepEqual(writes, []);
     await dialog.getByRole("button", { name: "OK", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });

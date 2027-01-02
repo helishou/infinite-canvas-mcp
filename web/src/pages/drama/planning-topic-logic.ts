@@ -34,46 +34,6 @@ export function topicFromLegacy(topic: DramaTopic): DramaTopic {
     return { ...topic, themes, gender };
 }
 
-export type PlanningStepKey = "topic" | "outline" | "script" | "assets" | "shots" | "package";
-export const PLANNING_STEPS: PlanningStepKey[] = ["topic", "outline", "script", "assets", "shots", "package"];
-
-export type PlanningStepState = { key: PlanningStepKey; labelKey: string; done: boolean; target: "tab" | "episode" };
-
-/**
- * 步骤条只报能派生的完成度：
- * 选题/大纲/剧本/资产 都从剧目级字段算；分镜与导演包在分集制作里，只做入口不猜状态。
- */
-export function planningStepStates(input: {
-    topic: DramaTopic;
-    outline: string;
-    worldContext: string;
-    episodeCount: number;
-    episodesWithScript: number;
-    assetCount: number;
-}): PlanningStepState[] {
-    const done: Record<PlanningStepKey, boolean> = {
-        topic: (input.topic.themes?.length || 0) > 0 || Boolean(String(input.topic.theme || "").trim()),
-        outline: Boolean(String(input.outline || "").trim()) && Boolean(String(input.worldContext || "").trim()),
-        script: input.episodeCount > 0 && input.episodesWithScript >= input.episodeCount,
-        assets: input.assetCount > 0,
-        // 分镜与导演包在分集制作里，剧目级拿不到真实镜头数；
-        // 这里只当入口，不能拿「有分集画布」冒充分镜已完成（建集就带画布，会永远假绿）。
-        shots: false,
-        package: false,
-    };
-    return PLANNING_STEPS.map((key) => ({
-        key,
-        labelKey: `planningSteps.${key}`,
-        done: done[key],
-        target: key === "shots" || key === "package" ? "episode" : "tab",
-    }));
-}
-
-/** 下一步：第一个没完成的步骤；全完成返回 null。 */
-export function nextPlanningStep(states: readonly PlanningStepState[]) {
-    return states.find((state) => !state.done)?.key ?? null;
-}
-
 /** 画风没选时，用它把已存在的老值补进选项，避免选中态丢失。 */
 export function artStyleOptions(current: string) {
     const options: string[] = [...TOPIC_OPTIONS.artStyle];

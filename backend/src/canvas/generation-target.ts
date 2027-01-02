@@ -248,6 +248,7 @@ export function prepareCanvasGenerationTarget(
     const project = stores.projects.get(command.projectId);
     const source = project && records(project.nodes).find((node) => String(node.id || "") === command.nodeId);
     if (!project || !source) throw new Error(`画布${modeLabel(command.mode)}生成目标不存在，未启动模型`);
+    if (source.metadata?.sharedAssetHistoricalAlias) throw new Error("历史共享节点已建立来源映射，请在权威源节点生成");
 
     if (command.loopOutput) {
         if (command.mode === "image") return prepareLoopImageOutput(stores, project, source, command, taskId);

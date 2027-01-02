@@ -56,9 +56,6 @@ export const DRAMA_LEVEL_JOBS = STAGE_REGISTRY.filter(spec => spec.scope === "dr
 export const STAGE_JOBS = STAGE_REGISTRY.filter(spec => spec.scope === "episode").map(spec => ({ stage: spec.stage, kind: spec.kind }));
 /** 每个作业阶段的前置阶段（严格保序；auto 只跳过审批闸门，不跳过真实前置作业）。 */
 export const STAGE_REQUIRES: Record<string, string[]> = Object.fromEntries(STAGE_REGISTRY.map(spec => [spec.stage, spec.requires]));
-/** 阶段先后顺序（自愈时判断「这个失败是否还挡着后面的作业」）。 */
-const STAGE_ORDER = STAGE_REGISTRY.map(spec => String(spec.stage));
-export const stageRank = (stage: string) => { const index = STAGE_ORDER.indexOf(String(stage || "")); return index < 0 ? STAGE_ORDER.length : index; };
 /** 集级阶段中文名（与段级「段 N · 视频提示词 / 视频」区分粒度）。 */
 export const STAGE_LABEL: Record<string, string> = Object.fromEntries(STAGE_REGISTRY.map(spec => [spec.stage, spec.label]));
 export const STAGE_SHORT_LABEL: Record<string, string> = Object.fromEntries(STAGE_REGISTRY.map(spec => [spec.stage, spec.shortLabel]));

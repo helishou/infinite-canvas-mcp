@@ -1,101 +1,25 @@
+import { createHash } from "node:crypto";
+import { readEpisodeProductionCost } from "../drama/episode-production-cost.js";
+import {directorVisualRepairInput,directorVisualRepairPath} from "@basketikun/canvas-agent/drama/director-review-api";
+import {prepareDirectorVisualRepair,prepareEditedVisualRepair} from "../drama/director-prompt-audit.js";
+import type {EpisodeProductionService} from "../drama/production.js";
+import { prepareDialogueRepair } from "./clip-dialogue-audit-routes.js";
+import { ReviewConflict } from "../drama/pipeline/episode-readiness.js";
 /**
  * 全自动流水线 HTTP 路由（对齐影策 /api/dramas/:id/start、/pause、approve、release、retry-failed）。
  * 由 index.ts 注入已 startLoop 的 DramaPipeline 实例。
  */
-import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { Router } from "express";
 import { z } from "zod";
+import { StaleSegmentStop } from "../drama/pipeline/segment-stop.js";
 import { StaleRetryError } from "../drama/pipeline/execution.js";
 import type { DramaPipeline } from "../drama/pipeline.js";
 import type { BackendDatabase } from "../db.js";
 import { adoptSharedAssetImage, bindPipelineAssetImage, restoreAssetsFromCanvas } from "../drama/pipeline-asset-image.js";
-import { adoptTake, listTakes, recordTake } from "../drama/clip-video-versions.js";
+import { adoptTakeAsCanvasSelection, listTakes, recordTake } from "../drama/clip-video-versions.js";
 
-/** 写作技能引用：name/title/path 对齐前端 SkillRef；content/instruction 允许前端预解析后直传。 */
-const pipelineTextSkillSchema = z.object({
-    name: z.string(),
-    title: z.string().optional(),
-    path: z.string().optional(),
-    content: z.string().optional(),
-    instruction: z.string().optional(),
-});
-
-/** 制作设置运行期选项契约（budgetMicrocredits 为影策同名预算上限，0/不设=不限）。 */
-export const pipelineOptionsSchema = z.object({
-    /** 排空开关：false=停止派发新作业，在途照常收敛（对齐影策 IsDraining）。 */
-    acceptingWork: z.boolean().optional(),
-    storyboardModel: z.string().optional(),
-    assetExtractModel: z.string().optional(),
-    videoPromptModel: z.string().optional(),
-    planModel: z.string().optional(),
-    bibleModel: z.string().optional(),
-    scriptModel: z.string().optional(),
-    imageResolution: z.enum(["1k", "2k", "4k"]).optional(),
-    // 剧目级段视频分辨率档位（影策 videoResolution）：短边像素档 + 画幅，联动写进 H3 段真实出片参数。
-    videoResolution: z.enum([...DRAMA_VIDEO_RESOLUTION_TIERS, ""]).optional(),
-    videoAspectRatio: z.enum(["16:9", "9:16"]).optional(),
-    sampleMode: z.boolean().optional(),
-    textThinking: z.object({ plan: z.string().optional(), storyboard: z.string().optional(), extract: z.string().optional(), prompt: z.string().optional() }).optional(),
-    // 影策 PromptRules：表演强度/运镜动感 1-10 档，全自动 runPrompts 映射为 5 档文字注入 style/cameraMotion。
-    // performanceIntensity 是前端设置项原名，作为兼容别名一并接受。
-    performance: z.number().int().min(1).max(10).optional(),
-    performanceIntensity: z.number().int().min(1).max(10).optional(),
-    cameraDynamics: z.number().int().min(1).max(10).optional(),
-    // 开篇钩子/结尾悬念：全自动 script-proposal 透传的创作方向。
-    hook: z.string().optional(),
-    cliffhanger: z.string().optional(),
-    // 写作技能（拆镜/提示词步骤）：不落库，仅本次运行期透传。
-    textSkills: z.object({
-        extract: pipelineTextSkillSchema.optional().nullable(),
-        storyboard: pipelineTextSkillSchema.optional().nullable(),
-        prompt: pipelineTextSkillSchema.optional().nullable(),
-    }).optional(),
-    videoModel: z.string().optional(),
-    imageModelsByKind: z.object({ character: z.string().optional(), scene: z.string().optional(), prop: z.string().optional() }).optional(),
-    referenceLimit: z.number().int().min(0).max(20).optional(),
-    independent: z.boolean().optional(),
-    storyboardRules: z.object({
-        episodeSeconds: z.number().optional(),
-        segmentMode: z.enum(["auto", "fixed", "range"]).optional(),
-        segmentRange: z.object({ min: z.number(), max: z.number() }).optional(),
-        dialogueDensity: z.string().optional(),
-        transitionMode: z.string().optional(),
-        transitionMs: z.number().optional(),
-        pacing: z.string().optional(),
-    }).optional(),
-    // 影策 DramaSettings.Concurrency：单值，text/image/video/render 四池各自独立计数。
-    concurrency: z.number().int().min(1).max(16).optional(),
-    // 参考图提示词模板（制作设置「角色/场景/默认提示词」）：空则用内置方案模板拼装。
-    assetPromptTemplates: z.object({
-        default: z.string().max(8000).optional(),
-        character: z.string().max(8000).optional(),
-        scene: z.string().max(8000).optional(),
-        prop: z.string().max(8000).optional(),
-    }).optional(),
-    // 预算上限（影策 budgetMicrocredits，单位微积分）：0/不设=不限；累计生成花费达限自动暂停流水线。
-    budgetMicrocredits: z.number().min(0).optional(),
-}).partial();
-
-const startSchema = z.object({
-    reviewMode: z.enum(["auto", "sample", "every"]).default("auto"),
-    mediaMode: z.enum(["auto", "manual"]).default("auto"),
-    options: pipelineOptionsSchema.optional(),
-    // 用户在制作台亲手点名的集：plan 对这些集放宽「老集不自动编排」闸门。
-    episodes: z.array(z.string().min(1)).optional(),
-}).strict();
-
-const rewritePromptsSchema = z.object({ episodeId: z.string().min(1), segments: z.array(z.number().int().nonnegative()).optional() }).strict();
-const rewriteScriptSchema = z.object({
-    episodeId: z.string().min(1),
-    instruction: z.string().optional(),
-    model: z.string().optional(),
-    options: z.record(z.unknown()).optional(),
-}).strict();
-
-const approveSchema = z.object({ episodeId: z.string().min(1) }).strict();
-const jobIdSchema = z.object({ jobId: z.string().min(1) }).strict();
-const manualRetrySchema = jobIdSchema.extend({ retryVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
-const releaseSchema = z.object({ target: z.enum(["assets", "episodes", "all"]).default("all") }).strict();
+import { pipelineOptionsSchema, PIPELINE_STATUS_SUFFIX, pipelineRoutes, pipelineRoute, PIPELINE_REWRITE_SCRIPT_PATH, PIPELINE_REWRITE_PROMPTS_PATH, rewritePromptsSchema, rewriteScriptSchema } from "@basketikun/canvas-agent/drama/pipeline-api";
+export { pipelineOptionsSchema };
 const bindAssetImageSchema = z.object({
     episodeId: z.string().min(1),
     assetId: z.string().min(1),
@@ -112,6 +36,7 @@ const adoptSharedAssetImageSchema = z.object({
     assetId: z.string().optional(),
     taskId: z.string().optional(),
     imageId: z.string().optional(),
+    operationId: z.string().trim().min(1).max(200).optional(),
 }).strict();
 
 const takeInputSchema = z.object({
@@ -119,6 +44,7 @@ const takeInputSchema = z.object({
     kind: z.enum(["video", "final", "cast"]), storageKey: z.string().min(1),
     taskId: z.string().optional(), sha256: z.string().optional(), title: z.string().optional(), segmentId: z.string().optional(),
     durationMs: z.number().int().nonnegative().nullable().optional(),
+    lineage: z.object({kind:z.enum(["audio_repair","manual_edit"]),sourceStorageKey:z.string().min(1),sourceSha256:z.string().regex(/^[a-f0-9]{64}$/i),operationId:z.string().min(1)}).strict().optional(),
 }).strict();
 const takeAdoptSchema = z.object({
     episodeId: z.string().min(1), ownerId: z.string().min(1),
@@ -139,10 +65,10 @@ export function summarizeSegmentJobs(segmentJobs: ReadonlyArray<Record<string, u
     return { total: segmentJobs.length, byStatus, nextRead: { tool: "canvas_next", note: "段级明细请按集读取；此摘要只给数量与状态分布" } };
 }
 
-export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipeline, db?: BackendDatabase) {
+export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipeline, db?: BackendDatabase, production?:EpisodeProductionService) {
     // 一键全自动启动（幂等；影策 create(start:true) 的等价物）
-    router.post("/drama/:dramaId/pipeline/start", async (req, res) => {
-        const parsed = startSchema.safeParse(req.body || {});
+    router.post(pipelineRoute("start"), async (req, res) => {
+        const parsed = pipelineRoutes.start.schema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => i.message).join("; ") });
         try {
             const result = await pipeline.start(String(req.params.dramaId), parsed.data);
@@ -152,7 +78,7 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
 
     // 制作设置页保存时热更新运行选项：视频模型同时写进各分集 Clip，
     // 不必等到下一次「开始制作」才生效。
-    router.post("/drama/:dramaId/pipeline/options", async (req, res) => {
+    router.post(pipelineRoute("options"), async (req, res) => {
         const parsed = pipelineOptionsSchema.safeParse(req.body?.options ?? req.body ?? {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => i.message).join("; ") });
         try {
@@ -163,12 +89,14 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
 
     // 暂停（影策 /pause 等价物）：停派发 + 在跑作业退回可恢复排队 + 请求取消本剧在跑画布任务。
     // 返回暂停摘要（pausedJobs/canceledTasks/failedTasks…），连续暂停幂等。
-    router.post("/drama/:dramaId/pipeline/pause", async (req, res) => {
+    router.post(pipelineRoute("pause"), async (req, res) => {
         try { res.json({ ok: true, ...await pipeline.pause(String(req.params.dramaId)) }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
-    router.post("/drama/:dramaId/pipeline/resume", async (req, res) => {
-        try { await pipeline.resume(String(req.params.dramaId)); res.json({ ok: true }); }
+    router.post(pipelineRoute("resume"), async (req, res) => {
+        const parsed = pipelineRoutes.resume.schema.safeParse({ scope: req.body?.scope });
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "scope 无效" });
+        try { await pipeline.resume(String(req.params.dramaId), parsed.data.scope); res.json({ ok: true }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
@@ -179,6 +107,14 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         try {
             const history = String(req.query.history || "") === "1";
             const dramaId = String(req.params.dramaId);
+            if (req.query.view === "episode_cost") {
+                if (!db || typeof req.query.episodeId !== "string" || !req.query.episodeId.trim())
+                    return void res.status(400).json({ ok:false,error:"需要明确的 episodeId 与数据库" });
+                return void res.json({ok:true,cost:readEpisodeProductionCost(db,dramaId,req.query.episodeId)});
+            }
+            if (req.query.view === "episode_progress" && typeof req.query.episodeId === "string") {
+                return void res.json({ ok: true, progress: await pipeline.episodeProgress(dramaId, String(req.query.episodeId)) });
+            }
             // A single owner-scoped snapshot filters live jobs and the previous async projection.
             const activeEpisodeIds = db?.activeEpisodeIds(dramaId);
             const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, activeEpisodeIds });
@@ -203,9 +139,26 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
                 // A cached failure or an older task must never replace a live retry identity.
                 if ((live?.status === "failed" || (row.jobId && row.status === "failed"))
                     && (!live || live.jobId !== row.jobId || live.retryVersion !== row.retryVersion)) continue;
-                byRowId.set(id, row);
+                if (!live) { byRowId.set(id, row); continue; }
+                // Keep current lifecycle and blocker together; cached details may describe
+                // a previous poll/retry for the same Clip. A channel wait needs the exact receipt.
+                if (live.jobId !== row.jobId || live.status !== row.status || live.attempt !== row.attempt
+                    || String(live.runtimeTaskId || "") !== String(row.runtimeTaskId || "")) continue;
+                const channelWait = row.waitKind === "channel" && !!live.runtimeTaskId
+                    && (!live.waitKind || live.waitKind === "dispatch");
+                byRowId.set(id, {
+                    ...row, ...live, label: row.label || live.label,
+                    runtimeTaskId: live.runtimeTaskId,
+                    error: live.status === "failed" && !live.waitKind ? live.error || row.error : live.error,
+                    createdAt: live.createdAt || row.createdAt, startedAt: live.startedAt || row.startedAt,
+                    finishedAt: live.finishedAt || row.finishedAt, durationMs: live.durationMs ?? row.durationMs,
+                    waitKind: channelWait ? row.waitKind : live.waitKind,
+                    waitReason: channelWait ? row.waitReason : live.waitReason || (live.status === "canceled" ? row.waitReason : null),
+                });
             }
-            const mergedSegmentJobs = [...byRowId.values()];
+            const episodeId = typeof req.query.episodeId === "string" ? req.query.episodeId.trim() : "";
+            const mergedSegmentJobs = [...byRowId.values()].filter(row => !episodeId || String(row.episodeId || "") === episodeId);
+            if (episodeId && Array.isArray(result.jobs)) result.jobs = result.jobs.filter(job => String(job.episodeId || "") === episodeId);
             result.segmentJobs = segmentJobsDetail ? mergedSegmentJobs as never : undefined;
             if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(mergedSegmentJobs) as never;
             // 响应后异步刷新段队列缓存（不 await：不阻塞本次状态返回）。
@@ -215,84 +168,117 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             res.json({ ok: true, ...result });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     };
-    router.get("/drama/:dramaId/pipeline/status", pipelineStatus);
+    router.get("/drama/:dramaId" + PIPELINE_STATUS_SUFFIX, pipelineStatus);
     // 状态别名：GET /drama/:id/pipeline 与 /pipeline/status 返回同一份数据（含 pause.reason / pause.lastResult）。
     router.get("/drama/:dramaId/pipeline", pipelineStatus);
 
     // 强制重写段提示词：忽略画布已有的旧 prompt，逐段用真 LLM 重写并 update_h3_segment 写回。
-    router.post("/drama/pipeline/prompts/rewrite", async (req, res) => {
+    router.post(PIPELINE_REWRITE_PROMPTS_PATH, async (req, res) => {
         const parsed = rewritePromptsSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
-        try { res.json({ ok: true, ...await pipeline.rewritePrompts(parsed.data.episodeId, parsed.data.segments) }); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        try { res.json({ ok: true, ...await pipeline.rewritePrompts(parsed.data.episodeId, parsed.data.segments, parsed.data.dramaId) }); }
+        catch (error) { const message = error instanceof Error ? error.message : String(error); res.status(400).json({ ok: false, error: message, ...(message.startsWith("EPISODE_DRAMA_MISMATCH:") ? { code: "EPISODE_DRAMA_MISMATCH" } : {}) }); }
     });
 
     // 按章编辑原文 →「确定(保存并重新改编)」：重置本集 script/assets/prompts/video/render 作业并
     // 重入队 script（对齐影策 rescript），script 作业内清旧分镜→按新稿重拆→promoteToCanvas 同步画布。
-    router.post("/drama/pipeline/script/rewrite", async (req, res) => {
+    router.post(PIPELINE_REWRITE_SCRIPT_PATH, async (req, res) => {
         const parsed = rewriteScriptSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
         try {
             res.json({ ok: true, ...await pipeline.rescript(parsed.data.episodeId, {
-                instruction: parsed.data.instruction, model: parsed.data.model, options: parsed.data.options,
+                instruction: parsed.data.instruction, model: parsed.data.model, options: parsed.data.options, expectedDramaId: parsed.data.dramaId,
+                sharedAssetDecisions: parsed.data.sharedAssetDecisions,
             }) });
-        } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        } catch (error) { const message = error instanceof Error ? error.message : String(error); res.status(400).json({ ok: false, error: message, ...(message.startsWith("EPISODE_DRAMA_MISMATCH:") ? { code: "EPISODE_DRAMA_MISMATCH" } : {}) }); }
     });
 
     // 手动逐段生成（影策 segments/generate）：服务端统一校验审阅/模型/预算闸门后入队，前端不再直连画布绕过。
-    router.post("/drama/:dramaId/pipeline/segments/generate", async (req, res) => {
-        const parsed = z.object({
-            episodeId: z.string().min(1),
-            segmentIds: z.array(z.string().min(1)).min(1),
-        }).strict().safeParse(req.body || {});
-        if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 与 segmentIds 必填" });
+    router.post(pipelineRoute("generate_segments"), async (req, res) => {
+        const parsed = pipelineRoutes.generate_segments.schema.safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "请指定分集，并提供段列表或完整的整集生成参数" });
         try {
-            res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, parsed.data.segmentIds) });
+            if ("delivery" in parsed.data) {
+                const result = await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, [], parsed.data.delivery);
+                return void res.json({ ok: result.ready !== false, ...result });
+            }
+            const dramaId=String(req.params.dramaId);
+            const evidence=parsed.data.dialogueRepair;
+            if (evidence && (!db || parsed.data.segmentIds.length!==1)) throw new Error("对白返修仅允许一个明确且可验证的片段");
+            const guard=evidence && db ? await prepareDialogueRepair(db,dramaId,parsed.data.episodeId,parsed.data.segmentIds[0],evidence) : undefined;
+            const result = await pipeline.generateSegments(dramaId, parsed.data.episodeId, parsed.data.segmentIds,undefined,guard,undefined,parsed.data.manualSavedInput === true);
+            res.json({ ok: result.ready !== false, ...result });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
+    // Explicit visual repair reuses the same scheduler; no duplicate
+    // generation contract or independent runtime is introduced.
+    router.post(directorVisualRepairPath(),async(req,res)=>{
+        try{
+            if(!production||!db)throw new Error("视觉返修入口尚未就绪");
+            const input=directorVisualRepairInput.parse(req.body);
+            const dramaId=String(req.params.dramaId);
+            const guard=input.editOperationId?prepareEditedVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis,input.editOperationId)
+                :prepareDirectorVisualRepair(production,dramaId,input.episodeId,input.targetId,input.basis);
+            const operationId="director-visual-repair:"+createHash("sha256").update(JSON.stringify([dramaId,input.episodeId,input.targetId,input.basis,...(input.editOperationId?[input.editOperationId]:[])])).digest("hex");
+            const result = await pipeline.generateSegments(dramaId,input.episodeId,[input.targetId],undefined,guard,{operationId,basis:input.basis,editOperationId:input.editOperationId});
+            res.json({ok:result.ready!==false,...result});
+        }catch(error){
+            const code=(error as {code?:string})?.code;
+            res.status(code==="DIRECTOR_REVIEW_CHANGED"?409:400).json({ok:false,error:error instanceof Error?error.message:String(error),...(code?{code}:{})});
+        }
+    });
+
     // 闸门放行（影策 /episodes/:eid/approve）
-    router.post("/drama/:dramaId/pipeline/approve", (req, res) => {
-        const parsed = approveSchema.safeParse(req.body || {});
+    router.post(pipelineRoute("approve"), (req, res) => {
+        const parsed = pipelineRoutes.approve.schema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
-        try { pipeline.approve(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        try {
+            const receipt = pipeline.approve(String(req.params.dramaId), parsed.data.episodeId, parsed.data);
+            res.json({ ok: true, receipt });
+        } catch (error) {
+            if (error instanceof ReviewConflict) return void res.status(error.code === "REVIEW_CONTENT_CHANGED" || error.code === "REVIEW_OPERATION_CONFLICT" ? 409 : 400)
+                .json({ ok: false, code: error.code, error: error.message, readiness: error.readiness });
+            res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+        }
     });
 
     // 撤销审批：制作稿 reviewApproval.approved=false / revokedAt 后，流水线闸门同步回退。
-    router.post("/drama/:dramaId/pipeline/revoke", (req, res) => {
-        const parsed = approveSchema.safeParse(req.body || {});
+    router.post(pipelineRoute("revoke"), (req, res) => {
+        const parsed = pipelineRoutes.revoke.schema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
         try { pipeline.revokeApproval(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
     // 媒体放行（影策 /media/release）
-    router.post("/drama/:dramaId/pipeline/release", (req, res) => {
-        const parsed = releaseSchema.safeParse(req.body || {});
+    router.post(pipelineRoute("release"), (req, res) => {
+        const parsed = pipelineRoutes.release.schema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "target 无效" });
         try { pipeline.releaseMedia(String(req.params.dramaId), parsed.data.target); res.json({ ok: true }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
     // 失败重试（影策 /retry-failed）
-    router.post("/drama/:dramaId/pipeline/retry-failed", (req, res) => {
+    router.post(pipelineRoute("retry_failed"), (req, res) => {
         try { res.json({ ok: true, ...pipeline.retryFailed(String(req.params.dramaId)) }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     // 人工单作业重试：只有用户点击才绕过熔断上限，重置 attempt 后重新入队。
-    router.post("/drama/:dramaId/pipeline/retry-job", (req, res) => {
-        const parsed = manualRetrySchema.safeParse(req.body || {});
+    router.post(pipelineRoute("retry_job"), (req, res) => {
+        const parsed = pipelineRoutes.retry_job.schema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "作业 ID 或失败记录标识无效" });
         try { res.json(pipeline.retryJobManually(String(req.params.dramaId), parsed.data.jobId, parsed.data.retryVersion)); }
-        catch (error) { res.status(error instanceof StaleRetryError ? 409 : 400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        catch (error) { res.status(error instanceof StaleRetryError ? 409 : 400).json({ ok: false, ...(error instanceof StaleRetryError ? { code: "PIPELINE_RETRY_STALE" } : {}), error: error instanceof Error ? error.message : String(error) }); }
     });
     // 人工取消单条作业：只作用于该剧目这一条，不暂停整条流水线，也不触碰其它集。
-    router.post("/drama/:dramaId/pipeline/cancel-job", (req, res) => {
-        const parsed = jobIdSchema.safeParse(req.body || {});
+    router.post(pipelineRoute("cancel_job"), async (req, res) => {
+        const parsed = pipelineRoutes.cancel_job.schema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
-        try { res.json(pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        try { res.json(parsed.data.stopVersion
+            ? await pipeline.stopSegmentJob(String(req.params.dramaId), parsed.data.jobId, parsed.data.stopVersion)
+            : pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
+        catch (error) { res.status(error instanceof StaleSegmentStop ? 409 : 400).json({ ok: false, ...(error instanceof StaleSegmentStop ? { code: "PIPELINE_STOP_STALE" } : {}), error: error instanceof Error ? error.message : String(error) }); }
     });
 
     // 全自动流水线资产参考图写回：draft/published.director.assets[assetId] + 实体节点 metadata。
@@ -338,9 +324,8 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         const parsed = takeAdoptSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ") });
         try {
-            const ok = adoptTake(db, parsed.data.episodeId, parsed.data.ownerId, parsed.data.kind, parsed.data.version);
-            if (!ok) return void res.status(400).json({ ok: false, error: "版本不存在" });
-            res.json({ ok: true });
+            const result = adoptTakeAsCanvasSelection(db, parsed.data);
+            res.json({ ok: true, ...result });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     router.get("/drama/pipeline/takes", (req, res) => {

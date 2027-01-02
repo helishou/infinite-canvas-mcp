@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
-import { HermesAcpClient } from "./hermes-client.js";
+import { HermesAcpClient, HERMES_ACP_PROMPT_WINDOW_MS } from "./hermes-client.js";
 import { HermesAgent } from "./hermes-agent.js";
 
 // 真实子进程 + JSON-RPC stdio；IPC 只用于观察请求、控制回包顺序。无需 Hermes、账号或网络。
@@ -22,7 +22,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 });
 `;
 type Frame = Record<string, any>;
-const windowMs = 15 * 60_000;
+const windowMs = HERMES_ACP_PROMPT_WINDOW_MS;
 const chunk = (sessionId: string, text: string) => ({ method: "session/update", params: {
     sessionId, update: { sessionUpdate: "agent_message_chunk", messageId: "reply", content: { type: "text", text } },
 } });
@@ -163,6 +163,23 @@ test("主动取消只清理本会话审批，不把 -32603 或残片当成功；
     assert.deepEqual(f.frames.filter(x => !x.method).map(x => x.result.outcome), [{ outcome: "cancelled" }, { outcome: "selected", optionId: "yes" }]);
 });
 
+test("恢复旧 Hermes 会话时，先切换本轮所选模型再发送", { timeout: 8000 }, async t => {
+    const f = fixture(t);
+    const db = new Map<string, unknown>([["ai.config", { channels: [{ id: "fixture", kind: "hermes", models: [{ name: "old" }, { name: "new" }] }] }]]);
+    const agent = new HermesAgent({ get: key => db.get(key), set: (key, value) => db.set(key, structuredClone(value)) }, "http://127.0.0.1:1", "fake");
+    const { id } = agent.startThread(process.cwd(), "fixture::old");
+    (db.get("agent.hermes.thread:" + id) as Frame).sessionId = "saved-session";
+    await agent.warm();
+
+    const turn = agent.run("换模型", f.emit, [], { threadId: id, model: "fixture::new" });
+    const request = await f.prompt("换模型");
+    const updates = f.frames.filter(frame => frame.method === "session/load" || frame.method === "session/set_model" || frame.method === "session/prompt");
+    assert.deepEqual(updates.map(frame => frame.method), ["session/load", "session/set_model", "session/prompt"]);
+    assert.deepEqual(updates[1].params, { sessionId: "saved-session", modelId: "new" });
+    await f.send({ id: request.id, result: { stopReason: "end_turn" } });
+    await turn;
+});
+
 test("导演历史保留原始提问、未完成文本和真实错误，读取进行中的会话不伪造中断", { timeout: 8000 }, async t => {
     const f = fixture(t);
     const db = new Map<string, unknown>([["ai.config", { channels: [{ id: "test", kind: "hermes", models: [{ name: "fake" }] }] }]]);
@@ -204,8 +221,11 @@ test("导演与静默任务共用连接不串审批、输出或回合；预取�
     const first = await f.prompt("主会话");
     const opts = { cwd: process.cwd(), prompt: "静默", schema: { type: "object" }, onThread() {} };
     await assert.rejects(agent.structured({ ...opts, signal: AbortSignal.abort() }), { name: "AbortError" });
-    const job = agent.structured({ ...opts, permissionMode: "full" });
+    const job = agent.structured({ ...opts, permissionMode: "full", textOnly: true });
     const second = await f.waitFor(frame => frame.method === "session/prompt" && frame.id !== first.id);
+    const sessions = f.frames.filter(frame => frame.method === "session/new");
+    assert.equal(sessions[0].params.mcpServers[0].name, "infinite-canvas");
+    assert.deepEqual(sessions[1].params.mcpServers, []);
     const pending = f.nextEvent("codex_approval");
     await f.send(approval(first.params.sessionId, "main"), approval(second.params.sessionId, "job"),
         chunk(first.params.sessionId, "导演"), chunk(second.params.sessionId, '{"ok":true}'));

@@ -111,3 +111,20 @@ test("chapter look honours open ends and falls back to primary when nothing matc
     assert.equal(matchChapterLookIndex(none, [3]), -1, "no match is reported as -1 so callers keep the compiled image");
     assert.equal(matchChapterLookIndex(looks, [30]), 1, "open-ended look matches the first chapter");
 });
+
+test("adding or reordering source outfits doesn't reorder enabled H3 slots or inherit a disabled slot", () => {
+    const outfit = (id: string, enabled: boolean) => ({
+        id, storageKey: `image:${id}`, url: `/media/${id}`, name: id, enabled,
+    });
+    const a = outfit("a", true), b = outfit("b", true), c = outfit("c", false), d = outfit("d", false);
+    const group = { characterName: "苏青璃", characterNodeId: "character", outfitEnabled: true, voiceEnabled: false,
+        outfits: [a, b, c] };
+    const source = { characterName: group.characterName, characterNodeId: group.characterNodeId,
+        characterPrimaryIndex: 0, outfits: [d, b, c, a] };
+    const next = syncH3CharacterGroupSource(group, source)!;
+    assert.deepEqual(next.outfits.filter(item => item.enabled).map(item => [item.id, item.storageKey]), [
+        ["a", "image:a"], ["b", "image:b"],
+    ]);
+    assert.equal(next.outfits.find(item => item.storageKey === "image:d")?.enabled, false);
+    assert.equal(syncH3CharacterGroupSource(next, source), next);
+});

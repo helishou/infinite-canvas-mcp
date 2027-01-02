@@ -414,3 +414,23 @@ test("concurrent browser renames require a decision but unrelated stale edits st
     assert.equal(replay.duplicated, true);
     assert.equal(db.getCanvasProject("canvas")?.title, "本地标题");
 });
+
+test("collaborative Clip prompt edits invalidate the selected video without touching unchanged siblings", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    db.createCanvasProject({ id: "p", connections: [], nodes: [
+        { id: "n", type: "minimax-h3", metadata: { segments: [
+            { id: "a", prompt: "Before", result: "/media/old", resultStorageKey: "old" },
+            { id: "b", prompt: "Sibling", resultStorageKey: "untouched" },
+        ] } },
+    ] });
+    const target = { nodeId: "n", segmentId: "a", field: "prompt" } as const;
+    const document = db.getCanvasText("p", target);
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "text_replace", target, documentId: document.documentId,
+        expectedText: "Before", text: "After" }]);
+    const [a, b] = (db.getCanvasProject("p")!.nodes[0].metadata as any).segments;
+    assert.equal(a.prompt, "After");
+    assert.equal(a.inputOutdated, true);
+    assert.equal(a.resultStorageKey, "old");
+    assert.notEqual(b.inputOutdated, true);
+});

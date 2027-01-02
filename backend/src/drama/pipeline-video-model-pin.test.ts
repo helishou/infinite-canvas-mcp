@@ -16,3 +16,13 @@ test("模型 patch 仍是 Clip 保存值：开关打开并写入 selectedVideoMo
     assert.equal(patch!.selectedVideoModelEnabled, true);
     assert.equal(h3VideoModelPatch("", undefined, undefined), null, "空模型不产生 patch");
 });
+
+test("默认继承策略上的旧模型不等于人工选择，显式 override 及旧版手选仍保留", async () => {
+    const { pinnedClipVideoModel } = await import("./pipeline.js");
+    const clip = { selectedVideoModel: "old::Model" };
+    assert.equal(pinnedClipVideoModel({ ...clip, h3ParameterPolicy: "defaults" }), "");
+    assert.equal(pinnedClipVideoModel(clip, { h3ParameterPolicy: "defaults" }), "");
+    assert.equal(pinnedClipVideoModel({ ...clip, h3ParameterPolicy: "defaults", h3ParameterOverrides: ["selectedVideoModel"] }), "old::Model");
+    assert.equal(pinnedClipVideoModel({ ...clip, h3ParameterPolicy: "overrides" }, { h3ParameterPolicy: "defaults" }), "old::Model");
+    assert.equal(pinnedClipVideoModel(clip), "old::Model");
+});

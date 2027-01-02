@@ -65,12 +65,14 @@ try {
     backendAlias.hostname = backendAlias.hostname === "localhost" ? "127.0.0.1" : "localhost";
     const pages = await Promise.all(contexts.map(async (context) => {
         await context.grantPermissions(["local-network-access"], { origin: web });
-        await context.route("**/*", (route) => {
-            const { origin, pathname } = new URL(route.request().url());
-            if (origin !== backend && origin !== web && origin !== backendAlias.origin) return route.abort();
-            if (/^\/(?:agent\/)?(?:codex|hermes)\//.test(pathname)) return route.fulfill({ json: { ok: true, data: [], nextCursor: null } });
-            return route.continue();
-        });
+        const fixtureOrigins = new Set([backend, web, backendAlias.origin]);
+        // Allowed traffic goes straight to the fixture servers. Do not attach a
+        // context-wide continue handler to requests also intercepted by page routes.
+        await context.route((url) => !fixtureOrigins.has(url.origin), (route) => route.abort());
+        await context.route(
+            (url) => fixtureOrigins.has(url.origin) && /^\/(?:agent\/)?(?:codex|hermes)\//.test(url.pathname),
+            (route) => route.fulfill({ json: { ok: true, data: [], nextCursor: null } }),
+        );
         await context.addInitScript(({ token, backend }) => { if (!localStorage.getItem("backend-url")) { localStorage.setItem("backend-token", token); localStorage.setItem("backend-url", backend); } }, { token: config.token, backend });
         await context.route("**/__canvas_text_test__?*", (route) => route.fulfill({ contentType: "text/html", body: '<html><body><div id="root"></div><script type="module">import RefreshRuntime from "/@react-refresh"; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true; await (await import("/src/lib/canvas/canvas-draft-session.ts")).initializeCanvasDraftSession(); await import("/tests/canvas-text-harness.tsx");</script></body></html>' }));
         const page = await context.newPage();
@@ -695,8 +697,13 @@ try {
     const alias = backendAlias;
     await connectionDialog.getByLabel("后台地址", { exact: true }).fill(alias.origin);
     await connectionDialog.getByRole("button", { name: "连接并重新加载", exact: true }).click();
-    await connectionPage.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click();
-    await connectionPage.waitForURL(web + "/canvas");
+    // The switch reloads the same URL; URL equality alone can match the old document.
+    await Promise.all([
+        connectionPage.waitForEvent("framenavigated", {
+            predicate: (frame) => frame === connectionPage.mainFrame() && frame.url() === web + "/canvas",
+        }),
+        connectionPage.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click(),
+    ]);
     await waitForCanvasApp(connectionPage);
     assert.equal(await connectionPage.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), alias.origin);
     assert.equal(await connectionPeer.evaluate(() => localStorage.getItem("backend-url")), alias.origin);

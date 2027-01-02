@@ -11,7 +11,7 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
 } else {
     test = (await import("node:test")).default as unknown as TestFn;
 }
-import { alignPlannedShotScenes } from "./pipeline.js";
+import { alignPlannedShotScenes, buildSceneSeedsFromStoryboard } from "./pipeline.js";
 
 const scenes = [
     { id: "script-74105f080811", environmentId: "第一章 二害与初遇", title: "第一章 二害与初遇" },
@@ -39,9 +39,57 @@ test("已是剧本场次环境的镜头保持原样，不覆盖显式 sceneEnvir
     assert.equal(aligned, shot);
 });
 
+test("分镜阶段设计的场景登记为 scene_registry 与 asset_plan，场景设定取首镜画面设计", () => {
+    const hash = (value: string) => `h${value.length}`;
+    const designed = "暖金余光从左上斜落，雕花拔步床的床柱与暗金帐幔占据左侧，海窟水光在帐面投出冷蓝波纹。";
+    const seeds = buildSceneSeedsFromStoryboard([
+        { sceneName: "沉金海窟拔步床", environmentId: "env-沉金海窟拔步床",
+            beats: [{ imagePrompt: designed, visual: "陆沉系带" }, { imagePrompt: "后续只写增量" }] },
+        { sceneName: "焚天凤阙", environmentId: "env-焚天凤阙", beats: [{ visual: "凤凌霄抬眼" }] },
+    ], {
+        script_scenes: [{ id: "script-99cbf727a622", scene_name: "第三章" }],
+        scene_registry: [],
+        asset_plan: [{ id: "asset-character-luchen", kind: "character", asset_name: "陆沉" }],
+    }, hash);
+    assert.equal(seeds.length, 2, "剧本场次标题不产生场景，分镜设计的每个场景各登记一次");
+    assert.equal(seeds[0].registry.id, "env-沉金海窟拔步床", "分镜 environmentId 直接成为 scene_registry.id");
+    assert.equal(seeds[0].registry.name, "沉金海窟拔步床");
+    assert.equal(seeds[0].registry.description, designed, "场景设定来自分镜首镜 imagePrompt，不是空置占位");
+    assert.equal(seeds[0].plan.kind, "scene");
+    assert.equal(seeds[0].plan.entity_id, seeds[0].registry.id);
+    assert.ok(seeds[0].plan.id.startsWith("asset-scene-"));
+    assert.equal(seeds[1].registry.id, "env-焚天凤阙");
+    assert.ok(!String(seeds[1].registry.description || "").includes("空置场景"));
+    // 已登记同名/同 ID 场景时不再重复补建，保护用户已有场景卡与参考图。
+    assert.equal(buildSceneSeedsFromStoryboard([
+        { sceneName: "沉金海窟拔步床", environmentId: "env-沉金海窟拔步床", beats: [] },
+    ], { scene_registry: [seeds[0].registry], asset_plan: [seeds[0].plan] }, hash).length, 0);
+});
+
+test("sceneName 缺失或为内部 ID 时不把稳定标识写进 scene_registry.name", () => {
+    const hash = (value: string) => `h${value.length}`;
+    const seeds = buildSceneSeedsFromStoryboard([
+        { sceneName: "", environmentId: "entity-scene-1m67vw3", beats: [{ imagePrompt: "冷青晨光" }] },
+        { sceneName: "env-1gmjbod", environmentId: "env-1gmjbod", beats: [] },
+        { sceneName: "沉金海窟长阶", environmentId: "env-1cvv54p", beats: [] },
+    ], { script_scenes: [{ id: "occ-1", scene_id: "env-1gmjbod", scene_name: "长阶尽头" }], scene_registry: [], asset_plan: [] }, hash);
+    assert.equal(seeds.length, 2);
+    assert.deepEqual(seeds.map(seed => seed.registry.name), ["长阶尽头", "沉金海窟长阶"]);
+    assert.deepEqual(seeds.map(seed => seed.registry.id), ["env-1gmjbod", "env-1cvv54p"]);
+});
+
 test("多个剧本场次且无匹配时保持原值，交给后端校验明确拒绝而不瞎猜", () => {
     const many = [...scenes, { id: "script-2", environmentId: "第二章", title: "第二章" }];
     const shot = { id: "SH1", scene_id: "entity-scene-vv474z" };
     const [aligned] = alignPlannedShotScenes([shot], many, environments);
     assert.equal(aligned, shot);
+});
+
+
+test("missing scene display name never leaks stable IDs into registered model prose", () => {
+    const seeds = buildSceneSeedsFromStoryboard([
+        {sceneName: "env-1cvv54p", environmentId: "env-1cvv54p"},
+        {environmentId: "entity-scene-1m67vw3"},
+    ], {scene_registry: [], asset_plan: []}, value => String(value.length) + value.slice(-1));
+    assert.deepEqual(seeds, [], "no authoritative name: do not fabricate a location");
 });

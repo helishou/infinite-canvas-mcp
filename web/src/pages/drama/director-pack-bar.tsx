@@ -3,19 +3,16 @@ import { Download, Loader2, PackageOpen, Upload } from "lucide-react";
 import { useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import { productionSceneEntries } from "@basketikun/canvas-agent/drama/production-contract";
-
-import { buildPlan, toWriteOps, type DraftShot } from "@/lib/drama/adapt-storyboard";
-import { buildDirectorPack, composeSegmentPrompt, packSegmentsToShotRows, packSummary, pickSegmentPrompt, regroupPlanByPackSegments, segmentFromShotGroup, textOf } from "@/lib/director-pack";
-import { buildPackGroupMedia, collectPackClips } from "@/lib/director-pack-canvas";
-import { collectPackRefs, importPackRefs } from "@/lib/director-pack-assets";
-import { promoteImportedPack } from "@/lib/director-pack-promote";
+import { assertPackMode, buildDirectorPack, composeSegmentPrompt, packSummary, pickSegmentPrompt, segmentFromShotGroup, textOf, toPackShot, type DirectorPackShot } from "@/lib/director-pack";
+import { buildPackGroupMedia, collectPackClips, type PackClipInput } from "@/lib/director-pack-canvas";
+import { collectPackRefs } from "@/lib/director-pack-assets";
+import { promoteImportedPack, type PackImportOptions } from "@/lib/director-pack-promote";
 import { packToZip, zipToPack } from "@/lib/director-pack-io";
-import { editEpisodeProduction, fetchEpisodeProduction, type DramaEpisode } from "@/services/backend-api";
+import { type DramaEpisode } from "@/services/backend-api";
 
 type Production = {
     revision: number;
-    draft?: { director?: { source?: Record<string, unknown>; artifacts?: Array<Record<string, unknown>> } };
+    draft?: { director?: { source?: Record<string, unknown>; boundaries?: Array<Record<string, unknown>>; artifacts?: Array<Record<string, unknown>> } };
     source?: Record<string, unknown>;
 };
 
@@ -27,7 +24,8 @@ function readGroups(source: Record<string, unknown>) {
     return asArray(source.segments).map((segment) => ({
         id: str(segment.id || segment.segmentId || segment.segment_id),
         shotIds: (Array.isArray(segment.shotIds) ? segment.shotIds : Array.isArray(segment.shot_ids) ? segment.shot_ids : []).map(String),
-        prompt: str(segment.prompt),
+        prompt: str(segment.prompt || segment.importedDraftPrompt),
+        mode: segment.mode,
     }));
 }
 
@@ -37,7 +35,7 @@ function readShots(source: Record<string, unknown>) {
 }
 
 /** 画布制作稿 → 导演包（段=Clip，提示词=画布 H3 段的视频提示词，缺就按累计时间拼镜头）。 */
-export function buildPackFromProduction(input: { title: string; production: Production; aspect?: string; clipPrompts?: Map<string, string> }) {
+export function buildPackFromProduction(input: { title: string; production: Production; aspect?: string; canvasClips?: Map<string, PackClipInput> | null }) {
     const director = input.production.draft?.director;
     const source = (director?.source || input.production.source || {}) as Record<string, unknown>;
     // 编译产物是画布提示词的备份：画布被清空或没打开时，包里仍然有真实的视频提示词。
@@ -59,13 +57,18 @@ export function buildPackFromProduction(input: { title: string; production: Prod
         ? String(input.aspect).split(":").map(Number)
         : [16, 9];
     const longest = Math.max(width, height);
+    const overlap = Number(source.continuity_overlap_frames ?? 22);
+    const packedShots: DirectorPackShot[] = [];
+    const scenes = asArray(source.script_scenes);
+    const sceneIndices = new Map(scenes.map((scene, i) => [str(scene.id), i]));
     let cursor = 0;
     const segments = groups.map((group, index) => {
+        assertPackMode(group.mode);
         const members = group.shotIds.map((id) => byId.get(id)).filter(Boolean) as Array<Record<string, unknown>>;
         const seconds = members.reduce((sum, shot) => sum + shotSeconds(shot), 0) || Math.max(0.5, Number(source.clip_seconds || 6));
         const prompt = pickSegmentPrompt([
             // 画布 H3 段上的提示词就是实际提交给模型的视频提示词，优先用它。
-            input.clipPrompts?.get(group.id),
+            input.canvasClips?.get(group.id)?.prompt,
             artifactPrompts.get(group.id),
             group.prompt,
         ], composeSegmentPrompt(members.map((shot) => ({
@@ -75,7 +78,23 @@ export function buildPackFromProduction(input: { title: string; production: Prod
             camera: "",
             durationSec: shotSeconds(shot),
         })), fps));
-        const segment = segmentFromShotGroup({ index, id: group.id || `sh_${index + 1}`, prompt, durationSec: seconds, fps, start: cursor, continuityFromPrev: index > 0 });
+        const previous = groups[index - 1];
+        const outgoing = previous && input.canvasClips?.get(previous.id);
+        const edge = previous && director?.boundaries?.find(row => row.from === previous.id && row.to === group.id);
+        const segment = segmentFromShotGroup({
+            index, id: group.id || `sh_${index + 1}`, prompt, durationSec: seconds, fps, start: cursor,
+            continuityFromPrev: outgoing?.tailFrame ?? edge?.tailFrame === true,
+        });
+        if (outgoing?.motionContext ?? edge?.motionContext === true) segment.motionContextFromPrev = true;
+        if (outgoing?.videoContinuation ?? edge?.videoContinuation === true) segment.videoContinuationFromPrev = true;
+        if (!members.length || members.length !== group.shotIds.length) throw new Error(`第 ${index + 1} 段镜头缺失，已停止打包`);
+        for (const shot of members) {
+            const sceneId = str(shot.source_scene_id || shot.scene_id);
+            if (!sceneIndices.has(sceneId)) sceneIndices.set(sceneId, sceneIndices.size);
+            const sceneIndex = sceneIndices.get(sceneId)!;
+            const scene = scenes[sceneIndex];
+            packedShots.push(toPackShot(shot, segment.id, sceneIndex, str(scene?.scene_name || scene?.location), Math.round(shotSeconds(shot) * fps)));
+        }
         cursor += seconds;
         return segment;
     });
@@ -86,22 +105,16 @@ export function buildPackFromProduction(input: { title: string; production: Prod
             height: Math.round(1280 * height / longest) || 720,
             fps,
             continuityEnabled: Boolean(source.continuity_enabled ?? true),
-            continuityOverlapFrames: Math.round(Number(source.continuity_overlap_frames || 22)),
+            continuityOverlapFrames: Number.isFinite(overlap) && overlap >= 0 ? Math.round(overlap) : 22,
         },
-        segments,
+        segments, shots: packedShots,
     });
 }
 
-/**
- * 导演包 → 制作稿 → 上画布。
- * 顺序见 `promoteImportedPack`：先建 H3 场景节点，再写分镜，否则 bind_director_segment 找不到节点。
- * 编译只走本地编译器，**不调模型**，不会产生生成费用；生成由用户在 H3 节点上点。
- */
-export async function importDirectorPackIntoEpisode(episode: DramaEpisode, pack: ReturnType<typeof zipToPack>, onStage?: (stage: string) => void) {
-    const rows = packSegmentsToShotRows(pack.timeline.segments, pack.timeline.output.fps);
-    if (!rows.length) throw new Error("这个导演包里没有可用段落（prompt 全空）");
-    const promoted = await promoteImportedPack({ episode, pack, onStage: (stage) => onStage?.(stage) });
-    return { pack, written: promoted.shots, clips: promoted.clips, summary: packSummary(pack) };
+/** 两个入口共享相同的预检、落库、投影和回读逻辑。 */
+export async function importDirectorPackIntoEpisode(episode: DramaEpisode, pack: ReturnType<typeof zipToPack>, options: PackImportOptions, onStage?: (stage: string) => void) {
+    const result = await promoteImportedPack({ episode, pack, options, onStage });
+    return { ...result, summary: packSummary(pack) };
 }
 
 export function DirectorPackBar({ episode, production, onImported }: {
@@ -124,10 +137,8 @@ export function DirectorPackBar({ episode, production, onImported }: {
         setExporting(true);
         try {
             // 画布 H3 节点是视频提示词与参考图的权威来源；读不到就退回分镜拼稿，并明确告知。
-            const canvasClips = episode?.canvasId ? await collectPackClips(episode.canvasId).catch(() => null) : null;
-            const clipPrompts = new Map<string, string>();
-            for (const [targetId, clip] of canvasClips || []) if (clip.prompt) clipPrompts.set(targetId, clip.prompt);
-            const pack = buildPackFromProduction({ title: episode ? `第 ${episode.episodeNumber} 集` : "导演包", production, clipPrompts });
+            const canvasClips = episode?.canvasId ? await collectPackClips(episode.canvasId) : null;
+            const pack = buildPackFromProduction({ title: episode ? `第 ${episode.episodeNumber} 集` : "导演包", production, canvasClips });
             let missingRefs = 0;
             let refCount = 0;
             for (const group of pack.groups) {
@@ -140,12 +151,12 @@ export function DirectorPackBar({ episode, production, onImported }: {
                 refCount += media.images.length;
             }
             // 老包导入时落在资产库的参考图（那批数据没有画布 referenceBindings）；画布已给齐就不必再拉资产库。
-            const legacy = episode && pack.groups.some((group) => !group.images.length)
-                ? await collectPackRefs({ episodeId: episode.id, dramaId: episode.dramaId }).catch(() => null)
+            const legacy = episode && pack.groups.some((group) => !canvasClips?.has(group.segment.id))
+                ? await collectPackRefs({ episodeId: episode.id, dramaId: episode.dramaId })
                 : null;
             if (legacy) {
                 for (const group of pack.groups) {
-                    if (group.images.length) continue;
+                    if (canvasClips?.has(group.segment.id)) continue;
                     const hit = legacy.get(group.index);
                     if (!hit) continue;
                     group.images = hit.images;
@@ -169,7 +180,7 @@ export function DirectorPackBar({ episode, production, onImported }: {
             anchor.remove();
             window.setTimeout(() => URL.revokeObjectURL(url), 1500);
             message.success(t("directorPack.exported", { segments: pack.timeline.segments.length, refs: refCount }));
-            if (!clipPrompts.size) message.warning(t("directorPack.exportNoCanvas"));
+            if (![...(canvasClips?.values() ?? [])].some(clip => clip.prompt)) message.warning(t("directorPack.exportNoCanvas"));
             if (missingRefs) message.warning(t("directorPack.exportMissingRefs", { count: missingRefs }));
         } catch (error) {
             message.error(String((error as Error)?.message || error));
@@ -184,15 +195,12 @@ export function DirectorPackBar({ episode, production, onImported }: {
         try {
             const bytes = new Uint8Array(await file.arrayBuffer());
             const pack = zipToPack(bytes);
-            // 参考图先传：上传只依赖媒体库，不依赖画布；放到编译之后传会在后端忙时成片失败（实测 26 张全丢）。
-            setStage(t("directorPack.stage.refs"));
-            const refs = await importPackRefs({ episodeId: episode.id, dramaId: episode.dramaId, packName: file.name.replace(/\.mmxpack\.zip$/i, "").replace(/\.zip$/i, ""), groups: pack.groups });
-            setStage(t("directorPack.stage.init"));
-            const result = await importDirectorPackIntoEpisode(episode, pack, next => setStage(t(`directorPack.stage.${next}`)));
+            const packName = file.name.replace(/(\.mmxpack)?\.zip$/i, "");
+            const result = await importDirectorPackIntoEpisode(episode, pack, { packName, refs: true, prompts: true }, next => setStage(t(`directorPack.stage.${next}`)));
             setStage("");
-            setLastPack({ name: file.name, segments: result.written, seconds: result.summary.totalSeconds });
-            message.success(t("directorPack.imported", { segments: result.written, clips: result.clips, refs: refs.uploaded }));
-            if (refs.failed) message.warning(t("directorPack.refsFailed", { failed: refs.failed }));
+            setLastPack({ name: file.name, segments: result.clips, seconds: result.summary.totalSeconds });
+            message.success(t("directorPack.imported", { segments: result.shots, clips: result.clips, refs: result.uploaded }));
+            if (result.drafts) message.warning(`${result.drafts} 段为草稿，已保留原文，需补齐参考图或六段式 H3 提示词`);
             onImported?.();
         } catch (error) {
             message.error(String((error as Error)?.message || error));

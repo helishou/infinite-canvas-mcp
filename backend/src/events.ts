@@ -20,7 +20,12 @@ export class BackendEventBus {
         const event = { ...input, id: `${this.instanceId}:${++this.sequence}`, createdAt: new Date().toISOString() };
         this.history.push(event);
         if (this.history.length > 1000) this.history.shift();
-        for (const listener of this.listeners) listener(event);
+        // Subscribers observe an event already recorded in history. One failed
+        // observer must not reject the write or starve later subscribers.
+        for (const listener of this.listeners) {
+            try { listener(event); }
+            catch (error) { console.error("Backend event listener failed", event.type, error); }
+        }
         return event;
     }
 

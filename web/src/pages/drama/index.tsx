@@ -33,7 +33,7 @@ export default function DramaPage({ searchQuery, compactEmpty = false, headingHi
             message.info(t("projects.episodesUnavailable"));
             return;
         }
-        // 作品卡片是旧版制作台的入口，统一改为落新版制作台；规划页跳转只属于新建向导，不在这里处理。
+        // 作品卡片统一进入新版制作台；规划页跳转只属于新建向导，不在这里处理。
         const next = new URLSearchParams(query.toString());
         next.set("dramaId", id);
         next.delete("manage");

@@ -9,12 +9,15 @@ import type { AgentConversationState, AgentModel } from "../src/stores/use-agent
 // Exercise the production panel without touching Backend conversations or models.
 const models: AgentModel[] = [
     { id: "cli", model: "cli::model", displayName: "CLI model", runtime: "codex", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
-    { id: "api", model: "api::model", displayName: "API model", runtime: "llm", defaultReasoningEffort: "", supportedReasoningEfforts: [] },
-    { id: "api-two", model: "api::two", displayName: "API two", runtime: "llm", defaultReasoningEffort: "", supportedReasoningEfforts: [] },
+    { id: "api", model: "api::model", displayName: "API model", runtime: "hermes", defaultReasoningEffort: "", supportedReasoningEfforts: [] },
+    { id: "api-two", model: "api::two", displayName: "API two", runtime: "hermes", defaultReasoningEffort: "", supportedReasoningEfforts: [] },
 ];
 const skill = { name: "fixture-skill", path: "fixture/SKILL.md", description: "Fixture", enabled: true, scope: "project" as const, managed: false };
 const resets: string[] = [];
 let turns = 0;
+let historyModel = "";
+let historyTurn = "";
+let historyReads = 0;
 let failure = false;
 let delayed = false;
 let release: (() => void) | undefined;
@@ -41,7 +44,7 @@ window.fetch = async (input, init) => {
         resets.push(model);
         if (delayed) await new Promise<void>(resolve => { release = resolve; });
         if (failure) return Response.json({ ok: false, error: "Fixture creation failed" }, { status: 503 });
-        conversation = { ...conversation, revision: conversation.revision + 1, conversationId: `new-${resets.length}`, threadId: `${model.startsWith("api::") ? "llm-" : "codex-"}${resets.length}`, status: "ready" };
+        conversation = { ...conversation, revision: conversation.revision + 1, conversationId: `new-${resets.length}`, threadId: `${model.startsWith("api::") ? "hermes-" : "codex-"}${resets.length}`, status: "ready" };
         // The SSE state may arrive before the reset response, as on Backend.
         stream.dispatchEvent(new MessageEvent("conversation_changed", { data: JSON.stringify(conversation) }));
         await new Promise(resolve => setTimeout(resolve, 50));
@@ -52,7 +55,7 @@ window.fetch = async (input, init) => {
     if (path.endsWith("/codex/skills")) return Response.json({ ok: true, data: [skill] });
     if (path.endsWith("/codex/state")) return Response.json({ ok: true, runtime: runtime() });
     if (path.endsWith("/codex/threads")) return Response.json({ ok: true, conversation, data: [{ id: "codex-original", preview: "Original history" }] });
-    if (path.includes("/codex/threads/")) return Response.json({ ok: true, conversation, messages: conversation.threadId === "codex-original" ? [{ id: "old", threadId: conversation.threadId, role: "assistant", text: "Original history" }] : [], historyReady: true });
+    if (path.includes("/codex/threads/")) { historyReads++; return Response.json({ ok: true, conversation, thread: { model: historyModel }, settledTurnIds: historyTurn ? [historyTurn] : [], messages: conversation.threadId === "codex-original" ? [{ id: "old", threadId: conversation.threadId, role: "assistant", text: "Original history" }] : [], historyReady: true }); }
     return Response.json({ ok: true, data: [], settings: {} });
 };
 await i18n.changeLanguage("zh-CN");
@@ -72,12 +75,18 @@ useAgentSkillStore.setState({ skills: [skill], loaded: true, selectedSkill: skil
 Object.assign(window, { modelSwitchFixture: {
     read: () => {
         const state = useAgentStore.getState();
-        return { resets, turns, connected: state.connected, loading: state.loadingThreads, model: state.model, thread: state.activeThreadId, prompt: state.prompt, attachments: state.attachments, references: state.canvasReferences, skill: useAgentSkillStore.getState().selectedSkill?.name, messages: state.messages };
+        return { resets, turns, historyReads, connected: state.connected, loading: state.loadingThreads, model: state.model, thread: state.activeThreadId, prompt: state.prompt, attachments: state.attachments, references: state.canvasReferences, skill: useAgentSkillStore.getState().selectedSkill?.name, messages: state.messages };
     },
     fail: (value: boolean) => { failure = value; },
     delay: () => { delayed = true; },
     release: () => { delayed = false; release?.(); },
     busy: (value: boolean) => useAgentStore.setState({ codexRuntime: { ...useAgentStore.getState().codexRuntime, busy: value } }),
+    settleOldTurn: () => {
+        historyModel = "api::model";
+        historyTurn = "old-turn";
+        useAgentStore.setState({ waiting: true, activeTurnId: historyTurn });
+        stream.dispatchEvent(new MessageEvent("hello", { data: JSON.stringify({ protocolVersion: 6, conversation, runtime: { ...runtime(), revision: conversation.revision + 1 } }) }));
+    },
     mismatch: () => useAgentStore.setState({ model: models[0].model }),
     language: (language: string) => i18n.changeLanguage(language),
 } });

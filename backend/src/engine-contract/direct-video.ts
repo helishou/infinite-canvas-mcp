@@ -4,6 +4,7 @@
  * 放在画布内可以不再依赖引擎包；引擎侧改动时需手工同步。
  */
 import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
 import type { RuntimeTask } from "./contracts.js";
 import type { MediaStore, SettingStore, TaskStore } from "./contracts.js";
 import type { CanvasImageReference } from "./contracts.js";
@@ -144,7 +145,14 @@ export class DirectVideoBackend {
     }
 
     private async referenceData(reference: CanvasImageReference, signal: AbortSignal) {
-        if (reference.storageKey && this.media.meta(reference.storageKey)) return { buffer: await this.media.read(reference.storageKey), mimeType: reference.mimeType || "image/png" };
+        const archived = reference.storageKey ? this.media.meta(reference.storageKey) : null;
+        if (archived) {
+            const buffer = await this.media.read(archived.storageKey);
+            if (reference.sha256 && createHash("sha256").update(buffer).digest("hex") !== reference.sha256)
+                throw new Error(`参考媒体字节在实际提交前已变化：${reference.name || reference.storageKey}`);
+            return { buffer, mimeType: reference.mimeType || archived.mimeType || "image/png" };
+        }
+        if (reference.sha256) throw new Error("正式参考必须从对应 Backend 归档读取，不能改取原始 URL");
         const rawUrl = String(reference.url || "");
         if (!rawUrl) throw new Error(`视频参考图不存在：${reference.name || reference.id || "unknown"}`);
         const response = await fetch(rawUrl.startsWith("/") ? `${this.config.url}${rawUrl}` : rawUrl, { signal });

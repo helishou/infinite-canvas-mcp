@@ -3,6 +3,7 @@ import { withFieldEntry } from "@basketikun/canvas-agent/drama/field-authority";
 import { validateNodeUpdate, validateH3Edit, validateH3Metadata } from "@basketikun/canvas-agent/schemas";
 import { CANVAS_ACTIVE_TASK_NODE_FIELDS, H3_LOCAL_VIEW_FIELDS, H3_RUNTIME_NODE_FIELDS, H3_RUNTIME_SEGMENT_FIELDS } from "@basketikun/canvas-agent/runtime-fields";
 import { isH3CanvasNode, type CanvasOperation } from "./project-ops.js";
+import { assertArchivedSegmentEdit } from "./segment-input-lock.js";
 import { collaborationError, commandFingerprint } from "./collaboration.js";
 
 const recordOf = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -22,7 +23,15 @@ export function stripCanvasLocalViewState<T extends Record<string, unknown>>(inp
     if (!Array.isArray(project.nodes)) return project;
     project.nodes = project.nodes.map((value) => {
         const node = recordOf(value);
-        return isH3CanvasNode(node) ? { ...node, metadata: withoutH3LocalViewFields(node.metadata) } : node;
+        // Historical-alias status is a backend read projection, not imported or
+        // client-authored metadata. The registry reattaches it on live reads.
+        const metadata=recordOf(node.metadata);
+        if (isH3CanvasNode(node)) { const next=withoutH3LocalViewFields(metadata); delete next.sharedAssetHistoricalAlias; return {...node,metadata:next}; }
+        if (Object.hasOwn(metadata,"sharedAssetHistoricalAlias")) {
+            const next={...metadata}; delete next.sharedAssetHistoricalAlias;
+            return {...node,metadata:next};
+        }
+        return node;
     });
     return project as T;
 }
@@ -129,7 +138,7 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
         for (const field of ["directorEngine", "directorSourceHash"]) if (Array.isArray(deleted) && deleted.includes(field) || Object.hasOwn(incoming, field) && commandFingerprint(incoming[field]) !== commandFingerprint(previous[field])) throw collaborationError("FORMAL_CLIP_OWNED", withFieldEntry(field, `字段 ${field} 由 Backend 维护，不能直接修改编译身份`));
         // 正式 Clip 时长由制作稿 Shot 时长求和派生，不是可编辑配置（canvas-contracts.md:96）。
         // 只允许编译投影（runtimeWrite，不经过本函数）改写；画布手工 ops 改 duration 一律拒绝。
-        if (Object.hasOwn(incoming, "duration") && Number(incoming.duration) !== Number(previous.duration)) {
+        if (Array.isArray(deleted) && deleted.includes("duration") || Object.hasOwn(incoming, "duration") && Number(incoming.duration) !== Number(previous.duration)) {
             throw collaborationError("FORMAL_CLIP_DURATION_OWNED", withFieldEntry("duration", "正式 Clip 时长由制作台分镜派生，请在制作台调整镜头时长"));
         }
     };
@@ -139,13 +148,18 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
             const segment = recordOf(value);
             const previous = segments.find((item) => item.id === segment.id);
             if (!previous) continue; // 新实体/导入不是对已有任务状态的覆盖。
+            assertArchivedSegmentEdit(previous,segment);
+            // Line ownership belongs to the saved edit. Whole-row snapshots from older
+            // clients cannot drop it (or claim somebody's hand-written line).
+            if (Object.hasOwn(previous, "storyboardPromptCues")) segment.storyboardPromptCues = structuredClone(previous.storyboardPromptCues);
+            else delete segment.storyboardPromptCues;
             assertProductionStoryboardUnchanged(previous, segment);
             const changed = Object.fromEntries(Object.entries(segment).filter(([key, value]) => commandFingerprint(value) !== commandFingerprint(previous[key])));
             Object.assign(segment, withH3ParameterEdits(previous, changed));
             protectFormal(previous, segment);
             if (previous.productionClipProjection) {
                 segment.productionClipProjection = structuredClone(previous.productionClipProjection);
-                for (const field of ["prompt", "referenceBindings", "directorEngine", "directorSourceHash", "h3CharacterGroups", "storyboardShots", "tailFrameContinuation", "motionContextEnabled", "audioReferenceMode", "autoVoiceGroupIds", "voiceReferenceNotes", "voiceOverrides"]) if (!Object.hasOwn(segment, field) && Object.hasOwn(previous, field)) segment[field] = structuredClone(previous[field]);
+                for (const field of ["duration", "prompt", "referenceBindings", "directorEngine", "directorSourceHash", "h3CharacterGroups", "storyboardShots", "tailFrameContinuation", "motionContextEnabled", "audioReferenceMode", "autoVoiceGroupIds", "voiceReferenceNotes", "voiceOverrides"]) if (!Object.hasOwn(segment, field) && Object.hasOwn(previous, field)) segment[field] = structuredClone(previous[field]);
             }
             checkPatch(previous, segment, undefined, H3_RUNTIME_SEGMENT_FIELDS);
             // 重排/完整替换可以省略只读字段，必须按稳定 ID 从后台继承，不能丢掉结果。
@@ -176,12 +190,19 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
         if (Object.hasOwn(patch, "id") || (Array.isArray(operation.patchDelete) && operation.patchDelete.includes("id"))) throw collaborationError("INVALID_NODE_PATCH", "Clip ID 不可修改");
         const previous = segments.find((segment) => segment.id === operation.segmentId);
         if (previous) {
+            if(patch.archived===true&&previous.archived!==true&&["queued","loading","awaiting_confirmation","running"].includes(String(previous.status)))throw collaborationError("CLIP_BUSY","请等待本段正在运行的任务结束再归档");
+            assertArchivedSegmentEdit(previous,patch,operation.patchDelete);
             Object.assign(patch, withH3ParameterEdits(previous, patch));
+            delete patch.storyboardPromptCues;
+            if (Array.isArray(operation.patchDelete)) operation.patchDelete = operation.patchDelete.filter(key => key !== "storyboardPromptCues");
             assertProductionStoryboardUnchanged(previous, patch, operation.patchDelete);
             protectFormal(previous, patch, operation.patchDelete);
             checkPatch(previous, patch, operation.patchDelete, H3_RUNTIME_SEGMENT_FIELDS);
         }
-        validateH3Edit(Object.fromEntries(Object.entries(patch).filter(([key]) => !H3_RUNTIME_SEGMENT_FIELDS.includes(key as any) && key !== "productionClipProjection")), true);
+        // 段级锁/归档属于协作控制状态，不是 H3 Clip 生成配置：HTTP 写入入口直接放行落库，
+        // 不参与 clip 可编辑字段白名单（MCP 入口的同名白名单在 canvas-agent edit-validation 内单独维护）。
+        const SEGMENT_CONTROL_KEYS = ["inputLocked", "inputLockedAt", "archived", "archivedAt"];
+        validateH3Edit(Object.fromEntries(Object.entries(patch).filter(([key]) => !H3_RUNTIME_SEGMENT_FIELDS.includes(key as any) && key !== "productionClipProjection" && !SEGMENT_CONTROL_KEYS.includes(key))), true);
     } else if (operation.type === "replace_h3_segments") {
         // 方案二：不再校验归属段不可增删重排，画布可完整替换段列表并回写制作稿。
         preserveSegments(operation.segments);

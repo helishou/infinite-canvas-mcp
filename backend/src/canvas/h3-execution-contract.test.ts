@@ -1,3 +1,7 @@
+import { normalizeInput } from "./h3-run-input.js";
+import { h3VideoSettings, projectH3AuxiliaryReferences, selectH3References } from "./h3-video-request.js";
+import { referencePromptEditPatch, REFERENCE_PROMPT_IDENTITY_ISSUE } from "@basketikun/canvas-agent/reference-contract";
+import { projectH3Submission } from "./h3-child-submission.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -363,4 +367,178 @@ test('预检与提交必须用同一份选择：forceRegenerate 的 planHash 现
     // 旧版工具没有这些入参，forceRegenerate 的预检哈希永远提交不上（STALE_H3_PREVIEW）。
     const task = runner.start({ ...input, forceRegenerate: true, expectedPlanHash: forced.planHash }, 'force-preview-run');
     assert.equal(stores.tasks.get(task.id)!.status, 'queued');
+});
+
+test("Shot-derived timing flows from the persisted draft through preview, freeze and submission", async t => {
+    const { stores, db, runner } = fixture(t, {
+        productionClipProjection: { targetId: 'C5' }, sourceShotId: 'old-clip-member', duration: 4,
+        storyboardShots: [{ id: 'removed', duration: 4 }], storyboardModeEnabled: true, referenceBindings: [],
+        selectedVideoModel: 'engine-local::movie',
+    });
+    const source = { fps_num: 24, fps_den: 1, shots: [{ id: 'x', duration_frames: 96 }, { id: 'y', duration_frames: 96 }],
+        segments: [{ id: 'C5', shot_ids: ['y', 'x'], duration: 12 }] };
+    const save = () => db.db.prepare("INSERT OR REPLACE INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)")
+        .run('p', JSON.stringify({ director: { source } }), new Date().toISOString());
+    const input = { projectId: 'p', nodeId: 'n', segmentId: 'a' };
+    const beforeSource = runner.preview(input);
+    assert.equal(beforeSource.ready, false);
+    assert.ok(beforeSource.diagnostics.some(issue => issue.code === "CLIP_TIMING_MISSING"));
+    save();
+    const preview = runner.preview(input);
+    assert.equal(preview.ready, true);
+    assert.equal(preview.clips[0].effectiveRuntime.duration, 8);
+    assert.equal((stores.projects.get('p')!.nodes as any)[0].metadata.segments[0].duration, 4, 'read-only');
+    const planner = new H3RunPlanner(stores);
+    const frozen = planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {}).runPlan;
+    assert.equal((frozen.project.nodes[0].metadata as any).segments[0].duration, 8);
+    assert.deepEqual((frozen.project.nodes[0].metadata as any).segments[0].storyboardShots.map((s: any) => [s.id, s.duration]), [['y', 4], ['x', 4]]);
+    assert.equal(frozen.plans[0].numbering?.duration, 8);
+    const requests: any[] = [];
+    const submitting = new CanvasH3Runner(stores, new BackendEventBus(), fakeVideoDispatcher(stores, (request, child) => {
+        requests.push(request);
+        stores.tasks.update(child.id, { status: 'failed', error: 'fixture: stop at dispatcher' });
+    }) as never);
+    const task = submitting.start({ ...input, expectedPlanHash: submitting.preview(input).planHash }, "derived-duration");
+    for (let i = 0; i < 300 && stores.tasks.get(task.id)?.status !== 'failed'; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(stores.tasks.get(task.id)?.status, 'failed');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].sourceClipTiming, true);
+    assert.equal(requests[0].seconds, "8");
+    assert.equal(requests[0].params.duration, 8);
+    source.shots[0].duration_frames = 72;
+    save();
+    assert.throws(() => planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {}), /预检已过期/);
+    assert.equal((frozen.project.nodes[0].metadata as any).segments[0].duration, 8, 'frozen requests never follow subsequent edits');
+    stores.settings.set("ai.config", { videoModel: "engine-local::movie", channels: [{ id: "engine-local", models: [{ name: "movie", capability: "video", maxVideoSeconds: 6 }] }] });
+    assert.ok(runner.preview(input).diagnostics.some(issue => issue.code === "CLIP_DURATION_UNSUPPORTED"));
+    source.shots.pop();
+    save();
+    assert.ok(runner.preview(input).diagnostics.some(issue => issue.code === "CLIP_TIMING_MISSING"));
+    assert.equal(runner.preview({ ...input, segmentId: 'b' }).ready, true, 'standalone neighbor remains runnable');
+});
+
+test("frozen formal Clip rejects 4 seconds against 8 numbered seconds without defaulting", () => {
+    const segment = { id: "C5", productionClipProjection: { targetId: "C5" }, duration: 4 };
+    assert.throws(() => h3VideoSettings(segment as never, {}, {}, "t2v", 8), /CLIP_TIMING_MISMATCH/);
+    assert.throws(() => h3VideoSettings({ ...segment, duration: 0 } as never, {}, { duration: 8 }, "t2v"), /CLIP_TIMING_MISMATCH/);
+    assert.equal(h3VideoSettings({ id: "standalone", duration: 4 } as never, {}, { duration: 6 }, "t2v").seconds, "6");
+});
+
+test("identical physical Clip IDs on different H3 nodes retain separate source timings and blockers", t => {
+    const { db, stores, runner } = fixture(t);
+    const segments = (targetId?: string) => [{ id: "same", mode: "t2v", prompt: "完整对白和动作", duration: 11,
+        ...(targetId ? { productionClipProjection: { targetId } } : {}) }];
+    stores.projects.create({ id: "dupes", connections: [], nodes: ["a", "b", "missing", "manual"].map(id =>
+        ({ id, type: "minimax-h3", metadata: { segments: segments(id === "manual" ? undefined : id) } })) });
+    const source = { shots: [{ id: "s1", duration_frames: 120 }, { id: "s2", duration_frames: 192 }],
+        segments: [{ id: "a", shot_ids: ["s1"] }, { id: "b", shot_ids: ["s2"] }, { id: "missing", shot_ids: ["gone"] }] };
+    db.db.prepare("INSERT INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)")
+        .run("dupes", JSON.stringify({ director: { source } }), new Date().toISOString());
+    const inputs = { projectId: "dupes", nodeIds: ["a", "b", "missing", "manual"], segmentId: "same", skipCompleted: false };
+    const result = runner.preview(inputs);
+    assert.deepEqual(result.diagnostics.filter(d => d.code === "CLIP_TIMING_MISSING").map(d => d.nodeId), ["missing"]);
+    const durations = Object.fromEntries(result.clips.map(clip => [clip.nodeId, clip.effectiveRuntime.duration]));
+    assert.deepEqual(durations, { a: 5, b: 8, missing: 11, manual: 11 });
+    const frozen = new H3RunPlanner(stores).prepare(normalizeInput(inputs), () => {}).runPlan;
+    assert.deepEqual(frozen.plans.map(p => p.nodeId).sort(), ["a", "b", "manual"]);
+    const rows = Object.fromEntries(frozen.project.nodes.map(node => [node.id, (node.metadata as any).segments[0]]));
+    assert.deepEqual([rows.a.storyboardShots[0].id, rows.b.storyboardShots[0].id, rows.manual.storyboardShots], ["s1", "s2", undefined]);
+});
+
+test("batch preflight counts unique Clips, distinguishes mixed results and does not create tasks", t => {
+    const { stores, runner } = fixture(t, { productionClipProjection: { targetId: 'missing' }, storyboardModeEnabled: true });
+    const input = { projectId: 'p', nodeId: 'n', runFromCurrent: true, skipCompleted: false };
+    const mixed = runner.preview(input);
+    assert.deepEqual(mixed.batch, { status: 'partial', readyCount: 1, blockedCount: 1, targetCount: 2 });
+    assert.equal(mixed.ready, false);
+    assert.deepEqual(mixed.readyTargets, [{ nodeId: 'n', segmentId: 'b' }]);
+    assert.deepEqual(runner.preview({ ...input, runFromCurrent: false, segmentId: 'a' }).batch, { status: 'blocked', readyCount: 0, blockedCount: 1, targetCount: 1 });
+    assert.equal(runner.preview({ ...input, segmentId: 'b' }).ready, true);
+    const frozen = new H3RunPlanner(stores).prepare(normalizeInput({ ...input, expectedPlanHash: mixed.planHash }), () => {}).runPlan;
+    assert.deepEqual(frozen.plans.map(plan => plan.segmentId), ['b']);
+    assert.equal(stores.tasks.list().length, 0);
+});
+
+test("H3 audio cap never silently drops a cited sample or sends a stale Audio ordinal", t => {
+    const refs = ["a", "b"].map(id => ({ id, assetId: id, label: "<Audio " + (id === "a" ? 1 : 2) + ">",
+        mediaType: "audio", role: "audio_reference", storageKey: "audio:" + id, enabled: true }));
+    const config = { videoModel: "engine::speech", channels: [{ id: "engine", models: [{ name: "speech", capability: "video", maxAudios: 1 }] }] };
+    const saved = { id: "a", taskMode: "ref2va", prompt: "Use <Audio 2> for speech.", referenceBindings: refs };
+    const { stores, runner } = fixture(t, saved);
+    stores.settings.set("ai.config", config);
+    const request = { projectId: "p", nodeId: "n", segmentId: "a" };
+    assert.ok(runner.preview(request).diagnostics.some(issue => issue.code === "H3_AUDIO_REFERENCE_CONFLICT"));
+    assert.throws(() => runner.start(request), /Audio 2/);
+    assert.equal(stores.tasks.list().length, 0);
+    const project = stores.projects.get("p")!;
+    const params = { taskMode: "ref2va", selectedVideoModel: "engine::speech" };
+    const good = { ...saved, prompt: "Use <Audio 1>. <d>Say <Audio 2></d>" };
+    const projected = projectH3Submission({ project, segment: good, defaults: {}, sceneDigest: () => undefined }, params, config);
+    assert.deepEqual(projected.selected.audioRefs.map(ref => [ref.id, ref.token]), [["a", "<Audio 1>"]]);
+    assert.equal(projected.promptFor(0), good.prompt);
+});
+
+test("voice policy reorders surviving Audio citations by binding, not by shared archive; unsupported video citations block", () => {
+    const one = { id: "voice1", groupId: "g1", type: "audio", token: "<Audio 1>", label: "<Audio 1> A", storageKey: "audio:shared" };
+    const two = { id: "voice2", groupId: "g2", type: "audio", token: "<Audio 2>", label: "<Audio 2> B", storageKey: "audio:shared" };
+    const video = { id: "clip", type: "video", token: "<Video 1>", label: "<Video 1>", storageKey: "video:clip" };
+    const all = [one, two, video];
+    const selection = selectH3References({ audioReferenceMode: "auto", autoVoiceGroupIds: ["g2"] }, all, "ref2va", "engine::x", {});
+    const text = "B uses <Audio 2> over <Video 1>. <d>Literal <Audio 2> and <Video 1></d>";
+    const result = projectH3AuxiliaryReferences(all, selection, text);
+    assert.deepEqual(result.audioRefs.map(ref => [ref.id, ref.token, ref.label]), [["voice2", "<Audio 1>", "<Audio 1> B"]]);
+    assert.equal(result.prompt, "B uses <Audio 1> over <Video 1>. <d>Literal <Audio 2> and <Video 1></d>");
+    assert.throws(() => projectH3AuxiliaryReferences(all, selection, "A uses <Audio 1>"), /Audio 1/);
+    const noVideo = selectH3References({}, all, "i2v", "engine::x", {});
+    assert.throws(() => projectH3AuxiliaryReferences(all, noVideo, "Use <Video 1>"), /Video 1/);
+});
+
+test("a legacy queued projection refuses to change an accepted auxiliary ordinal", () => {
+    const refs = ["a", "b"].map((id, i) => ({ id, assetId: id, label: `<Audio ${i + 1}>`, role: "audio_reference",
+        mediaType: "audio", storageKey: `audio:${id}`, enabled: true,
+    }));
+    // Non-group audio cap still blocks cited missing samples in old queues.
+    const segment = { taskMode: "ref2va", prompt: "Use <Audio 2>.", referenceBindings: refs };
+    const config = { channels: [{ id: "engine", models: [{ name: "speech", capability: "video", maxAudios: 1 }] }] };
+    assert.throws(() => projectH3Submission({ project: {}, segment, defaults: {}, sceneDigest: () => undefined, legacyAuxiliaryReferences: true },
+        { taskMode: "ref2va", selectedVideoModel: "engine::speech" }, config), /Audio 2/);
+    const valid = projectH3Submission({ project: {}, segment: { ...segment, prompt: "Use <Audio 1>." }, defaults: {}, sceneDigest: () => undefined, legacyAuxiliaryReferences: true },
+        { taskMode: "ref2va", selectedVideoModel: "engine::speech" }, config);
+    assert.equal(valid.promptFor(0), "Use <Audio 1>.");
+});
+
+test("unresolved saved citation blocks preview, fresh/frozen run and child submit before creating tasks", t => {
+    const rows = ["panel-a", "panel-b", "actor-a", "actor-b"].map(id => ({
+        id, assetId: id, storageKey: "image:" + id, label: id, mediaType: "image",
+        role: id.startsWith("panel") ? "storyboard" : "character_identity", enabled: true,
+    }));
+    const old = { id: "a", taskMode: "ref2va", storyboardCompositeEnabled: true,
+        prompt: "[Shot 1] <Picture 1>\n[Shot 2] <Picture 2>\nCamera follows <Picture 3>.",
+        referenceBindings: rows, referenceOrder: rows.map(row => row.id) };
+    const next = { ...old, referenceBindings: rows.filter(row => row.id !== "actor-a"), referenceOrder: ["panel-a", "panel-b", "actor-b"] };
+    const saved = { ...next, ...referencePromptEditPatch({}, old, next) };
+    const { stores, runner } = fixture(t, saved);
+    const project = stores.projects.get("p")!;
+    const input = { projectId: "p", nodeId: "n", segmentId: "a" };
+    assert.ok(runner.preview(input).diagnostics.some(issue => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE));
+    assert.throws(() => runner.start(input), /<Picture 3>.*actor-a/);
+    assert.throws(() => runner.startFrozen(input, "frozen-cues", project, {}), /<Picture 3>.*actor-a/);
+    assert.throws(() => projectH3Submission({ project, segment: saved, defaults: {}, sceneDigest: () => undefined },
+        { taskMode: "ref2va" }, {}), (error: any) => error.issues?.some((issue: any) => issue.code === REFERENCE_PROMPT_IDENTITY_ISSUE));
+    assert.equal(stores.tasks.list().length, 0);
+});
+
+test("legacy overlength formal Clip is blocked even with unknown or permissive model capabilities", t=>{
+    const {db,stores,runner}=fixture(t,{productionClipProjection:{targetId:"C5"},duration:5,selectedVideoModel:"engine-local::movie"});
+    const source={fps_num:24,fps_den:1,shots:[{id:"x",duration_frames:552}],segments:[{id:"C5",shot_ids:["x"]}]};
+    db.db.prepare("INSERT OR REPLACE INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)").run("p",JSON.stringify({director:{source}}),new Date().toISOString());
+    for(const maxVideoSeconds of [undefined,60]){
+        stores.settings.set("ai.config",{videoModel:"engine-local::movie",channels:[{id:"engine-local",models:[{name:"movie",capability:"video",maxVideoSeconds}]}]});
+        const result=runner.preview({projectId:"p",nodeId:"n",segmentId:"a"});
+        assert.equal(result.ready,false);
+        assert.ok(result.diagnostics.some(x=>x.code==="CLIP_DURATION_UNSUPPORTED"&&x.message.includes("15")));
+    }
+    assert.throws(()=>h3VideoSettings({id:"C5",productionClipProjection:{targetId:"C5"},duration:23} as never,{},{}, "t2v",23),/CLIP_DURATION_UNSUPPORTED/);
+    assert.equal(h3VideoSettings({id:"C5",productionClipProjection:{targetId:"C5"},duration:15} as never,{},{}, "t2v",15).seconds,"15");
+    assert.equal(h3VideoSettings({id:"standalone",duration:23} as never,{},{}, "t2v").seconds,"23");
 });

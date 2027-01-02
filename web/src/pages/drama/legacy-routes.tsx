@@ -7,19 +7,23 @@ import { fetchBackendDramaEpisode } from "@/services/backend-api";
 
 /**
  * 制作入口收敛用的旧地址重定向：
- * - /drama 与 /production 是同一入口；
+ * - /drama、/production、/director 只保留旧书签兼容；
  * - 分集深链统一改写为 /drama-studio?dramaId&episodeId；
  * - 场景制作归属画布或分集，没有独立页面，历史链接回到制作首页。
  */
 
 export function ProductionAliasRedirect() {
-    const { search } = useLocation();
-    return <Navigate to={{ pathname: "/drama-studio", search }} replace />;
+    const { search, hash } = useLocation();
+    return <Navigate to={{ pathname: "/drama-studio", search, hash }} replace />;
 }
 
 export function EpisodeProductionRedirect() {
     const { episodeId = "" } = useParams();
-    const { search } = useLocation();
+    return <EpisodeProductionLookup key={episodeId} episodeId={episodeId} />;
+}
+
+function EpisodeProductionLookup({ episodeId }: { episodeId: string }) {
+    const { search, hash } = useLocation();
     const navigate = useNavigate();
     const { t } = useTranslation();
     const [dramaId, setDramaId] = useState<string>();
@@ -41,9 +45,17 @@ export function EpisodeProductionRedirect() {
     const query = new URLSearchParams(search);
     query.set("dramaId", dramaId);
     query.set("episodeId", episodeId);
-    return <Navigate to={{ pathname: "/drama-studio", search: query.toString() }} replace />;
+    return <Navigate to={{ pathname: "/drama-studio", search: query.toString(), hash }} replace />;
 }
 
 export function SceneProductionRedirect() {
-    return <Navigate to="/drama-studio" replace />;
+    return <ProductionAliasRedirect />;
+}
+
+export function CanvasProductionRedirect() {
+    const { projectId } = useParams();
+    const { search, hash } = useLocation();
+    return projectId
+        ? <Navigate to={{ pathname: `/canvas/${encodeURIComponent(projectId)}`, search, hash }} replace />
+        : <ProductionAliasRedirect />;
 }

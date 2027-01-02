@@ -29,13 +29,12 @@ test("clicking the current view is a no-op, switching views is not", () => {
 });
 
 test("the switcher is the single production/canvas entry point", () => {
-    const production = read("../../pages/drama/production.tsx");
-    assert.equal((production.match(/<WorkspaceViewSwitcher\b/g) || []).length, 1, "exactly one switcher on the production desk");
-    assert.match(production, /if \(next === "canvas"\) void openWorkspaceCanvas\(\)/, "切换器未接画布入口");
-    assert.match(production, /navigate\(`\/drama-studio\?\$\{query\}`\)/, "画布切回制作台未进新制作台");
-    assert.match(production, /query\.set\("episodeId", episodeId\)/, "切回制作台未带当前分集");
-    assert.ok(!production.includes("icon={<ExternalLink"), "old title-bar open-canvas button must be gone");
-    assert.ok(!production.includes('"director.canvasOverlay.expand"'), "old expand label must be gone");
+    const studio = read("../../pages/drama-studio/index.tsx");
+    assert.equal((studio.match(/<WorkspaceViewSwitcher\b/g) || []).length, 1, "exactly one switcher on the production desk");
+    assert.match(studio, /mode=\{folderCanvas \|\| canvasHost\?\.visible \? "canvas" : "production"\}/, "文件工程和数据库工程均应反映实际画布开启状态");
+    assert.match(studio, /if \(next === "canvas"\) openInCanvas\(\); else if \(folderCanvas\) setFolderCanvasCloseRequest\(n => n \+ 1\); else canvasHost\?\.collapse\?\.\(\);/, "文件派生画布须经保存关闭；原版画布（含文件工程精修实验）使用原 host 收起");
+    assert.match(studio, /if \(source\.kind === "folder"\) \{\s*setFolderCanvas\(\{ episodeId: current\.id, focus: [^}]+\}\);\s*return;/, "文件工程不得回落到数据库画布路由");
+    assert.match(studio, /studioAnchor/, "Studio uses the accessible labeled floating switcher");
 
     const workbench = read("../../pages/drama/workbench-canvas.tsx");
     assert.ok(!workbench.includes("PanelBottomClose"), "old overlay close button must be gone");
@@ -57,6 +56,8 @@ test("switcher stays above the canvas overlay and exposes accessible pressed sta
     const component = read("./workspace-view-switcher.tsx");
     assert.match(component, /createPortal\(content, document\.body\)/);
     assert.match(component, /z-\[950\]/);
+    assert.doesNotMatch(component, /header\.style\.height|panel\.style\.height/, "no Studio title-row offset should size the canvas");
+    assert.match(read("../../pages/drama/workbench-canvas.tsx"), /data-workspace-floating-host/);
     assert.match(component, /aria-pressed=\{active\}/);
     assert.match(component, /placement="bottom"/);
     assert.match(component, /data-testid=\{`workspace-view-\$\{value\}`\}/);

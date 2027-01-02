@@ -84,9 +84,8 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, 
     const updatePrompt = (value: string) => editorRef.current?.replace(value);
 
     const submit = () => {
-        const text = prompt.trim();
-        if (!textStatus.ready || textStatus.blocked || isRunning || (mode === 'image' && !imageCompatible) || (promptRequired && !text)) return;
-        onGenerate(node.id, mode, text);
+        if (!textStatus.ready || textStatus.blocked || isRunning || (mode === 'image' && !imageCompatible) || (promptRequired && !prompt.trim())) return;
+        onGenerate(node.id, mode, prompt);
     };
 
     const openExpandedEditor = () => {

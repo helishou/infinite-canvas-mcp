@@ -73,7 +73,7 @@ export async function checkLayout(page, theme) {
         await capture("queue");
         await use(queue);
         if (phone) {
-            const controls = page.locator('[aria-controls="studio-controls"]');
+            const controls = page.locator('[aria-controls~="studio-controls"]');
             await use(controls);
             await page.locator("[data-studio-more-actions]").waitFor();
             await capture("controls");

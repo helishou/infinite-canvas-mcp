@@ -176,7 +176,7 @@ function InstallModal({ open, onClose, onInstalled }: { open: boolean; onClose: 
 
     return (
         <Drawer open={open} onClose={onClose} title={t("skillMarket.installModal.title")} width={520} destroyOnHidden
-            footer={<div className="flex justify-end gap-2"><Button onClick={onClose}>{t("achengSkillManager.cancelEdit")}</Button><Button type="primary" loading={installing} onClick={() => void install()} data-testid="market-install-confirm">{t("skillMarket.install")}</Button></div>}>
+            footer={<div className="flex justify-end gap-2"><Button onClick={onClose}>{t("common.cancel")}</Button><Button type="primary" loading={installing} onClick={() => void install()} data-testid="market-install-confirm">{t("skillMarket.install")}</Button></div>}>
             <p className="mb-4 text-xs leading-6 text-muted-foreground">{t("skillMarket.installModal.hint")}</p>
             <Segmented block value={mode} onChange={(value) => { setMode(value as "markdown" | "zip"); setFileList([]); }}
                 options={[{ label: t("skillMarket.installModal.markdown"), value: "markdown" }, { label: t("skillMarket.installModal.zip"), value: "zip" }]} data-testid="market-install-mode" />
@@ -214,7 +214,7 @@ function SkillDetailDrawer({ skill, onClose, onChanged, onInstall, onUse, instal
         if (!skill) { setDetail(null); return; }
         let cancelled = false;
         void fetchSkillDetail(skill.name).then(result => { if (!cancelled) setDetail({ content: result.content, files: result.files }); })
-            .catch(error => message.error(error instanceof Error ? error.message : t("achengSkillManager.fileLoadFailed")));
+            .catch(error => message.error(error instanceof Error ? error.message : t("skillMarket.loadFailed")));
         return () => { cancelled = true; };
     }, [skill, message, t]);
 

@@ -76,6 +76,19 @@ test("无 refs 回退 start.shotId；老剧目 dialogues 兼容且与 utterance 
     oldShot.dialogues = [{ speaker: "赵村长", text: "造孽啊。" }, { speaker: "村民", text: "散了吧。" }];
 });
 
+test("跨切对白的后续字片引用不重复展示整句", () => {
+    const splitSource: StudioSource = {
+        ...source,
+        shots: [
+            { id: "S1", utterance_refs: [{ utteranceId: "U1", role: "speaker", localStartFrame: 12, localEndFrame: 24, textStart: 0, textEnd: 2 }] },
+            { id: "S2", utterance_refs: [{ utteranceId: "U1", role: "speaker", localStartFrame: 0, localEndFrame: 24, textStart: 2, textEnd: 4 }] },
+        ],
+    };
+    const reg = speakerRegistryOf(splitSource);
+    assert.deepEqual(utterancesOfShot(splitSource, splitSource.shots[0], reg).map(line => line.text), ["哪来的？"]);
+    assert.deepEqual(utterancesOfShot(splitSource, splitSource.shots[1], reg).map(line => line.text), []);
+});
+
 test("对白核查镜头侧聚合不再依赖 dialogues：新剧目 4 行 + 老剧目 2 行", () => {
     const lines = dialogueShotLinesOf(source);
     assert.deepEqual(lines, ["哪来的？", "剑来！", "剑来！", "山雨欲来。", "造孽啊。", "散了吧。"]);

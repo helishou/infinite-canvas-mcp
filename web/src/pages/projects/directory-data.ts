@@ -7,7 +7,6 @@ export type ProjectDirectoryType = "all" | "canvas" | "drama";
 export function projectDirectoryType(pathname: string, query: URLSearchParams): ProjectDirectoryType {
     // Legacy entry points keep their original scope, including Agent's canvas chooser.
     if (pathname === "/canvas") return "canvas";
-    if (pathname === "/production") return "drama";
     const type = query.get("type");
     return type === "canvas" || type === "drama" ? type : "all";
 }
@@ -63,11 +62,11 @@ export function ordinaryCanvasProjects(
     return projects.filter(project => !owners.has(project.id) && !unresolvedDramaIds.has(project.folderId || ""));
 }
 
-export function canvasProjectDestination(id: string, view: "canvas" | "production", search = "", hash = "") {
+export function canvasProjectDestination(id: string, search = "", hash = "") {
     const query = search.replace(/^\?/, "");
     const agentHash = hasAgentUrlBootstrap(hash) ? hash : "";
     return {
-        to: `/${view === "canvas" ? "canvas" : "director"}/${encodeURIComponent(id)}${query ? `?${query}` : ""}${agentHash}`,
+        to: `/canvas/${encodeURIComponent(id)}${query ? `?${query}` : ""}${agentHash}`,
         replace: Boolean(agentHash),
     };
 }
@@ -77,5 +76,5 @@ export function dramaProjectDestination(id: string, search = "") {
     query.set("dramaId", id);
     query.delete("manage");
     query.delete("episodeId");
-    return `/production?${query.toString()}`;
+    return `/drama-studio?${query.toString()}`;
 }

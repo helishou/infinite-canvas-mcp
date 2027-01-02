@@ -840,6 +840,40 @@ CREATE TABLE IF NOT EXISTS drama_pipeline_approvals (
     PRIMARY KEY (drama_id, kind, target)
 );
 CREATE INDEX IF NOT EXISTS idx_drama_pipeline_approvals_drama ON drama_pipeline_approvals(drama_id, kind);
+-- Immutable review receipts, distinct from legacy untyped gate rows.
+CREATE TABLE IF NOT EXISTS drama_pipeline_review_receipts (
+    operation_id TEXT PRIMARY KEY,
+    drama_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('content','sample')),
+    fingerprint TEXT NOT NULL,
+    segments_json TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_review_receipt_scope ON drama_pipeline_review_receipts(drama_id, episode_id, kind, approved_at);
+
+-- Durable automatic first-image intent; one exact source cannot be charged twice
+-- after an HTTP disconnect or backend restart. No historical rows are rewritten.
+CREATE TABLE IF NOT EXISTS shared_asset_image_intents (
+    drama_id TEXT NOT NULL, asset_id TEXT NOT NULL, project_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    task_id TEXT NOT NULL UNIQUE, identity_revision INTEGER NOT NULL, source_revision INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('submitting','committed')),
+    storage_key TEXT, created_at TEXT NOT NULL,
+    PRIMARY KEY(drama_id,asset_id,project_id,node_id)
+);
+
+CREATE TABLE IF NOT EXISTS local_asset_image_intents (
+    drama_id TEXT NOT NULL, episode_id TEXT NOT NULL, asset_id TEXT NOT NULL,
+    project_id TEXT NOT NULL, node_id TEXT NOT NULL,
+    task_id TEXT NOT NULL UNIQUE, fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('submitting','committed')),
+    storage_key TEXT, created_at TEXT NOT NULL,
+    PRIMARY KEY(drama_id,episode_id,asset_id,project_id,node_id)
+);
+
+
+
 `;
 
 /**
@@ -864,11 +898,68 @@ CREATE TABLE IF NOT EXISTS clip_video_versions (
     adopted INTEGER NOT NULL DEFAULT 0,
     sha256 TEXT NOT NULL DEFAULT '',
     source_task_id TEXT NOT NULL DEFAULT '',
+    provenance_json TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (episode_id, version, clip_id)
 );
 CREATE INDEX IF NOT EXISTS idx_clip_video_versions_episode_clip ON clip_video_versions(episode_id, clip_id, version);
+-- Immutable release selections have their own namespace; legacy take/release rows stay intact.
+CREATE TABLE IF NOT EXISTS clip_release_selections (
+    episode_id TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    clip_id TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    storage_key TEXT NOT NULL,
+    duration_ms INTEGER,
+    source TEXT,
+    generation_log_id TEXT,
+    status TEXT,
+    take_version INTEGER,
+    take_sha256 TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (episode_id, version, clip_id)
+);
+
+
+`;
+
+/** Schema 56: immutable cross-episode media and structural operation evidence. */
+export const EPISODE_STRUCTURE_DDL = String.raw`
+-- Cross-episode selected-result authority. The original generation log/task stays
+-- in its original canvas; this immutable destination receipt authorizes use of
+-- that one archive only. No cascading deletion can erase historical proof.
+CREATE TABLE IF NOT EXISTS clip_media_inheritances (
+    destination_episode_id TEXT NOT NULL,
+    destination_project_id TEXT NOT NULL,
+    destination_node_id TEXT NOT NULL,
+    destination_segment_id TEXT NOT NULL,
+    destination_target_id TEXT NOT NULL,
+    source_episode_id TEXT NOT NULL,
+    source_project_id TEXT NOT NULL,
+    source_node_id TEXT NOT NULL,
+    source_segment_id TEXT NOT NULL,
+    source_target_id TEXT NOT NULL,
+    source_version INTEGER NOT NULL,
+    storage_key TEXT NOT NULL,
+    generation_log_id TEXT NOT NULL,
+    source_task_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(destination_episode_id,destination_project_id,destination_node_id,destination_segment_id,destination_target_id,storage_key,generation_log_id)
+);
+CREATE INDEX IF NOT EXISTS idx_clip_media_inheritances_source ON clip_media_inheritances(source_episode_id,source_target_id);
+CREATE TABLE IF NOT EXISTS episode_structure_operations (
+    operation_id TEXT PRIMARY KEY,
+    operation_kind TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 `;
 
 /**
@@ -898,4 +989,86 @@ CREATE TABLE IF NOT EXISTS h3_tail_frame_jobs (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_h3_tail_frame_claim ON h3_tail_frame_jobs(status, next_at, lease_until);
+`;
+
+/**
+ * 旧制作稿迁移台账：每次迁移在提交事务内写入前后完整快照（制作稿/发布稿/画布结构/布局计划）
+ * 与基线 revision，供回滚、对账和幂等追溯。独立 DDL 补建，不升 schema version。
+ */
+export const DIRECTOR_SOURCE_MIGRATIONS_DDL = String.raw`
+CREATE TABLE IF NOT EXISTS director_source_migrations (
+    operation_id TEXT NOT NULL,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    source_revision INTEGER NOT NULL,
+    result_revision INTEGER NOT NULL,
+    canvas_id TEXT,
+    canvas_revision INTEGER,
+    result_canvas_revision INTEGER,
+    before_snapshot_json TEXT NOT NULL,
+    after_snapshot_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'applied',
+    created_at TEXT NOT NULL,
+    rolled_back_at TEXT,
+    PRIMARY KEY (owner_kind, owner_id, operation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_director_source_migrations_owner ON director_source_migrations(owner_kind, owner_id, created_at);
+`;
+
+
+/** Local folder attempt admission fence. Append-only identities survive task
+ * pruning; SQL triggers serialize close vs task creation even across processes. */
+export const FOLDER_ADMISSION_DDL = `
+CREATE TABLE IF NOT EXISTS folder_execution_admissions (
+    task_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('reserved','admitted','closed')),
+    created_at TEXT NOT NULL,
+    closed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS folder_capture_intents (
+    task_id TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    episode_id TEXT NOT NULL,
+    clip_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    input_hash TEXT NOT NULL,
+    selection_version TEXT,
+    state TEXT NOT NULL CHECK(state IN ('pending','blocked','captured','selected','selection-skipped','terminal')),
+    reason TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_folder_capture_intents_pending ON folder_capture_intents(state,updated_at,task_id);
+CREATE TABLE IF NOT EXISTS folder_production_runs (
+    plan_id TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    project_id TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('running','paused','cancelled','finished')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS folder_production_targets (
+    plan_id TEXT NOT NULL REFERENCES folder_production_runs(plan_id),
+    ordinal INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    task_id TEXT,
+    expected_hash TEXT,
+    reason TEXT,
+    PRIMARY KEY(plan_id,ordinal)
+);
+CREATE INDEX IF NOT EXISTS idx_folder_production_runs_state ON folder_production_runs(state,updated_at);
+CREATE TRIGGER IF NOT EXISTS folder_admission_closed_guard BEFORE INSERT ON tasks
+WHEN EXISTS(SELECT 1 FROM folder_execution_admissions WHERE task_id=NEW.id AND state='closed')
+BEGIN SELECT RAISE(ABORT,'folder attempt closed before admission'); END;
+CREATE TRIGGER IF NOT EXISTS folder_admission_mark AFTER INSERT ON tasks
+WHEN EXISTS(SELECT 1 FROM folder_execution_admissions WHERE task_id=NEW.id AND state='reserved')
+BEGIN UPDATE folder_execution_admissions SET state='admitted' WHERE task_id=NEW.id; END;
 `;

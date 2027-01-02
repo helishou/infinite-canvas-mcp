@@ -43,6 +43,28 @@ export function dramaVideoResolutionShortSide(value: unknown): number | null {
 /** Canonical pixel pairs shared by H3 planning and the engine transport. */
 /** Stored per workflow when the user explicitly chooses a size in the H3 panel. */
 export const H3_EXPLICIT_WORKFLOW_SIZE = "__canvasH3ExplicitSize";
+/** Model-scoped user tier, independent of the resolved workflow's current field IDs.
+ * Stored in selectedVideoModelFieldValues[model]; null explicitly follows default. */
+export const H3_WORKFLOW_RESOLUTION_TIER = "__canvasH3ResolutionTier";
+export const H3_WORKFLOW_RESOLUTION_RATIO = "__canvasH3ResolutionRatio";
+
+export function savedH3ResolutionTier(configured: unknown, model: string): DramaVideoResolutionTier | null | undefined {
+    if (!configured || typeof configured !== "object" || Array.isArray(configured)) return;
+    const fields = (configured as Record<string, unknown>)[model];
+    if (!fields || typeof fields !== "object" || Array.isArray(fields)) return;
+    const value = (fields as Record<string, unknown>)[H3_WORKFLOW_RESOLUTION_TIER];
+    return value === null || isDramaVideoResolutionTier(value) ? value : undefined;
+}
+
+/** The user's tier is a short edge target, not a confirmed pixel size. */
+export function h3TierGridSize(tier: DramaVideoResolutionTier, aspect: unknown) {
+    const ratio = canonicalH3AspectRatio(aspect);
+    if (!ratio) return null;
+    const [w, h] = ratio.split(":").map(Number);
+    const edge = dramaVideoResolutionShortSide(tier)!;
+    const dims = estimateH3Dimensions({ aspectRatio: ratio, megapixels: edge * edge * Math.max(w, h) / Math.min(w, h) / 1024 ** 2 });
+    return dims ? { width: dims.width, height: dims.height } : null;
+}
 
 /** These controls deliberately opt out of the size picked in the H3 output panel. */
 export function isH3AlternateOutputSizeField(field: { id: string; input?: string; name?: string }) {

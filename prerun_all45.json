@@ -1,0 +1,1085 @@
+{
+ "6": {
+  "ok": false,
+  "failed": 15,
+  "warnings": 0,
+  "total": 15,
+  "items": [
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 0,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-907f0a9f35e843579d60164e",
+    "clipId": "clip-907f0a9f35e843579d60164e",
+    "targetId": "clip-erl0es1drpop",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "起幅·账钩白纱 / 起幅·轩窗陆沉",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1wlemf6）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 10秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 1,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-be9d2ab3d4a3bce9a8b5bc50",
+    "clipId": "clip-be9d2ab3d4a3bce9a8b5bc50",
+    "targetId": "clip-1qy3hamwifje",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "系统结算·契约稳固",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-nhtgrm）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 9秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 2,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-de376de9c3555c9d3aba53f8",
+    "clipId": "clip-de376de9c3555c9d3aba53f8",
+    "targetId": "clip-lwjan8krioza",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "系统结算·奖励清单",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-a79mt9）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 9秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 3,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-1e475b05dc9d5ba998dc6f8a",
+    "clipId": "clip-1e475b05dc9d5ba998dc6f8a",
+    "targetId": "clip-fmgc6u152s1k",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "系统结算·收锦囊龙鳞",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1us0122）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 4,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-bb9721e58072f11d89f541ea",
+    "clipId": "clip-bb9721e58072f11d89f541ea",
+    "targetId": "clip-h4usqtg5dsk7",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "慕璃坐起 / 拾袜",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-t2mz75）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 9秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 5,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-fb7d2018d6ef62338db1887e",
+    "clipId": "clip-fb7d2018d6ef62338db1887e",
+    "targetId": "clip-108cuhb14j4u",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "穿袜·撑口与套脚背（连续微距）",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-z52oe0）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 10秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 6,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-b0773fbe28547e97fa917c72",
+    "clipId": "clip-b0773fbe28547e97fa917c72",
+    "targetId": "clip-khag39yqogpx",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "穿袜·上拉抚平 / 鳞尾舒开",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-o6ci9y）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 10秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 7,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-9cb63eef908e6d2f48b4511b",
+    "clipId": "clip-9cb63eef908e6d2f48b4511b",
+    "targetId": "clip-1fbktcz1tcdy",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 3,
+    "title": "一顿·他没回头",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1xh40v9）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 5秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 8,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-f7dd94d3e04f25446453a102",
+    "clipId": "clip-f7dd94d3e04f25446453a102",
+    "targetId": "clip-xvfq6t9f9u2v",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 3,
+    "title": "晨间对白·问那东西 / 晨间对白·契约",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-nnwd5n）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 10秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 9,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-1cccc3e7d50d36bdadca7a6b",
+    "clipId": "clip-1cccc3e7d50d36bdadca7a6b",
+    "targetId": "clip-1tsvo8hq3xxl",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "晨间对白·昨晚",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-s6v29y）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 5秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 10,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-75bc4a9cad6eed3273d233a1",
+    "clipId": "clip-75bc4a9cad6eed3273d233a1",
+    "targetId": "clip-oqi4a79vuytt",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "晨间对白·嗯与推碗",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1jv1l1z）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 8秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 11,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-23a030a8fe08dc5f803b13ec",
+    "clipId": "clip-23a030a8fe08dc5f803b13ec",
+    "targetId": "clip-7keayqk2leoy",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 3,
+    "title": "晨间对白·喝两口 / 晨间对白·主人",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-c54a8r）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 9秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 12,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-7a884782488709787b49ff8b",
+    "clipId": "clip-7a884782488709787b49ff8b",
+    "targetId": "clip-1lcr8hp1cm8j",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "晨间对白·空殿金玉",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-13ynyrk）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 12秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 13,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-0ca6adcf560c8e870301be50",
+    "clipId": "clip-0ca6adcf560c8e870301be50",
+    "targetId": "clip-111fdif1ff4y",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 2,
+    "title": "起身出门·提议",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-b63cqz）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 4秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 14,
+    "nodeId": "production-h3-scene-fcf396c554c6950703f451a7",
+    "segmentId": "clip-95fca145d4eed51ddf678afa",
+    "clipId": "clip-95fca145d4eed51ddf678afa",
+    "targetId": "clip-83c8m31iyiqx",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+    "referenceCount": 3,
+    "title": "起身出门·跟上",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1td1g0i）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 8秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   }
+  ],
+  "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-ik2yml",
+  "notes": [
+   "本地无计价/准入试算，已跳过（不创建任务、不预留积分、不扣费）",
+   "剧目未设置交付画幅（settings.videoAspectRatio），各段沿用各自保存值，可能出现比例不一致",
+   "只读核对本段目标渠道公布的模型工作流和参考槽；实际执行实例及其已安装节点未核验，不代表已试跑。"
+  ],
+  "summary": "体检：15 失败 / 0 警告（共 15 条）",
+  "next": "请修正各段列出的失败项，或恢复目标引擎连接后重新体检"
+ },
+ "7": {
+  "ok": false,
+  "failed": 19,
+  "warnings": 0,
+  "total": 19,
+  "items": [
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 0,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-4ddd5dc8c7a6502deacbd8cd",
+    "clipId": "clip-4ddd5dc8c7a6502deacbd8cd",
+    "targetId": "clip-1sfaplabakha",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "2-1 大远景｜迈出飞檐 · 沉金海窟真容",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-1d2t80）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 10秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 1,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-6259502d86638025ff33dbf2",
+    "clipId": "clip-6259502d86638025ff33dbf2",
+    "targetId": "clip-1p4oh6zk13n6",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "2-2 中景跟拍｜慕璃台沿停步环视",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-1ykitzw）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 2,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-10b8f79271d6a7cc88fdcffb",
+    "clipId": "clip-10b8f79271d6a7cc88fdcffb",
+    "targetId": "clip-1m8v9rg6uuxq",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "2-2 近景｜慕璃惊叹偏殿照搬",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-12azk42）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 7秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 3,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-b70979fa671211924e8d396a",
+    "clipId": "clip-b70979fa671211924e8d396a",
+    "targetId": "clip-qmse4q1u7t86",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "2-2 近景｜陆沉淡淡应一声",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-rd0z1）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 5秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 4,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-578116c970a7ff27d50e017a",
+    "clipId": "clip-578116c970a7ff27d50e017a",
+    "targetId": "clip-1eirdde1y5kr",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "2-2 中景｜慕璃瞥见空廊台神色沉下来",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-6nt7l7）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 5,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-8eeabd676b9c5269f3a8dee8",
+    "clipId": "clip-8eeabd676b9c5269f3a8dee8",
+    "targetId": "clip-1rgjy3r1t1je",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 3,
+    "title": "2-3 双人中景｜慕璃念叨夜明珠与白玉屏风",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-9tna0w）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 11秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 6,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-2de83f67dc8e98157e785d35",
+    "clipId": "clip-2de83f67dc8e98157e785d35",
+    "targetId": "clip-17rf7b2lz11c",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "2-3 近景｜慕璃讨要分一点摆着",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-at4r0h）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 12秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 7,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-f86c037cfbfb6d8979c8a704",
+    "clipId": "clip-f86c037cfbfb6d8979c8a704",
+    "targetId": "clip-1oqdzd71wz3q",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "2-3 近景｜陆沉允诺留点",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-1gtj5ox）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 7秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 8,
+    "nodeId": "production-h3-scene-6cbaea52948103ff4ae8e736",
+    "segmentId": "clip-e23bca52343ea9c406579a41",
+    "clipId": "clip-e23bca52343ea9c406579a41",
+    "targetId": "clip-1lgl89a1m1oa",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 3,
+    "title": "2-3 中景｜慕璃应一声 · 尾尖轻点（同轴对位）",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-1dwl4mg）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-jevzu8）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 5秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 9,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-b4bfdee0f4db15a1572fedab",
+    "clipId": "clip-b4bfdee0f4db15a1572fedab",
+    "targetId": "clip-1938dwt11kbj",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 3,
+    "title": "3-1 中景｜台沿并肩 · 同轴起幅",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-1aivcqe）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 10,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-25d23f3814a2a807e657942e",
+    "clipId": "clip-25d23f3814a2a807e657942e",
+    "targetId": "clip-qenlnx11v0e4",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "3-1 近景｜陆沉道赵家村已安稳",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-10vh4ve）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 8秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 11,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-c3f32fd05c2c60e1d1b8c35a",
+    "clipId": "clip-c3f32fd05c2c60e1d1b8c35a",
+    "targetId": "clip-8alk0a1yvewv",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "3-1 近景｜慕璃错愣反问",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-g7ajx2）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 12,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-74effd909c24232527b8500e",
+    "clipId": "clip-74effd909c24232527b8500e",
+    "targetId": "clip-13ook5rit8l5",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "3-1 近景｜陆沉答看得出来",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-11i7tzr）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 5秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 13,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-dc5f8f6c162d354dddae2d05",
+    "clipId": "clip-dc5f8f6c162d354dddae2d05",
+    "targetId": "clip-nfje431ton8w",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "3-1 近景｜慕璃坦白没下过雨",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-2gma2w）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 11秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 14,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-325502eaa9fdcdf02daedad7",
+    "clipId": "clip-325502eaa9fdcdf02daedad7",
+    "targetId": "clip-18uvysfik7f1",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "3-2 近景｜慕璃问他还要不要往外走",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-vv2w0f）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 15,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-095d60ae0f75f7977d489364",
+    "clipId": "clip-095d60ae0f75f7977d489364",
+    "targetId": "clip-1cqdasg1s6ex",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 3,
+    "title": "3-2 全景｜陆沉应声 · 两人远眺云海",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-a84o8k）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 5秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 16,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-ef9bc66e68ff7feee78d0b1e",
+    "clipId": "clip-ef9bc66e68ff7feee78d0b1e",
+    "targetId": "clip-zca69uv96lbk",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "3-2 近景｜慕璃数说九州大妖",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-1k20lt5）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 14秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 17,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-69500cd80345034ce766941f",
+    "clipId": "clip-69500cd80345034ce766941f",
+    "targetId": "clip-wuanqr11mlzc",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 2,
+    "title": "3-3 近景｜陆沉让她先留下休息",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-130jb0b）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 18,
+    "nodeId": "production-h3-scene-90574694480328e83f7f465a",
+    "segmentId": "clip-2b92e99834fe19f964e6a999",
+    "clipId": "clip-2b92e99834fe19f964e6a999",
+    "targetId": "clip-13r640mych2l",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+    "referenceCount": 3,
+    "title": "3-3 远景｜机位不动 · 背影沿长阶走远",
+    "status": "error",
+    "issues": [
+     "正文中的 <Subject 1> 已不再对应原绑定（entity-scene-ab2vu6）。请修改这处引用，或恢复原参考后再生成。；正文中的 <Picture 1> 已不再对应原绑定（binding-2ghoje）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 12秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   }
+  ],
+  "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-7-3319e1",
+  "notes": [
+   "本地无计价/准入试算，已跳过（不创建任务、不预留积分、不扣费）",
+   "剧目未设置交付画幅（settings.videoAspectRatio），各段沿用各自保存值，可能出现比例不一致",
+   "只读核对本段目标渠道公布的模型工作流和参考槽；实际执行实例及其已安装节点未核验，不代表已试跑。"
+  ],
+  "summary": "体检：19 失败 / 0 警告（共 19 条）",
+  "next": "请修正各段列出的失败项，或恢复目标引擎连接后重新体检"
+ },
+ "8": {
+  "ok": false,
+  "failed": 11,
+  "warnings": 0,
+  "total": 11,
+  "items": [
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 0,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-0a0192b5079bf8cc88089b2e",
+    "clipId": "clip-0a0192b5079bf8cc88089b2e",
+    "targetId": "clip-rok3469o3osn",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 2,
+    "title": "4-1 · 行至长阶尽头停步",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1oo2wul）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 1,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-f1f6c0833818a0b8f8c56f95",
+    "clipId": "clip-f1f6c0833818a0b8f8c56f95",
+    "targetId": "clip-uan060alkm25",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 3,
+    "title": "4-1 · 《万妖图》平面投影",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1sxr573）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 7秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 2,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-29e64c1f912671d6c22a7ae4",
+    "clipId": "clip-29e64c1f912671d6c22a7ae4",
+    "targetId": "clip-2x6jwn19k5tl",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 3,
+    "title": "4-1 · 慕璃只见他盯着空处",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1ltk8c2）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 5秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 3,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-c4f8d5943dbd09d196b701a2",
+    "clipId": "clip-c4f8d5943dbd09d196b701a2",
+    "targetId": "clip-1ag9qa9o5k4i",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 2,
+    "title": "4-2 · 系统播报（1）· 目标与地点",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1l7vg48）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 7秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 4,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-b6988a80b150d646418714e2",
+    "clipId": "clip-b6988a80b150d646418714e2",
+    "targetId": "clip-1mvq3re1eaip",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 2,
+    "title": "4-2 · 系统播报（2）· 面板熄灭画卷隐去",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1qpii9w）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 7秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 5,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-632a09411eb172ae93ee7177",
+    "clipId": "clip-632a09411eb172ae93ee7177",
+    "targetId": "clip-1wfqzfj1ulcu",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 3,
+    "title": "4-2 · 陆沉转头询问 / 4-2 · 慕璃一愣反问",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-bs7fwe）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 10秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 6,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-dd620f572dbe1436ff364912",
+    "clipId": "clip-dd620f572dbe1436ff364912",
+    "targetId": "clip-1gmriu91gcd0",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 2,
+    "title": "4-2 · 陆沉平静回答",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-4aqozq）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 4秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 7,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-bfdc29cb970b8100a9e685cc",
+    "clipId": "clip-bfdc29cb970b8100a9e685cc",
+    "targetId": "clip-ak1s6i16v48l",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 3,
+    "title": "4-2 · 慕璃评价凤凌霄（1）",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-yso75t）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 11秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 8,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-1d776b7015b298fecb15ce84",
+    "clipId": "clip-1d776b7015b298fecb15ce84",
+    "targetId": "clip-e8vwasjhh411",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 2,
+    "title": "4-2 · 慕璃评价凤凌霄（2）",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-ffhmxf）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 8秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 9,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-ebe801f2bfb6f86580cf30ed",
+    "clipId": "clip-ebe801f2bfb6f86580cf30ed",
+    "targetId": "clip-rjlpnbtqnjzi",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 3,
+    "title": "4-2 · 陆沉点头记下 / 4-2 · 慕璃补一句",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-1aza0mn）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 8秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   },
+   {
+    "engineCheck": {
+     "model": "engine-local::NS视频专用",
+     "status": "verified_model",
+     "runner": "not_verified",
+     "resolvedModel": "tela-h3-preset-f459dfee6de546d0d6344481"
+    },
+    "index": 10,
+    "nodeId": "production-h3-scene-be118f7364faca108195fad6",
+    "segmentId": "clip-a5c9dc49f3607e5046282db6",
+    "clipId": "clip-a5c9dc49f3607e5046282db6",
+    "targetId": "clip-ihk8e31vdcxc",
+    "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+    "referenceCount": 2,
+    "title": "4-3 · 按住剑柄抬步 · 切黑接第 6 集",
+    "status": "error",
+    "issues": [
+     "正文中的 <Picture 1> 已不再对应原绑定（binding-170j4r6）。请修改这处引用，或恢复原参考后再生成。"
+    ],
+    "spec": "engine-local::NS视频专用 · 6秒",
+    "quote": "跳过：本地无计价准入，不产生费用",
+    "note": "本地无计价/准入试算，跳过；体检不创建任务、不扣费"
+   }
+  ],
+  "episodeId": "episode-ykAthSZDA7dX22HXd5KcE-6-split-8-4a87b6",
+  "notes": [
+   "本地无计价/准入试算，已跳过（不创建任务、不预留积分、不扣费）",
+   "剧目未设置交付画幅（settings.videoAspectRatio），各段沿用各自保存值，可能出现比例不一致",
+   "只读核对本段目标渠道公布的模型工作流和参考槽；实际执行实例及其已安装节点未核验，不代表已试跑。"
+  ],
+  "summary": "体检：11 失败 / 0 警告（共 11 条）",
+  "next": "请修正各段列出的失败项，或恢复目标引擎连接后重新体检"
+ }
+}

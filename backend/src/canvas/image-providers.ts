@@ -4,7 +4,7 @@ import type { DirectImageBackend } from "../engine-contract/chatgpt-image.js";
 import type { Stores, TaskStore } from "../stores/types.js";
 import type { RuntimeTask } from "../db.js";
 import { findChannelConfig, type EngineChannelTarget } from "./engine-channel.js";
-import { modelOptionName } from "./model-workflow.js";
+import { decodeChannelModel, modelOptionName, resolveConfiguredModelIdentity, modelIdentityError } from "./model-workflow.js";
 import { imageWorkflowFieldValues } from "./image-engine-fields.js";
 import type { ImageInputMedia } from "./image-input-media.js";
 import {
@@ -35,13 +35,18 @@ export class ImageProviders {
     const references = executionImageInputs(input);
     // 预检要走本次「参考图张数 + 提示词」真实路由到的那条流，而不是 /v1/models 的
     // 0 图默认详情（全能模型那条是文生图流，0 图槽）——否则带参考图会被误拦。
-    const info = await engine.modelInfoForRequest(workflowName, { prompt: input.prompt, referenceCount: references.length });
-    const { fieldValues } = imageWorkflowFieldValues(input, info.fields, input.params || {});
+    const info = input.executionOnly ? await engine.modelInfo(workflowName, { referenceCount: references.length, executionOnly: true, image: true })
+      : await engine.modelInfoForRequest(workflowName, { prompt: input.prompt, referenceCount: references.length });
+    if (input.executionOnly && info.dynamicRouting) throw new Error("EXECUTION_ONLY_LLM_ROUTE_REQUIRED: 请选择固定工作流");
+    // channelId routes the Canvas request, not a workflow field. Keep the
+    // stored channel identity in the task, but never send it as a node input.
+    const { channelId: _routingChannel, ...workflowParams } = input.params || {};
+    const { fieldValues } = imageWorkflowFieldValues(input, info.dynamicRouting ? [] : info.fields, workflowParams);
     const slots = info.imageInput.fieldIds;
-    if (references.length > slots.length) {
+    if (!info.dynamicRouting && references.length > slots.length) {
       throw new Error(`工作流「${workflowName}」只有 ${slots.length} 个图片输入槽，本轮需要 ${references.length} 张（${input.loopInputImages?.length || 0} 张循环图 + ${input.references?.length || 0} 张固定参考图）；请减少参考输入或更换工作流`);
     }
-    if (!info.imageInput.counts.includes(references.length)) {
+    if (!info.dynamicRouting && !info.imageInput.counts.includes(references.length)) {
       throw new Error(`工作流「${workflowName}」不支持 ${references.length} 张参考图；可用输入张数：${info.imageInput.counts.join("、") || "无"}，未提交生成任务`);
     }
     const images: string[] = [];
@@ -56,6 +61,7 @@ export class ImageProviders {
       const size = resolveImageSize(input);
       const started = await engine.generateImages({
         model: workflowName,
+        ...(input.executionOnly ? { executionOnly: true } : {}),
         prompt: input.prompt,
         fields: fieldValues,
         images,
@@ -87,15 +93,21 @@ export class ImageProviders {
     const childTaskId = `image-child-${taskId}`;
     return this.withChild(taskId, childTaskId, async () => {
       const aiConfig = this.stores.settings.get("ai.config");
-      const provider = configuredProvider(aiConfig, input.params?.channelId);
       // OpenAI 兼容渠道（含引擎渠道）：走画布自己的 /v1/images/*，不再依赖引擎包的 provider
-      const channel = findChannelConfig(aiConfig, input.model);
+      // Planner normalizes the model name; use the saved channel ID to avoid
+      // executing a same-named model on a different provider.
+      const selectedChannelId = String(input.params?.channelId || "").trim();
+      const selected = selectedChannelId ? `${selectedChannelId}::${modelOptionName(input.model)}` : input.model;
+      const identity = resolveConfiguredModelIdentity(aiConfig, selected);
+      if (identity.status === "ambiguous" || (identity.status === "missing" && decodeChannelModel(selected))) throw modelIdentityError(selected, identity.status);
+      const channel = findChannelConfig(aiConfig, selected);
+      const provider = channel ? { baseUrl: channel.baseUrl, apiKey: channel.apiKey } : configuredProvider(aiConfig, input.params?.channelId);
       if (channel && channel.apiFormat === "openai") {
-        const baseUrl = channel.baseUrl || provider?.baseUrl || "";
+        const baseUrl = channel.baseUrl;
         if (!baseUrl) throw new Error(`渠道「${channel.channelId || input.model}」没有配置 baseUrl`);
         const result = await generateImagesOpenAI({
           baseUrl,
-          token: channel.apiKey || provider?.apiKey,
+          token: channel.apiKey || undefined,
           model: modelOptionName(input.model).trim(),
           prompt: input.prompt,
           size: input.size || sizeFromDimensions(input.width, input.height),
@@ -109,7 +121,15 @@ export class ImageProviders {
           return { url: this.stores.media.url(file), storageKey: file.storageKey, mimeType: blob.mimeType, filename: "openai-image.png", bytes: blob.data.length };
         });
         if (result.urls.length) {
-          const imported = await importEngineMedia(this.stores.media, result.urls.map((url) => ({ url })), (target) => fetch(target));
+          const imported = await importEngineMedia(this.stores.media, result.urls.map((url) => ({ url })), (target) => {
+            const url = new URL(target, baseUrl);
+            const origin = new URL(baseUrl).origin;
+            // Gateway media may be relative or authenticated; never send the
+            // provider token to a third-party CDN or follow an authenticated redirect.
+            const token = channel.apiKey;
+            return fetch(url, url.origin === origin && token
+              ? { headers: { authorization: `Bearer ${token}` }, redirect: "error" } : undefined);
+          });
           media.push(...imported.map((file) => ({ url: file.url, storageKey: file.storageKey, mimeType: file.mimeType, filename: file.filename, bytes: file.bytes })));
         }
         return { taskId, media };
@@ -262,7 +282,7 @@ async function waitForTask(
   }
 }
 
-function mediaFromTask(task: RuntimeTask) {
+export function mediaFromTask(task: RuntimeTask) {
   const result = task.result || {};
   const values = Array.isArray(result.media)
     ? result.media

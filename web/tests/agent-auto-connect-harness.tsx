@@ -5,7 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import "../src/styles/globals.css";
 
 // Production AgentPanel with isolated HTTP/SSE fixtures. No requests reach the user's Backend.
-const stats = { discovery: 0, connections: 0, blocked: 0 };
+const stats = { discovery: 0, connections: 0, blocked: 0, skillRequests: [] as boolean[] };
 let refresh = () => {};
 let discoveryFails = false;
 let handshakeFails = false;
@@ -24,6 +24,11 @@ window.fetch = async (input) => {
         return Response.json({ ok: !discoveryFails, token: discoveryFails ? "" : "fixture-token" });
     }
     if (path === "/settings") return Response.json({ ok: true, settings: {} });
+    if (path === "/agent/codex/skills") {
+        stats.skillRequests.push(url.searchParams.get("forceReload") === "1");
+        refresh();
+        return Response.json({ ok: true, data: [] });
+    }
     if (path.startsWith("/agent/")) {
         if (path === "/agent/codex/threads/fixture-thread") return Response.json({ ok: true, conversation, messages: [], settledTurnIds: [], historyReady: true });
         if (path === "/agent/codex/threads") return Response.json({ ok: true, conversation, data: [] });
@@ -34,6 +39,7 @@ window.fetch = async (input) => {
     throw new Error(`Harness blocked unexpected request: ${path}`);
 };
 
+let currentStream: FixtureEventSource | undefined;
 class FixtureEventSource extends EventTarget {
     onerror: ((event: Event) => void) | null = null;
     closed = false;
@@ -41,6 +47,7 @@ class FixtureEventSource extends EventTarget {
         super();
         const path = new URL(String(url), window.location.origin).pathname;
         if (path !== "/agent/events") throw new Error(`Harness blocked unexpected stream: ${path}`);
+        currentStream = this;
         stats.connections += 1;
         refresh();
         setTimeout(() => {
@@ -68,6 +75,7 @@ function reset(mode: "success" | "discovery-failure" | "handshake-failure" | "de
     stats.discovery = 0;
     stats.connections = 0;
     stats.blocked = 0;
+    stats.skillRequests = [];
     refresh();
 }
 reset("success");
@@ -80,7 +88,7 @@ function Harness() {
     const enabled = useAgentStore((state) => state.enabled);
     const entry = new URLSearchParams(window.location.search).has("launch")
         ? "/?agentUrl=http%3A%2F%2F127.0.0.1%3A17370%2Fagent&agentToken=fixture-launch-token"
-        : "/";
+        : new URLSearchParams(window.location.search).has("studio") ? "/drama-studio" : "/";
     return <ConfigProvider><App><MemoryRouter initialEntries={[entry]}>
         <div style={{ padding: 16, display: "flex", gap: 8, flexWrap: "wrap" }}>
             <Button onClick={() => useAgentStore.getState().openPanel()}>Open sidebar</Button>
@@ -91,6 +99,7 @@ function Harness() {
             <Button onClick={() => reset("delayed")}>Reset delayed discovery</Button>
             <Button onClick={() => { discoveryFails = false; handshakeFails = false; delayDiscovery = false; releaseDiscovery?.(); refresh(); }}>Recover service</Button>
             <Button onClick={() => { useAgentStore.setState({ token: "fixture-external-token" }); useAgentStore.getState().connectAgent({ silent: true }); }}>Connect from another entry</Button>
+            <Button onClick={() => currentStream?.dispatchEvent(new MessageEvent("skills_changed", { data: JSON.stringify({ forceReload: true }) }))}>Notify skills changed</Button>
             <output data-testid="connection-state">{JSON.stringify({ ...stats, panelOpen, connected, enabled })}</output>
         </div>
         <div style={{ display: "flex", height: 760, justifyContent: "flex-end" }}><AgentPanel /></div>

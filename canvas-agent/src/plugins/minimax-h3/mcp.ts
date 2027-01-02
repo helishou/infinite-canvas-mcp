@@ -1,19 +1,21 @@
+import { summarizeBatchPreflight } from "../../canvas/generation-contract.js";
 import { modelCatalogReadSchema } from "../../runtime/model-catalog.js";
 import { validateH3Edit } from "../../canvas/edit-validation.js";
 import { H3_PARAM_KEYS } from "./runtime-params.js";
 import type { AgentCanvasNode, McpToolHandler, PluginMcpContext, PluginMcpModule, PluginMcpToolWire } from "../../server/plugin-mcp.js";
 import { H3_PLUGIN_VERSION } from "./version.js";
 import { normalizeH3GenerationSettings, normalizePlannedSegment, validateVideoPlan, type H3PlannedSegment } from "./video-plan.js";
-import { REFERENCE_ROLES, compileReferenceSubmission, inferReferenceMediaType, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation, type ReferenceBinding } from "../../canvas/reference-contract.js";
+import { REFERENCE_ROLES, authoredPromptForWrite, compileReferenceSubmission, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation, type ReferenceBinding } from "../../canvas/reference-contract.js";
 import { validateH3CharacterGroups } from "../../canvas/character-reference-contract.js";
 import { buildCharacterGroupFromExistingNode, buildLookReplacementRefs } from "./character-groups.js";
 import { mergeStoryboardInput, writeStoryboardPrompt } from "./storyboard-write.js";
 import { aspectRatioOf, buildStoryboardAsset, findStoryboardAsset, listStoryboardGroups, matchesAspectRatio, parseAspectRatio, readNodeImage, resolveStoryboardGroupSlots } from "./storyboard-slots.js";
-import { isReferenceNameEcho } from "./prompt-rules.js";
+import { canvasReferenceAssetsPath, canvasReferenceAnalysisPath, referenceAnalysisSchema } from "../../canvas/collaboration-api.js";
 import { createHash, randomUUID } from "node:crypto";
 import { H3_RUNTIME_SEGMENT_FIELDS } from "../../canvas/runtime-fields.js";
 import { protectedClipFields, withFieldEntry } from "../../drama/field-authority.js";
-import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_GET_CLIP_PROMPT_TOOL, H3_GET_CLIP_REFERENCES_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL } from "./batch-update-tool.js";
+import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_GET_CLIP_PROMPT_TOOL, H3_GET_CLIP_REFERENCES_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL, H3_SET_VIDEO_MODEL_TOOL, H3_EPISODE_PRERUN_TOOL, CANVAS_REGISTER_ENGINE_MODEL_TOOL } from "./batch-update-tool.js";
+import { buildH3SetVideoModelUpdates } from "./model-switch.js";
 import { buildNarrativeEditPatch, H3_MAX_EDIT_PREVIEWS, projectNarrativeFields, type H3EditSummary } from "./narrative-edits.js";
 import { readPreparedSource, assertPreparedInvariants, selectCompactUpdate, addPreparedPatchPreviews, type PreparedH3Plan } from "./prepared-updates.js";
 import { readClipResult } from "./clip-result.js";
@@ -65,7 +67,12 @@ function expectedFieldsForSegment(segment: H3Segment) {
 
 function assertH3ClipPatch(project: Record<string, unknown>, target: H3Segment, patch: H3Segment, compileAll = false) {
     if (Object.hasOwn(patch, "h3CharacterGroups") || Object.hasOwn(patch, "characterGroups")) throw new Error("角色组必须通过 h3_bind_existing_character_groups 写入");
-    if (compileAll || Object.hasOwn(patch, "referenceBindings")) assertReferenceCompilation(compileReferenceSubmission(project, { ...target, ...patch }));
+    if (compileAll || Object.hasOwn(patch, "referenceBindings")) {
+        const writesPrompt = typeof patch.prompt === "string";
+        const compiled = compileReferenceSubmission(project, { ...target, ...patch }, { strictAuthoredReferences: writesPrompt });
+        if (writesPrompt) patch.prompt = authoredPromptForWrite(compiled);
+        assertReferenceCompilation(compiled);
+    }
 }
 
 /** Prepare every target first; the caller persists the operation array exactly once. */
@@ -153,6 +160,9 @@ const h3ReferenceBindingSchema = {
 // 工具元信息(声明,供 Agent 动态注册)
 const TOOLS: PluginMcpToolWire[] = [
     H3_UPDATE_CLIPS_TOOL,
+    H3_SET_VIDEO_MODEL_TOOL,
+    H3_EPISODE_PRERUN_TOOL,
+    CANVAS_REGISTER_ENGINE_MODEL_TOOL,
     H3_PREPARE_CLIP_UPDATES_TOOL,
     H3_DISCARD_CLIP_UPDATES_TOOL,
     H3_PREPARE_CLIP_TOOL,
@@ -192,9 +202,9 @@ const TOOLS: PluginMcpToolWire[] = [
         },
     },
     {
-        id: 'h3_preview_run', version: '1.1.0', name: 'H3 执行预检', annotations: { readOnlyHint: true },
-        description: '默认只返回 ready/blocked 目标、阻断项计数和 planHash；需要模型参数、参考映射与尺寸详情时传 view=full，按 clip 分页并用 cursor 续读。正式运行传同一 planHash 到 expectedPlanHash；预检过期时刷新后沿用原 idempotencyKey 提交。',
-        inputJsonSchema: { type: 'object', properties: { projectId: { type: 'string' }, nodeId: { type: 'string' }, nodeIds: { type: 'array', items: { type: 'string' } }, segmentId: { type: 'string' }, endSegmentId: { type: 'string' }, runFromCurrent: { type: 'boolean' }, skipCompleted: { type: 'boolean' }, forceRegenerate: { type: 'boolean' }, params: { type: 'object' }, view: { type: 'string', enum: ['summary', 'full'] }, pageSize: { type: 'integer', minimum: 1, maximum: 20, default: 10 }, cursor: { type: 'string' } }, required: ['projectId'] },
+        id: 'h3_preview_run', version: '1.2.0', name: 'H3 执行预检', annotations: { readOnlyHint: true },
+        description: '默认返回批次状态（ready 全通过、partial 部分通过、blocked 全阻断、empty 无待执行目标）及数量；ready=true 仅表示全通过。view=full/diagnostics/reused 分别按页返回 Clip 详情/阻断原因/复用目标。部分通过时，选定可执行段后用新范围预检；提交传同一范围的 expectedPlanHash。',
+        inputJsonSchema: { type: 'object', properties: { projectId: { type: 'string' }, nodeId: { type: 'string' }, nodeIds: { type: 'array', items: { type: 'string' } }, segmentId: { type: 'string' }, segmentIds: { type: 'array', maxItems: 200, items: { type: 'string', minLength: 1 } }, endSegmentId: { type: 'string' }, runFromCurrent: { type: 'boolean' }, skipCompleted: { type: 'boolean' }, forceRegenerate: { type: 'boolean' }, params: { type: 'object' }, view: { type: 'string', enum: ['summary', 'full', 'diagnostics', 'reused'] }, pageSize: { type: 'integer', minimum: 1, maximum: 20, default: 10 }, cursor: { type: 'string' } }, required: ['projectId'] },
     },
     {
         id: "h3_get_defaults", annotations: { readOnlyHint: true },
@@ -258,7 +268,7 @@ const TOOLS: PluginMcpToolWire[] = [
         id: "h3_write_storyboard_prompt",
         version: "1.5.0",
         name: "H3 写入结构化分镜提示词",
-        description: "仅用于草稿（非制作绑定）Clip：按分镜编辑器的新结构写入单个 Clip——开场总体描述、逐镜描述/切换时间/切换方式/已绑定分镜图、声景和配乐；Ref2VA 模式另写 summary，并由当前人物引用按规则生成 subject_definitions 与 retention_analysis，使用共享 SHA-256 缓存。增量写入：Clip 已有结构化分镜基线（segment.storyboardInput）时，只有传入的字段被覆盖，shots 按稳定 id 逐镜合并，未提及的镜头保持原值；基线不存在时首次写入需提供完整 shots 与开场/声景/配乐。正式制作 Clip 的提示词由编译回写：改 Shot/源稿后用 production_edit(ops: replace_director_clip_storyboard) 或 production_compile(scope.targetIds=[segmentId]) 重编译，本工具对其拒绝写入。",
+        description: "仅用于草稿（非制作绑定）Clip：按分镜编辑器的新结构写入单个 Clip——开场总体描述、逐镜描述/切换时间/切换方式/已绑定分镜图、声景和配乐；Ref2VA 模式另写 summary，并由当前人物引用按规则生成 subject_definitions 与 retention_analysis，使用共享 SHA-256 缓存。增量写入：Clip 已有结构化分镜基线（segment.storyboardInput）时，只有传入的字段被覆盖，shots 按稳定 id 逐镜合并，未提及的镜头保持原值；基线不存在时首次写入需提供完整 shots 与开场/声景/配乐。正式制作 Clip 用 production_edit 的 set_director_clip_prompt 写入正文；可与 Shot 修改同批提交。",
         inputJsonSchema: {
             type: "object",
             properties: {
@@ -313,22 +323,22 @@ const TOOLS: PluginMcpToolWire[] = [
         id: "h3_reclaim_task",
         version: "1.0.0",
         name: "H3 回捞任务结果",
-        description: "任务被判失败但 ComfyUI 可能仍在跑时，按原引擎任务 id 接回同一次执行并归档产物；不重新提交，也不会再次加载模型。仅支持记录过引擎任务 id 的失败/取消任务。",
+        description: "用原画布 H3 父任务或视频子任务 ID 查回同一次执行，沿原引擎任务号或请求专属回执归档。没有回执、旧引擎不支持查询或队列为空，都不授权重新提交。回捞不会重新生成，也不会自动派发批次其余段。",
         inputJsonSchema: { type: "object", properties: { taskId: { type: "string", description: "画布任务 id" } }, required: ["taskId"] },
     },
     {
         id: "h3_status",
-        version: "1.0.0",
+        version: "1.1.0",
         annotations: { readOnlyHint: true },
         name: "H3 统一状态",
-        description: "轻量状态查询：一次返回 Backend(ok/protocolVersion/pid/url)、engine/ComfyUI 连接、任务队列(running/queued 计数与摘要)与当前运行任务。传 projectId+segmentId 时按 Clip 发现子任务与父任务；传 taskId 时查该任务并补父任务。任一子项不可用返回 errors.<项>.code=SERVICE_UNAVAILABLE（带 status/kind），不返回空数据冒充就绪。",
+        description: "轻量状态查询：返回 Backend、执行引擎、ComfyUI 直连、队列和当前任务。ready/readiness 按所选 Clip 或默认模型的执行路径判断；Tela 可按需启动时为 on_demand，不等同已在线。传 projectId+segmentId 查 Clip 的子任务和父任务；传 taskId 直查任务并补父任务。子项请求失败返回结构化 errors。",
         inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string", description: "与 projectId 一起按 Clip 发现任务链" }, taskId: { type: "string", description: "直查任务（与 segmentId 路径二选一）" } }, additionalProperties: false },
     },
     {
         id: "h3_patch_clip_text",
         version: "1.0.0",
         name: "H3 原子补丁改写文本",
-        description: "对单个 Clip 的标量文本字段做精确原子替换：replacements 每项 oldText/newText，要求 oldText 在当前字段中唯一命中（0 命中/多命中整批拒写，code=EDIT_TARGET_MISMATCH）。expectedRevision 可选，传入时与当前画布 revision 不一致拒写（REVISION_CONFLICT）；写入用段字段 CAS + operationId 冻结回执，提交后回读校验。直改熔断：正式制作 Clip（productionClipProjection 命中）默认拒绝，须显式 allowDirectClipEdit:true + reason（>=8 字）才放行，放行回执标 source=direct_clip_edit；草稿 Clip 不受影响。拒绝时 code=DIRECT_CLIP_EDIT_BLOCKED 且 suggestedAction 指向 production_patch_lines。保留旧整段写入签名不变。",
+        description: "对单个 Clip 的标量文本字段做精确原子替换：replacements 每项 oldText/newText，要求 oldText 在当前字段中唯一命中（0 命中/多命中整批拒写，code=EDIT_TARGET_MISMATCH）。expectedRevision 可选，传入时与当前画布 revision 不一致拒写（REVISION_CONFLICT）；写入用段字段 CAS + operationId 冻结回执，提交后回读校验。直改熔断：正式制作 Clip（productionClipProjection 命中）默认拒绝，须显式 allowDirectClipEdit:true + reason（>=8 字）才放行，放行回执标 source=direct_clip_edit；草稿 Clip 不受影响。拒绝时 code=DIRECT_CLIP_EDIT_BLOCKED 且 suggestedAction 指向 production_edit 的 set_director_clip_prompt。保留旧整段写入签名不变。",
         inputJsonSchema: { type: "object", properties: {
             projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 },
             field: { type: "string", enum: ["prompt", "openingState", "endingState", "continuityIn", "continuityOut", "summary", "soundscape", "music"], default: "prompt" },
@@ -344,7 +354,7 @@ const TOOLS: PluginMcpToolWire[] = [
         version: "1.0.0",
         name: "H3 按 Clip 取消任务",
         description: "按 Clip 发现并取消其当前任务：先由段上 runtimeTaskId/parentTaskId 发现子任务与父任务，scope=child（默认）取消子任务、scope=parent 取消父任务（canonical 取消入口 h3_cancel_task/canvas_task_cancel 仍保留）。返回结构化回执（task/parentTask/taskId/parentTaskId/status）；无可取消任务时返回 TASK_NOT_FOUND 并带 expected/actual。先用 h3_get_clip 或 h3_status 确认状态。",
-        inputJsonSchema: { type: "object", properties: { projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 }, scope: { type: "string", enum: ["child", "parent"], default: "child" }, taskId: { type: "string", description: "显式指定要取消的任务（覆盖发现结果）" } }, required: ["projectId", "segmentId"], additionalProperties: false },
+        inputJsonSchema: { type: "object", properties: { projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 }, scope: { type: "string", enum: ["child", "parent"], default: "child" }, taskId: { type: "string", description: "显式指定原任务 ID，必须与当前 Clip 和 scope 匹配" } }, required: ["projectId", "segmentId"], additionalProperties: false },
         annotations: { destructiveHint: true },
     },
     {
@@ -463,6 +473,13 @@ const TOOLS: PluginMcpToolWire[] = [
             storageKey: { type: "string", description: "要选用的造型图 storageKey，必须来自该 character 节点的 characterImages" },
             subjectId: { type: "string", description: "提示词使用的稳定 subjectId，省略时沿用现有绑定" },
         }, required: ["projectId", "nodeId", "segmentId", "characterNodeId", "storageKey"] },
+    },
+    {
+        id: "h3_get_character_looks", annotations: { readOnlyHint: true }, version: "1.0.0", name: "读取角色造型目录",
+        description: "读取 character 节点 characterImages 造型目录：每套造型的 storageKey、名称、role 与主图（characterPrimaryIndex）标记。用 h3_bind_existing_character_groups / h3_set_character_look 绑定造型前先用本工具取得造型 storageKey；要绑的 storageKey 必须出自本目录。",
+        inputJsonSchema: { type: "object", properties: {
+            projectId: { type: "string" }, nodeId: { type: "string", description: "character 节点 id" },
+        }, required: ["projectId", "nodeId"] },
     },
     { id: "canvas_validate_generation", annotations: { readOnlyHint: true }, version: "1.1.0", name: "生成预检", description: "使用与 Backend 实际提交相同的编译器预检语义提示词、参考顺序、模式上限和缺失媒体。调用成功即代表预检已跑完；是否可生成看返回的 ready（true 可生成）与 blockingIssues 列表，不要把 ready:false 当作工具调用失败。", inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string" } }, required: ["projectId", "nodeId", "segmentId"] } },
 ];
@@ -607,6 +624,7 @@ function buildH3ClipSnapshot(segment: H3Segment, compilation: ReturnType<typeof 
         referenceCount: compilation.references.length,
         ...(compilation.labelMapHash ? { labelMapHash: compilation.labelMapHash } : {}),
         characterGroups: groups,
+        subjectMap: compilation.subjectMap,
         issues: compilation.issues,
     };
 }
@@ -625,46 +643,67 @@ function h3NodeHasSegment(node: AgentCanvasNode | undefined, segmentId: string):
     return Boolean(node) && segmentsOf(node as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId));
 }
 
-async function readH3Clip(context: PluginMcpContext, input: Record<string, unknown>, signal?: AbortSignal, compile = true, projectSnapshot?: Record<string, unknown>) {
+async function readH3Clip(context: PluginMcpContext, input: Record<string, unknown>, signal?: AbortSignal, compile = true, projectSnapshot?: Record<string, unknown>, needsDependencies = compile) {
     const projectId = String(input.projectId || "");
     const segmentId = String(input.segmentId || "");
     const readStarted = Date.now();
     const scopedRead = (targetNodeId: string) => context.getCanvasH3Context
-        ? context.getCanvasH3Context(projectId, targetNodeId, segmentId, signal, compile ? undefined : { savedOnly: true })
+        ? context.getCanvasH3Context(projectId, targetNodeId, segmentId, signal, needsDependencies ? undefined : { savedOnly: true })
         : context.getCanvasProject(projectId);
     let nodeId = String(input.nodeId || "");
-    let project: Record<string, unknown> | null = projectSnapshot ?? (nodeId ? await scopedRead(nodeId) : null);
+    let project: Record<string, unknown> | null = projectSnapshot ?? null;
+    if (!project && nodeId) {
+        try { project = await scopedRead(nodeId); }
+        catch (error) {
+            // Only a proven stale node may fall back to locating its segment in
+            // this same project. Do not swallow network/auth/project failures.
+            if (!segmentId || (error as { code?: string })?.code !== "NODE_NOT_FOUND") throw error;
+        }
+    }
     // 反查定位：nodeId 省略、或片段不在所指节点时，按 segmentId（两套身份）搜索画布全部 H3 节点，
     // 定位后定向读取；返回的 nodeId 是片段实际所在节点。错误回执列出当前时间线供纠错。
     if (segmentId && !projectSnapshot && !h3NodeHasSegment((Array.isArray(project?.nodes) ? project.nodes : []).find((value) => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined, segmentId)) {
         const scanSource = project && !context.getCanvasH3Context ? project : await context.getCanvasProject(projectId);
-        const located = (Array.isArray(scanSource.nodes) ? scanSource.nodes : []).find((value) => isH3Node(value as AgentCanvasNode) && segmentsOf(value as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId))) as AgentCanvasNode | undefined;
+        if (!scanSource) throw Object.assign(new Error("画布不存在"), { code: "PROJECT_NOT_FOUND" });
+        const matches = (Array.isArray(scanSource.nodes) ? scanSource.nodes : []).filter((value) => isH3Node(value as AgentCanvasNode) && segmentsOf(value as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId))) as AgentCanvasNode[];
+        if (matches.length > 1) throw Object.assign(new Error("AMBIGUOUS_SEGMENT_ID: 多个 H3 节点含该段，须指定实际节点"), {
+            code: "AMBIGUOUS_SEGMENT_ID", details: { projectId, segmentId, nodeIds: matches.map(node => node.id) },
+        });
+        const located = matches[0];
         if (located) {
             nodeId = String(located.id || "");
             project = context.getCanvasH3Context ? await scopedRead(nodeId) : scanSource;
         }
     }
-    if (!project) throw new Error(`找不到片段:${segmentId}；segmentId 接受画布 Clip ID 或制作段 ID（画布段的 productionClipProjection.targetId，编译时物化）；已按两套身份反查全部 H3 节点均未命中。请先调用 h3_get_node 核对当前时间线；持有制作段 ID 时可用 production_diagnose_clips(projectId) 查制作段与画布 Clip 的映射`);
+    const missing = (message: string) => Object.assign(new Error(`${message}；用 h3_get_node 核对画布片段。若是未准备的正式 Clip，先用 production_get_canvas_context 确认制作对象，再用 production_get(view=numbering) 读取制作段 ID 和 revision，以 production_prepare_targets 准备 segment:<制作段 ID>。`), {
+        code: "H3_CLIP_NOT_FOUND",
+        suggestedAction: { tool: "production_get_canvas_context", input: { projectId } },
+    });
+    if (!project) throw missing(`找不到片段:${segmentId}；已按两套身份反查全部 H3 节点均未命中`);
     const node = (Array.isArray(project.nodes) ? project.nodes : []).find(value => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined;
-    if (!node) throw new Error(`找不到画布节点:${nodeId}`);
+    if (!node) throw missing(`找不到画布节点:${nodeId}`);
     const projectReadMs = Date.now() - readStarted;
-    const segment = segmentsOf(node).find((item) => h3SegmentMatchesId(item, segmentId));
+    const matches = segmentsOf(node).filter((item) => h3SegmentMatchesId(item, segmentId));
+    if (matches.length > 1) throw Object.assign(new Error("AMBIGUOUS_SEGMENT_ID: 当前节点内该标识对应多个片段，请使用唯一物理 Clip ID"), {
+        code: "AMBIGUOUS_SEGMENT_ID", details: { projectId, nodeId, segmentId, clipIds: matches.map(item => item.id) },
+    });
+    const segment = matches[0];
     if (!segment) {
         const ids = segmentsOf(node).flatMap((item) => {
             const clipId = String(item.id || ""), targetId = h3TargetIdOf(item);
             return clipId && targetId && clipId !== targetId ? [clipId, targetId] : [clipId || targetId];
         }).filter(Boolean);
-        throw new Error(`找不到片段:${segmentId}；当前 Clip ID 与制作段 ID：${ids.slice(0, 50).join("、")}${ids.length > 50 ? `（另有 ${ids.length - 50} 个）` : ""}；请先调用 h3_get_node 核对当前时间线`);
+        throw missing(`找不到片段:${segmentId}；当前 Clip ID 与制作段 ID：${ids.slice(0, 50).join("、")}${ids.length > 50 ? `（另有 ${ids.length - 50} 个）` : ""}`);
     }
     const revision = Number(project.revision || 0);
     if (input.ifRevision !== undefined && Number(input.ifRevision) === revision
         && !(Array.isArray(input.include) && input.include.includes("result"))) {
-        return { projectId, nodeId, segmentId, segment, revision, unchanged: true, timings: { projectReadMs }, snapshot: undefined };
+        return { project, projectId, nodeId, segmentId, segment, revision, unchanged: true, timings: { projectReadMs }, snapshot: undefined };
     }
-    if (!compile) return { projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs }, snapshot: undefined };
+    if (!compile) return { project, projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs }, snapshot: undefined };
     const compileStarted = Date.now();
     const compilation = compileReferenceSubmission(project, segment);
-    return { projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs, compileMs: Date.now() - compileStarted }, snapshot: buildH3ClipSnapshot(segment, compilation) };
+    return { project, projectId, nodeId, segmentId, segment, revision, timings: { projectReadMs, compileMs: Date.now() - compileStarted }, snapshot: buildH3ClipSnapshot(segment, compilation) };
 }
 
 function runtimeValuesOf(segment: H3Segment) {
@@ -729,7 +768,8 @@ function unavailableError(cause: unknown, taskId?: string): Record<string, unkno
 
 function summarizeRuntimeTask(task: import("../../runtime/types.js").RuntimeTask) {
     const params = recordOf(task.params), result = recordOf(task.result);
-    const stage = String((task as unknown as Record<string, unknown>).stage || params.stage || result.stage || task.status || "");
+    const stage = String((task as unknown as Record<string, unknown>).stage || params.stage || result.stage
+        || (result.submissionReviewChildTaskId || result.engineSubmissionPending ? "awaiting_submission_reconciliation" : task.status) || "");
     const lastActivityAt = task.updatedAt || String(params.lastActivityAt || "");
     return {
         id: task.id,
@@ -927,7 +967,7 @@ export const pluginMcp: PluginMcpModule = {
     version: H3_PLUGIN_VERSION,
     tools: TOOLS,
     createHandler(context: PluginMcpContext): Record<string, McpToolHandler> {
-        return {
+        const handlers: Record<string, McpToolHandler> = {
             h3_preview_run: async (input) => {
                 if (!context.backend.previewH3Generation) throw new Error('Backend 缺少 H3 执行预检能力');
                 const { view = 'summary', pageSize: rawPageSize, cursor, ...runInput } = input;
@@ -935,13 +975,23 @@ export const pluginMcp: PluginMcpModule = {
                 const preview = await context.backend.previewH3Generation({ ...runInput, mode: 'video', operation: 'h3-run' } as import('../../canvas/generation-contract.js').CanvasGenerationCommand);
                 const clips = Array.isArray(preview.clips) ? preview.clips : [];
                 const diagnostics = Array.isArray(preview.blockedTargets) ? preview.blockedTargets : Array.isArray(preview.diagnostics) ? preview.diagnostics : [];
-                const counts = Object.fromEntries([...new Set(diagnostics.map(item => String((item as Record<string, unknown>).code || 'UNKNOWN')))].map(code => [code, diagnostics.filter(item => String((item as Record<string, unknown>).code || 'UNKNOWN') === code).length]));
-                const selection = JSON.stringify({ projectId: runInput.projectId, nodeId: runInput.nodeId, nodeIds: runInput.nodeIds, segmentId: runInput.segmentId, endSegmentId: runInput.endSegmentId, runFromCurrent: runInput.runFromCurrent, skipCompleted: runInput.skipCompleted, forceRegenerate: runInput.forceRegenerate, params: runInput.params, revision: preview.revision, planHash: preview.planHash, pageSize });
-                if (view !== 'full') return {
-                    ready: preview.ready, projectId: runInput.projectId, revision: preview.revision, planHash: preview.planHash,
-                    targetCount: clips.length, readyTargets: preview.readyTargets, blockedTargetCount: diagnostics.length,
-                    diagnosticCounts: counts, blockedTargets: diagnostics,
+                const diagnosticCounts = Object.fromEntries(new Map(diagnostics.map(({ code }) => [code, 0])));
+                for (const { code } of diagnostics) diagnosticCounts[code]++;
+                const scope = { ...runInput, revision: preview.revision, planHash: preview.planHash, pageSize, view };
+                const selection = createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+                const reusedTargetCount = preview.reusedTargets?.length ?? 0;
+                const targetKey = ({ nodeId, segmentId }: { nodeId: string; segmentId: string }) => JSON.stringify([nodeId, segmentId]);
+                const blockedKeys = new Set(diagnostics.map(targetKey));
+                // Older Backend versions used any-pass `ready`; never forward it as all-pass.
+                const readyKeys = new Set((preview.readyTargets ?? []).map(targetKey).filter(key => !blockedKeys.has(key)));
+                const batch = preview.batch ?? summarizeBatchPreflight(readyKeys.size, blockedKeys.size);
+                const totals = { ready: batch.status === 'ready', batch, targetCount: batch.targetCount,
+                    readyTargetCount: batch.readyCount, blockedTargetCount: batch.blockedCount,
+                    reusedTargetCount, diagnosticCount: diagnostics.length, diagnosticCounts };
+                if (view === 'summary') return { ...totals, projectId: runInput.projectId, revision: preview.revision, planHash: preview.planHash,
                     nextRead: clips.length ? { tool: 'h3_preview_run', input: { ...runInput, view: 'full', pageSize } } : undefined,
+                    diagnosticsRead: diagnostics.length ? { tool: 'h3_preview_run', input: { ...runInput, view: 'diagnostics', pageSize } } : undefined,
+                    reusedRead: reusedTargetCount ? { tool: 'h3_preview_run', input: { ...runInput, view: 'reused', pageSize } } : undefined,
                 };
                 let offset = 0;
                 if (cursor) {
@@ -951,10 +1001,13 @@ export const pluginMcp: PluginMcpModule = {
                     offset = Number(decoded.offset);
                     if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('INVALID_CURSOR');
                 }
-                const page = clips.slice(offset, offset + pageSize), nextOffset = offset + page.length;
-                const nextCursor = nextOffset < clips.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
-                const { clips: _clips, diagnostics: _diagnostics, blockedTargets: _blockedTargets, ...summary } = preview;
-                return { ...summary, targetCount: clips.length, blockedTargets: diagnostics, clips: page, clipOffset: offset, pageSize, nextCursor };
+                const rows = view === 'diagnostics' ? diagnostics : view === 'reused' ? preview.reusedTargets ?? [] : clips;
+                const page = rows.slice(offset, offset + pageSize), nextOffset = offset + page.length;
+                const nextCursor = nextOffset < rows.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
+                return { ...totals, projectId: runInput.projectId, revision: preview.revision, planHash: preview.planHash, view, offset, pageSize, nextCursor,
+                    ...(view === 'diagnostics' ? { blockedTargets: page } : view === 'reused' ? { reusedTargets: page } : {
+                        clipOffset: offset, clips: (page as typeof clips).map(row => ({ ...row, status: readyKeys.has(targetKey(row)) ? 'ready' : 'blocked' })),
+                    }) };
             },
             h3_get_defaults: async () => context.backend.getH3Defaults(),
             h3_set_defaults: async (input) => {
@@ -965,39 +1018,22 @@ export const pluginMcp: PluginMcpModule = {
             h3_reset_defaults: async () => { await context.backend.resetH3Defaults(); return { ok: true, defaults: null }; },
             canvas_list_reference_assets: async (input) => {
                 const projectId = String(input.projectId || "");
-                const project = await context.getCanvasProject(projectId);
-                return { ok: true, projectId, assets: referenceCatalogOf(project) };
+                if (!projectId || !context.backend.get) throw new Error("缺少 projectId 或 Backend 参考资产接口");
+                const result = await context.backend.get(canvasReferenceAssetsPath(projectId));
+                return { ...(result as Record<string, unknown>), projectId };
             },
             canvas_update_reference_asset: async (input) => {
                 const projectId = String(input.projectId || "");
-                const patch = input.asset && typeof input.asset === "object" && !Array.isArray(input.asset) ? { ...(input.asset as Record<string, unknown>) } : {};
-                if (!projectId || !patch.id) throw new Error("projectId 和 asset.id 必填");
-                const project = await context.getCanvasProject(projectId);
-                const existing = referenceCatalogOf(project).find((item) => item.id === String(patch.id || ""));
-                const asset = { ...existing, ...patch } as Record<string, unknown>;
-                asset.label = String(asset.label || asset.name || asset.id);
-                asset.mediaType = inferReferenceMediaType(asset);
-                asset.role = inferReferenceRole(asset);
-                asset.tags = Array.isArray(asset.tags) ? asset.tags.map(String) : [];
-                asset.createdAt = existing?.createdAt || new Date().toISOString();
-                asset.updatedAt = new Date().toISOString();
-                const result = await context.backend.applyCanvasOperations(projectId, [{ type: "upsert_reference_asset", asset }], Number(project.revision || 0));
-                return { ok: true, projectId, asset, revision: result.revision };
+                const patch = input.asset && typeof input.asset === "object" && !Array.isArray(input.asset) ? input.asset as Record<string, unknown> : {};
+                if (!projectId || !patch.id || !context.backend.post) throw new Error("projectId 和 asset.id 必填，并需要 Backend 参考资产接口");
+                return context.backend.post(canvasReferenceAssetsPath(projectId), patch);
             },
             canvas_analyze_reference_asset: async (input) => {
                 const projectId = String(input.projectId || "");
-                const assetId = String(input.assetId || "");
-                const project = await context.getCanvasProject(projectId);
-                const asset = referenceCatalogOf(project).find((item) => item.id === assetId);
-                if (!asset) throw new Error(`参考资产不存在:${assetId}`);
-                const role = inferReferenceRole({ ...asset, role: input.role });
-                const tags = Array.isArray(input.tags) ? input.tags.map(String) : [];
-                const summary = String(input.summary || "");
-                // 摘要写成素材名回显时会直接污染自动生成提示词（分镜图描述里出现文件名），这里直接拒绝写入。
-                if (summary && isReferenceNameEcho(summary, [asset.label, asset.id])) throw new Error(`summary 不能是素材名回显（${asset.label}），请写视觉内容摘要`);
-                const next = { ...asset, role, tags, analysis: { summary, suggestedRole: role, suggestedTags: tags, model: String(input.model || "MCP caller"), updatedAt: new Date().toISOString() }, updatedAt: new Date().toISOString() };
-                const result = await context.backend.applyCanvasOperations(projectId, [{ type: "upsert_reference_asset", asset: next }], Number(project.revision || 0));
-                return { ok: true, projectId, asset: next, revision: result.revision };
+                if (!projectId || !context.backend.post) throw new Error("缺少 projectId 或 Backend 参考资产接口");
+                return context.backend.post(canvasReferenceAnalysisPath(projectId), referenceAnalysisSchema.parse({
+                    assetId: input.assetId, role: input.role, tags: input.tags, summary: input.summary, model: input.model,
+                }));
             },
             h3_set_reference_bindings: async (input) => {
                 const projectId = String(input.projectId || "");
@@ -1281,6 +1317,39 @@ export const pluginMcp: PluginMcpModule = {
                     bindingCount: refreshedCompilation.references.length,
                 };
             },
+            h3_get_character_looks: async (input) => {
+                const projectId = String(input.projectId || "");
+                const nodeId = String(input.nodeId || "");
+                if (!nodeId) throw new Error("nodeId 必填");
+                const { node } = await getProjectNode(context, projectId, nodeId, undefined, undefined, h3ContextDependencies(input, nodeId));
+                if (!node) throw new Error(`找不到节点：${nodeId}`);
+                if (String(node.type || "") !== "character") throw new Error(`节点 ${nodeId} 不是 character 节点；h3_get_character_looks 只读 character 节点的造型目录`);
+                const meta = node.metadata && typeof node.metadata === "object" ? node.metadata as Record<string, unknown> : {};
+                const rawImages = Array.isArray(meta.characterImages) ? meta.characterImages : [];
+                const primaryIndex = Number(meta.characterPrimaryIndex);
+                const looks = rawImages.map((image, index) => {
+                    const rec = image && typeof image === "object" ? image as Record<string, unknown> : {};
+                    const storageKey = typeof rec.storageKey === "string" && rec.storageKey ? rec.storageKey : (typeof rec.url === "string" ? rec.url : "");
+                    return {
+                        index,
+                        storageKey,
+                        name: typeof rec.outfit === "string" && rec.outfit ? rec.outfit : (typeof rec.name === "string" ? rec.name : ""),
+                        role: typeof rec.role === "string" ? rec.role : "character_turnaround",
+                        isPrimary: Number.isFinite(primaryIndex) && index === primaryIndex,
+                        url: typeof rec.url === "string" ? rec.url : undefined,
+                    };
+                }).filter((look) => Boolean(look.storageKey));
+                return {
+                    ok: true,
+                    projectId,
+                    nodeId,
+                    characterName: typeof meta.characterName === "string" && meta.characterName ? meta.characterName : (node.title ? String(node.title) : ""),
+                    characterAssetId: typeof meta.characterAssetId === "string" ? meta.characterAssetId : "",
+                    characterPrimaryIndex: Number.isFinite(primaryIndex) ? primaryIndex : null,
+                    lookCount: looks.length,
+                    looks,
+                };
+            },
             h3_prepare_clip: async (input) => {
                 const projectId = String(input.projectId || "");
                 const nodeId = String(input.nodeId || "");
@@ -1319,7 +1388,9 @@ export const pluginMcp: PluginMcpModule = {
                 }
                 if (Object.hasOwn(preparedPatch, "duration") && (typeof preparedPatch.duration !== "number" || !Number.isFinite(preparedPatch.duration) || preparedPatch.duration <= 0)) throw Object.assign(new Error("patch.duration 必须为正数"), { code: "INVALID_INPUT" });
                 if (Object.hasOwn(preparedPatch, "prompt") && typeof preparedPatch.prompt !== "string") throw Object.assign(new Error("patch.prompt 必须为字符串"), { code: "INVALID_INPUT" });
-                const compilation = compileReferenceSubmission(project, candidate);
+                const writesPrompt = typeof preparedPatch.prompt === "string";
+                const compilation = compileReferenceSubmission(project, candidate, { strictAuthoredReferences: writesPrompt });
+                if (writesPrompt) candidate.prompt = preparedPatch.prompt = authoredPromptForWrite(compilation);
                 assertReferenceCompilation(compilation);
                 if (input.dryRun === true) return { ok: true, applied: false, projectId, nodeId, segmentId, revision: expectedRevision, snapshot: buildH3ClipSnapshot(candidate, compilation, { ...(source?.id ? { sourceSegmentId: String(source.id) } : {}), changedSettings: diffH3Settings(inherited, candidate) }) };
                 const operations: Record<string, unknown>[] = [{
@@ -1424,7 +1495,7 @@ export const pluginMcp: PluginMcpModule = {
                 if (!isH3Node(node)) throw new Error(`节点 ${nodeId} 不是 MiniMax H3 节点`);
                 const segment = segmentsOf(node).find((item) => String(item.id || "") === segmentId);
                 if (!segment) throw new Error(`找不到片段:${segmentId}`);
-                if (recordOf(segment.productionClipProjection).targetId) throw new Error("FORMAL_CLIP_OWNED: 正式 Clip 提示词由编译回写；请在制作台修改对应 Shot/源稿后经 production_edit(ops: replace_director_clip_storyboard) 或 production_compile(scope.targetIds=[segmentId]) 重新编译。本工具只写入草稿 Clip。");
+                if (recordOf(segment.productionClipProjection).targetId) throw new Error("FORMAL_CLIP_OWNED: 正式 Clip 正文请用 production_edit 的 set_director_clip_prompt 更新，可与 Shot 修改同批提交。本工具只写入草稿 Clip。");
                 const promptStarted = Date.now();
                 const merged = mergeStoryboardInput(segment.storyboardInput, input, { existingShotCount: Array.isArray(segment.storyboardShots) ? segment.storyboardShots.length : 0 });
                 const generated = writeStoryboardPrompt(project, segment, {
@@ -1478,6 +1549,8 @@ export const pluginMcp: PluginMcpModule = {
                         projectId,
                         nodeId,
                         segmentId,
+                        clipId: String(segment.id || ""),
+                        targetId: h3TargetIdOf(segment) || null,
                         revision,
                         status: String(segment.status || "idle"),
                         resultStorageKey: resultStorageKey || undefined,
@@ -1499,7 +1572,7 @@ export const pluginMcp: PluginMcpModule = {
                         timings,
                         ...projected,
                         ...(include.has("prompt") && snapshot ? { prompt: snapshot.prompt } : {}),
-                        ...(include.has("references") && snapshot ? { references: snapshot.references, characterGroups: snapshot.characterGroups } : {}),
+                        ...(include.has("references") && snapshot ? { references: snapshot.references, subjectMap: snapshot.subjectMap, characterGroups: snapshot.characterGroups } : {}),
                         ...(include.has("runtime") && !unchanged ? { runtime } : {}),
                         ...(result ? { result } : {}),
                     };
@@ -1575,7 +1648,7 @@ export const pluginMcp: PluginMcpModule = {
             },
             h3_get_clip_references: async (input) => {
                 const { projectId, nodeId, segmentId, revision, timings, snapshot } = await readH3Clip(context, input);
-                return { ok: true, projectId, nodeId, segmentId, revision, references: snapshot!.references, referenceCount: snapshot!.referenceCount, bindings: snapshot!.bindings, bindingCount: snapshot!.bindingCount, enabledCount: snapshot!.enabledCount, ...(snapshot!.labelMapHash ? { labelMapHash: snapshot!.labelMapHash } : {}), characterGroups: snapshot!.characterGroups, issues: snapshot!.issues, timings };
+                return { ok: true, projectId, nodeId, segmentId, revision, references: snapshot!.references, referenceCount: snapshot!.referenceCount, bindings: snapshot!.bindings, bindingCount: snapshot!.bindingCount, enabledCount: snapshot!.enabledCount, ...(snapshot!.labelMapHash ? { labelMapHash: snapshot!.labelMapHash } : {}), characterGroups: snapshot!.characterGroups, subjectMap: snapshot!.subjectMap, issues: snapshot!.issues, timings };
             },
             h3_get_clip_runtime: async (input) => {
                 const { projectId, nodeId, segmentId, segment, revision, timings } = await readH3Clip(context, input, undefined, false);
@@ -1638,14 +1711,7 @@ export const pluginMcp: PluginMcpModule = {
                 if (typeof healthApi.health === "function") {
                     try { backend = await healthApi.health(); }
                     catch (cause) { note("backend", cause); }
-                } else if (context.comfyUi?.status) {
-                    // 无 health 直通口时以 ComfyUI 状态口探活 backend 可达性（同一 Backend HTTP）。
-                    try { await context.comfyUi.status(); }
-                    catch (cause) { note("backend", cause); }
                 }
-                let comfy: Record<string, unknown> | undefined;
-                try { comfy = context.comfyUi?.status ? await context.comfyUi.status() : undefined; }
-                catch (cause) { note("comfyui", cause); }
                 let queue: Record<string, unknown> | undefined;
                 const listApi = context.backend as unknown as { listTasks?: (options?: Record<string, unknown>) => Promise<unknown[]> };
                 if (typeof listApi.listTasks === "function") {
@@ -1659,9 +1725,11 @@ export const pluginMcp: PluginMcpModule = {
                     } catch (cause) { note("queue", cause); }
                 }
                 const clipTask: Record<string, unknown> = {};
+                let scope: { projectId: string; nodeId: string; segmentId: string } | undefined;
                 if (input.projectId && input.segmentId) {
                     try {
-                        const { segment } = await readH3Clip(context, { ...input, segmentId: String(input.segmentId) }, undefined, false);
+                        const { projectId, nodeId, segment } = await readH3Clip(context, { ...input, segmentId: String(input.segmentId) }, undefined, false);
+                        scope = { projectId, nodeId, segmentId: String(segment.id) };
                         Object.assign(clipTask, await discoverClipTasks(context, segment));
                     } catch (cause) { note("clipTask", cause); }
                 } else if (input.taskId) {
@@ -1675,12 +1743,20 @@ export const pluginMcp: PluginMcpModule = {
                         clipTask.children = [clipTask.task];
                     } catch (cause) { note("task", cause); }
                 }
-                const ready = !("backend" in errors) && Boolean(backend?.ok !== false);
+                let comfy: Record<string, unknown> | undefined;
+                try { comfy = await context.comfyUi?.status?.(errors.clipTask && !scope ? undefined : { h3: true, scope }); }
+                catch (cause) { note("comfyui", cause); }
+                const backendReady = !("backend" in errors) && (backend ? backend.ok === true : comfy?.ok === true);
+                const readiness = comfy?.h3;
+                const ready = backendReady && comfy?.engineConnected === true && !(errors.clipTask && !scope)
+                    && (readiness === undefined ? comfy.connected === true : recordOf(readiness).ready === true);
                 return {
                     ok: true,
                     ready,
+                    ...(readiness !== undefined ? { readiness } : {}),
                     backend: backend ? { ok: Boolean(backend.ok), protocolVersion: backend.protocolVersion, node: backend.node, pid: backend.pid, url: (context.backend as { backendUrl?: string }).backendUrl } : { url: (context.backend as { backendUrl?: string }).backendUrl },
-                    engine: comfy ? { connected: Boolean((comfy as Record<string, unknown>).connected), url: String((comfy as Record<string, unknown>).url || ""), engine: (comfy as Record<string, unknown>).engine ?? null } : undefined,
+                    engine: comfy ? { connected: comfy.engineConnected === true, url: String(comfy.engine || ""), engine: comfy.engine ?? null } : undefined,
+                    executor: comfy ? { connected: comfy.connected === true, url: String(comfy.url || ""), checkedAt: comfy.checkedAt, failedStage: comfy.failedStage, httpStatus: comfy.httpStatus } : undefined,
                     comfyui: comfy,
                     queue,
                     currentTask: clipTask.task,
@@ -1698,7 +1774,7 @@ export const pluginMcp: PluginMcpModule = {
                 if (!["prompt", "openingState", "endingState", "continuityIn", "continuityOut", "summary", "soundscape", "music"].includes(field)) throw Object.assign(new Error(`field 只支持标量文本字段，当前:${field}`), { code: "INVALID_INPUT" });
                 const replacements = Array.isArray(input.replacements) ? input.replacements : [];
                 if (!replacements.length) throw Object.assign(new Error("replacements 必须为非空数组"), { code: "INVALID_INPUT" });
-                const read = await readH3Clip(context, input, request?.signal, false);
+                const read = await readH3Clip(context, input, request?.signal, false, undefined, field === "prompt");
                 const segment = read.segment, revision = read.revision;
                 const nodeId = String(read.nodeId || input.nodeId || "");
                 if (input.expectedRevision !== undefined && (!Number.isInteger(Number(input.expectedRevision)) || Number(input.expectedRevision) !== revision)) {
@@ -1735,15 +1811,19 @@ export const pluginMcp: PluginMcpModule = {
                 // 直改熔断（正式制作 Clip）：经 targetClipMappings/productionClipProjection 反查确认属正式制作后，
                 // 默认拒绝直改；显式 allowDirectClipEdit:true + reason（>=8 字）才放行。草稿 Clip 不受影响。
                 if (formal && !(input.allowDirectClipEdit === true && typeof input.reason === "string" && input.reason.trim().length >= 8)) {
-                    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，须经 production_patch_lines 改源稿后重新编译）"), {
+                    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 的完整正文请通过 production_edit 的 set_director_clip_prompt 写入，保留源稿对白"), {
                         code: "DIRECT_CLIP_EDIT_BLOCKED",
-                        suggestedAction: { tool: "production_patch_lines", message: "改源稿 dialogues/utterances 后 production_compile → production_apply_compilation；确需直改正式 Clip 时传 allowDirectClipEdit:true + reason（>=8 字）" },
+                        suggestedAction: { tool: "production_edit", message: "用 set_director_clip_prompt 更新完整正文；覆盖已有内容须显式 allowDirectClipEdit:true + reason（>=8 字）。只有确需改变台词时才先修改源稿对白。" },
                         details: { projectId, nodeId, segmentId, field, targetId: String(recordOf(segment.productionClipProjection).targetId || "") },
                     });
                 }
                 if (formal) {
                     // 正式 Clip 正文只能经授权回写：以 readH3Clip 读到的 revision 做 CAS 基线，Backend 侧再校验归属。
                     patch.promptCustom = true;
+                }
+                if (field === "prompt") {
+                    nextText = authoredPromptForWrite(compileReferenceSubmission(read.project, { ...segment, prompt: nextText }, { strictAuthoredReferences: true }), { projectId, nodeId, segmentId });
+                    patch.prompt = nextText;
                 }
                 const operations = [{ type: "update_h3_segment", nodeId, segmentId, patch, expectedFields: { [field]: String(segment[field]) } }];
                 const result = await context.backend.applyCanvasOperations(projectId, operations, revision, operationId, true, identity, request?.signal);
@@ -1770,19 +1850,21 @@ export const pluginMcp: PluginMcpModule = {
                 const discovered = await discoverClipTasks(context, segment);
                 const child = recordOf(discovered.task);
                 const parent = recordOf(discovered.parentTask);
-                const taskId = String(input.taskId || child.id || segment.runtimeTaskId || "");
-                const parentTaskId = String(child.parentTaskId || parent.id || segment.parentTaskId || "");
+                const childTaskId = String(segment.runtimeTaskId || "");
+                const parentTaskId = String(segment.parentTaskId || child.parentTaskId || parent.id || (child.kind === "canvas-h3-run" ? child.id : ""));
                 const scope = input.scope === "parent" ? "parent" : "child";
-                const targetId = scope === "parent" ? (parentTaskId || taskId) : taskId;
-                if (!targetId) {
-                    throw Object.assign(new Error("该 Clip 当前没有可取消的任务"), {
+                const targetId = scope === "parent" ? parentTaskId : childTaskId;
+                if (input.taskId && String(input.taskId) !== targetId)
+                    throw Object.assign(new Error("Clip 的任务绑定已变化，未停止其他任务"), { code: "TASK_BINDING_CHANGED" });
+                if (!targetId || scope === "child" && targetId === parentTaskId) {
+                    throw Object.assign(new Error("该 Clip 当前没有可取消的子任务；整批停止请明确传 scope=parent"), {
                         code: "TASK_NOT_FOUND",
                         details: { projectId, nodeId, segmentId, runtimeTaskId: String(segment.runtimeTaskId || ""), parentTaskId, expected: { taskId: null, storageKey: String(segment.resultStorageKey || "") }, actual: { taskId: String(input.taskId || ""), storageKey: "" } },
                     });
                 }
                 let cancelled: ReturnType<typeof summarizeRuntimeTask>;
                 try {
-                    cancelled = summarizeRuntimeTask(await context.backend.cancelTask(targetId));
+                    cancelled = summarizeRuntimeTask(await context.backend.cancelTask(targetId, { projectId, nodeId, segmentId, childTaskId, scope }));
                 } catch (cause) {
                     const source = cause && typeof cause === "object" ? cause as Record<string, unknown> : {};
                     throw Object.assign(cause instanceof Error ? cause : new Error(String(cause)), {
@@ -1931,6 +2013,49 @@ export const pluginMcp: PluginMcpModule = {
                 if (committed.command?.status === "committed") return { ...recordOf(committed.command.receipt), projectId, revision: committed.command.committedRevision, replayed: result.duplicated === true, ...(continuationBoundary ? { continuationBoundary } : {}) };
                 return { ...receiptPreview, ok: true, committed: true, operationId, replayed: result.duplicated === true, projectId, revision: result.revision, segmentIds: entries.map(entry => String(entry.segmentId)), ...(continuationBoundary ? { continuationBoundary } : {}) };
             },
+            h3_set_video_model: async (input, _context, request) => {
+                const projectId = String(input.projectId || "");
+                const nodeId = String(input.nodeId || "");
+                if (!projectId || !nodeId) throw new Error("projectId 和 nodeId 必填");
+                if (!context.backend.get) throw new Error("当前 Backend 未提供读取 ai.config 的入口");
+                const configResponse = await context.backend.get("/settings/ai-config", request?.signal) as { config?: unknown } | undefined;
+                const { node } = await getProjectNode(context, projectId, nodeId, undefined, request?.signal);
+                const built = buildH3SetVideoModelUpdates(segmentsOf(node), configResponse?.config, input);
+                return handlers.h3_update_clips({
+                    projectId, nodeId,
+                    operationId: input.operationId, expectedRevision: input.expectedRevision, dryRun: input.dryRun,
+                    updates: built.updates,
+                }, context, request);
+            },
+            h3_episode_prerun: async (input, _context, request) => {
+                const episodeId = String(input.episodeId || "").trim();
+                if (!episodeId) throw new Error("episodeId 必填");
+                const includeAll = input.includeAll === true;
+                const path = `/drama/episodes/${encodeURIComponent(episodeId)}/prerun${includeAll ? "?includeAll=1" : ""}`;
+                const hasBody = input.model !== undefined || input.targets !== undefined || input.execution !== undefined;
+                if (!hasBody) {
+                    if (!context.backend.get) throw new Error("当前 Backend 未提供 prerun 只读入口");
+                    return context.backend.get(path, request?.signal);
+                }
+                if (!context.backend.post) throw new Error("当前 Backend 未提供 prerun 提交入口");
+                if (input.execution !== undefined && input.targets === undefined) throw new Error("传入 execution 时必须同时提供 targets");
+                return context.backend.post(path, {
+                    ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
+                    ...(includeAll ? { includeAll: true } : {}),
+                    ...(input.targets !== undefined ? { targets: input.targets } : {}),
+                    ...(input.execution !== undefined ? { execution: input.execution } : {}),
+                }, request?.signal);
+            },
+            canvas_register_engine_model: async (input, _context, request) => {
+                const name = typeof input.name === "string" ? input.name.trim() : "";
+                if (!name) throw new Error("name 必填");
+                if (!context.backend.post) throw new Error("当前 Backend 未提供 ai.config 登记入口");
+                const body: Record<string, unknown> = { name };
+                for (const key of ["channelId", "engineModel", "capability", "videoResolutions", "videoRatios", "maxAudios", "generateAudio"]) {
+                    if (input[key] !== undefined) body[key] = input[key];
+                }
+                return context.backend.post("/settings/engine-models", body, request?.signal);
+            },
             h3_move_clip: async (input) => {
                 const projectId = String(input.projectId || "");
                 const nodeId = String(input.nodeId || "");
@@ -2007,5 +2132,6 @@ export const pluginMcp: PluginMcpModule = {
                 return { ...summarizeRuntimeTask(latest), wait: buildH3RunAllWait(latest, latestEvents, pendingReason) };
             },
         };
+        return handlers;
     },
 };

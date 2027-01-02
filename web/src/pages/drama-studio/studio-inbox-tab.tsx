@@ -1,11 +1,13 @@
 import { App } from "antd";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
+import { useTranslation } from "react-i18next";
+import type { ScriptReviewTarget } from "./studio-script-review";
 import {
     CircleAlert, CheckCheck, Eye, Play, Sparkles, TriangleAlert, Inbox, RotateCcw, Settings, Unlock,
     UserRound, Film,
 } from "lucide-react";
 import type { StudioInboxItem, StudioEpisode } from "./use-studio-data";
-import { groupInboxFailures, inboxBulkRetryableCount, type InboxGroup } from "./studio-inbox-failures";
+import { groupInboxFailures, inboxBulkRetryableCount, inboxSectionOf, type InboxGroup, type InboxSection } from "./studio-inbox-failures";
 
 /**
  * 影策「待处理」页原生复刻（对照 project studio/inbox）。
@@ -30,13 +32,16 @@ import { groupInboxFailures, inboxBulkRetryableCount, type InboxGroup } from "./
  */
 
 import { studioRetryCandidates } from "./studio-inbox-retry";
+import { TextModelQuickSwap } from "./text-model-quick-swap";
 
 type Group = InboxGroup;
 type GroupKind = Group["kind"];
 
 
-export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJob, onInspectTask, unlistedRetryJobs = 0, onReleaseMedia, onOpenAssets, onOpenSegment, bulkRetryableCount }: {
+export function StudioInboxTab({ inbox, scriptReviews = [], onScriptReview, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJob, onInspectTask, unlistedRetryJobs = 0, onReleaseMedia, onOpenAssets, onOpenSegment, bulkRetryableCount, onOpenChanged, onOpenFinal, folderMode = false }: {
     inbox: StudioInboxItem[];
+    scriptReviews?: readonly ScriptReviewTarget[];
+    onScriptReview?: (episodeId: string) => void;
     episodes: StudioEpisode[];
     busy: boolean;
     /** 只等待与待处理项有关的首读；已有事项照常显示。 */
@@ -60,20 +65,22 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
     /** 历史失败仅定位，下一步由段卡现有入口处理。 */
     onOpenSegment?: (item: StudioInboxItem) => void;
     bulkRetryableCount?: number;
+    onOpenChanged?: (episodeId:string) => void;
+    onOpenFinal?: (episodeId:string) => void;
+    folderMode?: boolean;
 }) {
     const { modal } = App.useApp();
-    // 「全部开始生成」确认弹窗（对齐影策 detail.tsx:320「为 N 集开始生成视频？/全部开始/再看看」）
-    const confirmStartVideo = (count: number) => {
-        modal.confirm({
-            title: `为 ${count} 集开始生成视频？`,
-            content: "将启动全自动流水线，按剧本顺序逐段生成视频并合成成片。",
-            okText: "全部开始",
-            cancelText: "再看看",
-            onOk: onStartVideo,
-        });
-    };
+    const { t } = useTranslation();
+    const [section, setSection] = useState<"all" | InboxSection>("all");
+    const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+    const byEpisode = useMemo(() => new Map(episodes.map(ep => [ep.id, ep])), [episodes]);
+    const reviewEpisodeIds = useMemo(() => new Set(scriptReviews.map(review => review.episodeId)), [scriptReviews]);
     const groups = useMemo<Group[]>(() => {
-        const out: Group[] = [];
+        const out: Group[] = scriptReviews.map(review => ({
+            key: `script-review:${review.jobId}`, kind: "review", severity: "info",
+            title: t("studioScriptReview.inboxTitle", { no: episodes.find(ep => ep.id === review.episodeId)?.no ?? "?" }),
+            detail: t("studioScriptReview.inboxDetail"), items: [], episodeId: review.episodeId,
+        }));
         // 影策 panels.tsx:624 paused 分组：制作停派发时进「待处理」，给「去设置」而不是继续按钮。
         if (paused) {
             out.push({
@@ -85,29 +92,49 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
         }
         // 1) 剧本与分镜已就绪（stage=shots）：有分镜、无视频提示词、未发布成片 → 去画布开始生成画面
         // 归档集一律不提示：用户已认定这集做完，不再要求审阅（与状态派生、待处理过滤同一口径）。
-        const readyEps = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0);
+        const readyEps = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0);
         if (readyEps.length) {
             out.push({
                 key: "media_ready", kind: "review" as GroupKind, severity: "info",
                 title: `${readyEps.length} 集剧本与分镜已就绪`,
-                detail: "确认剧情、分镜与角色设定后再生成画面；可逐集生成，也可一次全部开始（在画布中操作）。",
+                detail: "核对分镜及素材后选择本次允许生成的分集。",
                 items: [], episodeId: readyEps[0].id,
             });
         }
         // 2) 视频提示词待审阅：segments 已生成但还没发布成片 → 去审阅各段提示词与参考图
-        const reviewEps = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0);
+        const reviewEps = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0 && (!folderMode || (ep.videoReady??0)<ep.segmentCount));
         if (reviewEps.length) {
-            out.push({
-                key: "review", kind: "review", severity: "info",
-                title: reviewEps.length > 1 ? `${reviewEps.length} 集视频提示词待审阅` : `第 ${reviewEps[0].no} 集视频提示词待审阅`,
-                detail: "核对各段视频提示词与参考图后继续生成视频。",
-                items: [], episodeId: reviewEps[0].id,
+            for (const ep of reviewEps) out.push({
+                key: `review:${ep.id}`, kind: "review" as GroupKind, severity: "info",
+                title: ep.promptReady !== undefined && ep.promptReady < ep.segmentCount
+                    ? `第 ${ep.no} 集 · 提示词 ${ep.promptReady}/${ep.segmentCount}`
+                    : `第 ${ep.no} 集视频提示词待审阅`,
+                detail: "核对本集提示词与参考图，是否开始生成由你决定。",
+                items: [], episodeId: ep.id,
             });
         }
         // 3) 失败：对齐影策 groupInbox，按「kind + 具体原因」拆卡（纯函数在 studio-inbox-failures.ts）
         out.push(...groupInboxFailures(inbox));
+        for (const ep of episodes) {
+            if (ep.archived) continue;
+            if (ep.inputOutdatedCount) out.push({
+                key: `changed:${ep.id}`, kind: "review", severity: "warning", episodeId: ep.id, items: [],
+                title: t("studioInbox.changedTitle", { no: ep.no, count: ep.inputOutdatedCount }),
+                detail: t("studioInbox.changedDetail"),
+            });
+            if (ep.episodeFinalStorageKey && ep.finalStale) out.push({
+                key: `quality:composition:${ep.id}`, kind: "review", severity: "warning", episodeId: ep.id, items: [],
+                title: t("studioInbox.composeTitle", { no: ep.no }),
+                detail: t("studioInbox.composeDetail"),
+            });
+            if (ep.videoReview) out.push({
+                key: `quality:selection:${ep.id}`, kind: "review", severity: "info", episodeId: ep.id, items: [],
+                title: t("studioInbox.selectionTitle", { no: ep.no, count: ep.videoReview }),
+                detail: t("studioInbox.selectionDetail"),
+            });
+        }
         return out;
-    }, [inbox, episodes, paused, pauseReason]);
+    }, [inbox, episodes, paused, pauseReason, scriptReviews, reviewEpisodeIds, t, folderMode]);
 
     const failCount = unlistedRetryJobs + inbox.filter((i) => ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
     // 可重试口径与按钮入参同一集合：仅真作业行（job_failed 或带 jobId 且非 logOnly）；
@@ -116,10 +143,11 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
     const logOnlyCount = inbox.filter((i) => Boolean(i.logOnly) && ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
     // 影策 panels.tsx:699：列出上限 8，总失败多于已列出时提示「将重试全部失败项，不只是下列已列出的」。
     // 同口径取失败组（episode_error/cast_failed/segment_failed）的 items，不用 inbox.kind 计数，避免两处打架。
-    const listedRetryableCount = groups.reduce((n, g) => n + inboxBulkRetryableCount(g.items.slice(0, 8)), 0);
+    const listedRetryableCount = inboxBulkRetryableCount(groups.flatMap(g=>expanded.has(g.key)?g.items:g.items.slice(0,8)));
     // 对齐影策统计头「M 集待审阅」：仅计视频提示词待审阅（已就绪待开始生成的单列一类）
-    const reviewCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
-    const readyEpisodeCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
+    const reviewCount = episodes.filter((ep) => !reviewEpisodeIds.has(ep.id) && !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0 && (!folderMode || (ep.videoReady??0)<ep.segmentCount)).length;
+    const sections: InboxSection[] = ["decision", "generation", "review"];
+    const sectionGroups = sections.map(kind => ({ kind, groups: groups.filter(group => inboxSectionOf(group) === kind) }));
 
     const isRefreshing = busy || loading;
     const statsPending = loading || unavailable;
@@ -176,6 +204,16 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
         return <Eye className="size-4" />;
     };
     const actionFor = (g: Group) => {
+        if (g.key.startsWith("script-review:")) return { label: t("studioScriptReview.inspect"), fn: () => g.episodeId && onScriptReview?.(g.episodeId) };
+        if (g.key.startsWith("changed:")) return { label: t(onOpenChanged ? "studioInbox.openChanged" : "studioInbox.openShots"), fn: () => g.episodeId && (onOpenChanged || onReview)(g.episodeId) };
+        if (g.key.startsWith("quality:")) return { label: t("studioInbox.openReview"), fn: () => g.episodeId && (onOpenFinal || onReview)(g.episodeId) };
+        const single = g.items.length === 1 ? g.items[0] : undefined;
+        if (single?.episodeId && onOpenAssets && /CHARACTER_SHARED_SOURCE_AMBIGUOUS|SHARED_SOURCE_CONFLICT|SHARED_SOURCE_AMBIGUOUS/.test(single.detail)) {
+            return { label: t("studioSource.openAssets"), fn: () => onOpenAssets(single.episodeId) };
+        }
+        if (single?.observationOnly && single.runtimeTaskId && onInspectTask) {
+            return { label: "检查原任务", fn: () => onInspectTask(single), primaryTaskId: single.id };
+        }
         if (g.kind === "episode_error") {
             // 已删除分集的作业没有可跳转的存活集：展示本组全部受影响 ID，而不是跳到空白页。
             if (g.reason?.includes("分集不存在")) return {
@@ -197,13 +235,14 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
             };
             return {
                 label: "查看原因",
-                fn: () => g.episodeId
-                    ? onOpenEpisode(g.episodeId)
+                fn: () => single?.episodeId
+                    ? onOpenEpisode(single.episodeId)
                     : modal.info({ title: g.title, content: g.reason || g.detail, width: 560 }),
             };
         }
         // 参考图失败：跳项目资产页（真实导航，带出错集），与影策 cast_failed「查看/改外观」对齐。
-        if (g.kind === "cast_failed") return { label: "去资产页", fn: () => onOpenAssets?.(g.episodeId) };
+        if (g.kind === "cast_failed" && single && onOpenAssets) return { label: "去资产页", fn: () => onOpenAssets(single.episodeId) };
+        if (g.kind === "cast_failed") return { label: "查看原因", fn: () => modal.info({ title: g.title, content: g.reason || g.detail }) };
         // 段视频失败：跳到对应集的对应段（真实定位），与影策 segment_failed「查看」对齐。
         if (g.kind === "segment_failed") {
             if (g.items.length !== 1 || !g.items[0]?.segmentId || !g.items[0].episodeId || !onOpenSegment) return {
@@ -213,22 +252,31 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
             return { label: item.segmentStep === "prompt" ? "去本段撰写提示词" : "查看本段视频与任务", fn: () => onOpenSegment(item) };
         }
         if (g.kind === "stage_gap") return { label: "去设置", fn: onOpenSettings };
-        // 「全部开始生成」：对齐影策 media_ready → 确认弹窗 → 真实启动全自动流水线（不再只跳画布的死按钮）
-        if (g.key === "media_ready") return { label: "全部开始生成", fn: () => confirmStartVideo(readyEpisodeCount) };
+        // Scope confirmation lives in the existing production controller, not this Inbox card.
+        if (g.key === "media_ready") return { label: t("studioInbox.chooseGeneration"), fn: onStartVideo };
         // 「去审阅」：接 openEpisodeWorkspace(id,"shots")（分镜/提示词审阅台）
         return { label: "去审阅", fn: () => g.episodeId && onReview(g.episodeId) };
     };
     const openChip = (it: StudioInboxItem) => {
-        if (it.kind === "cast_failed") { onOpenAssets?.(it.episodeId); return; }
+        if (it.episodeId && onOpenAssets && /CHARACTER_SHARED_SOURCE_AMBIGUOUS|SHARED_SOURCE_CONFLICT|SHARED_SOURCE_AMBIGUOUS/.test(it.detail)) { onOpenAssets(it.episodeId); return; }
+        if (it.kind === "cast_failed" && onOpenAssets) { onOpenAssets(it.episodeId); return; }
         if (it.kind === "segment_failed" && it.episodeId && it.segmentId && onOpenSegment) { onOpenSegment(it); return; }
         if (it.episodeId) onOpenEpisode(it.episodeId);
         else modal.info({ title: it.title, content: it.detail || "暂无更多原因", width: 560 });
     };
-    const chipLabel = (it: StudioInboxItem) => {
+    const itemTitle = (it: StudioInboxItem, index?: number) => {
+        const ep = it.episodeId ? byEpisode.get(it.episodeId) : undefined;
+        const prefix = it.episodeNo ? `第${it.episodeNo}集` : ep ? `第${ep.no}集` : "剧目";
+        const number = ep?.segmentNumbers?.[it.currentSegmentId || it.segmentId || ""];
+        if (it.folderState) return it.title;
+        if (it.kind === "segment_failed") return `${prefix} · ${number ? `第${number}段` : "段落" + (index === undefined ? "" : "记录 " + (index + 1))}${it.segmentStep === "prompt" ? "提示词撰写失败" : it.observationOnly ? "视频任务待核对" : "视频生成失败"}`;
+        if (it.kind === "cast_failed") return `${prefix} · 参考图生成失败${index === undefined ? "" : "（" + (index + 1) + "）"}`;
+        return it.title;
+    };
+    const chipLabel = (it: StudioInboxItem, index: number) => {
         // 日志派生项无段归属时用节点/日志身份区分（5 个同名「第4集」挤成一排不可定位）：
         // 有 segmentId 显示段 id；无段归属显示 nodeId（预设下线 5 条各有独立节点名）。
-        if (it.kind === "segment_failed") return `第${it.episodeNo ?? "?"}集 · 段${it.segmentId || ""}`;
-        if (it.kind === "cast_failed") return `第${it.episodeNo ?? "?"}集 · 参考图${it.nodeId ? ` ${it.nodeId}` : ""}`;
+        if (it.kind === "segment_failed" || it.kind === "cast_failed") return itemTitle(it, index);
         if (it.logOnly) return it.nodeId ? `第${it.episodeNo ?? "?"}集 · ${it.nodeId}` : `第${it.episodeNo ?? "?"}集 · 日志 ${it.logId ? String(it.logId).slice(0, 8) : ""}`;
         // 已删除的分集没有 episodeNo，用错误串里的分集 ID 末段区分，避免 6 个一样的 chip。
         const goneId = it.detail.match(/episode-[A-Za-z0-9_-]+/)?.[0];
@@ -246,9 +294,10 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                     ) : null}
                     {!statsPending && failCount ? (
                         <span className="inline-flex h-6 items-center gap-1 rounded-full border border-transparent bg-destructive/10 px-2 text-xs text-destructive">
-                            <CircleAlert className="size-3.5" /> {retryableCount} 项失败可重试{logOnlyCount ? ` · ${logOnlyCount} 项历史日志不可重试` : ""}
+                            <CircleAlert className="size-3.5" /> {folderMode ? `${failCount} 项生产异常待处理` : <>{retryableCount} 项失败可重试{logOnlyCount ? ` · ${logOnlyCount} 项历史日志不可重试` : ""}</>}
                         </span>
                     ) : null}
+                    {scriptReviews.length ? <span className="inline-flex h-6 items-center gap-1 rounded-full bg-amber-500/10 px-2 text-xs text-foreground"><Eye className="size-3.5" />{t("studioScriptReview.inboxCount", { count: reviewEpisodeIds.size })}</span> : null}
                     {!statsPending && reviewCount ? (
                         <span className="inline-flex h-6 items-center gap-1 rounded-full border border-transparent bg-accent px-2 text-xs text-primary">
                             {/* 影策 panels.tsx:694 审阅用 CheckCheck（不是 Clock3）。 */}
@@ -276,24 +325,34 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                         <Unlock className="size-3" /> 放行媒体
                     </button>
                 ) : null}
-                <button type="button" disabled={isRefreshing || retryableCount === 0} onClick={onRetryAll}
+                {!folderMode&&<button type="button" disabled={isRefreshing || retryableCount === 0} onClick={onRetryAll}
                     title={retryableCount ? "重试后端可重排的失败作业" : "没有可批量重试的作业"}
                     className={`flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50 ${onReleaseMedia ? "" : "ml-auto"}`}>
                     <RotateCcw className="size-3" /> {unlistedRetryJobs > 0 ? "重试已确认项" : "全部重试"}
-                </button>
+                </button>}
             </div>
 
+            <div className="flex shrink-0 flex-wrap gap-2 border-b border-border px-5 py-2" data-studio-inbox-sections>
+                {(["all", ...sections] as const).map(kind => (
+                    <button key={kind} type="button" aria-pressed={section===kind}
+                        onClick={()=>setSection(kind)}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium ${section===kind?"bg-foreground text-background":"text-muted-foreground hover:bg-muted"}`}>
+                        {t("studioInbox.section."+kind)} · {kind==="all" ? groups.length : sectionGroups.find(g=>g.kind===kind)?.groups.length ?? 0}
+                    </button>
+                ))}
+            </div>
             <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-7" aria-busy={isRefreshing || undefined}>
-                {/* 瀑布流：卡片高度天然不一（有的带错误日志、有的只有一行），
-                    网格会把整行拉到最高项的高度，短卡片下方留大片空白。改用多列布局，各卡片按内容高度紧排。 */}
-                <div style={{ columnWidth: 460, columnGap: 16 }}>
-                {groups.map((g) => {
+                {sectionGroups.filter(row=>section==="all"||section===row.kind).map(row => (
+                <section key={row.kind} className="mx-auto mb-5 max-w-6xl" data-studio-inbox-section={row.kind}>
+                <h3 className="mb-2 text-sm font-semibold">{t("studioInbox.section."+row.kind)} <span className="ml-1 text-xs font-normal text-muted-foreground">{row.groups.length}</span></h3>
+                {!row.groups.length&&<p className="rounded-md bg-muted/30 p-3 text-xs text-muted-foreground">{statsPending ? t("studioInbox.pending") : t("studioInbox.none")}</p>}
+                {row.groups.map((g) => {
                     const action = actionFor(g);
-                    const visibleItems = g.items.slice(0, 8);
+                    const visibleItems = expanded.has(g.key) ? g.items : g.items.slice(0, 8);
                     const recoveryItems = visibleItems.filter(item => studioRetryCandidates([item], true).size > 0
                         || item.runtimeTaskId && onInspectTask);
                     return (
-                        <article key={g.key} data-studio-group={g.key} className={`mb-4 break-inside-avoid rounded-xl border bg-card p-4 ${
+                        <article key={g.key} data-studio-group={g.key} className={`mb-2 rounded-xl border bg-card p-4 ${
                             g.severity === "error" ? "border-destructive/30"
                                 : g.severity === "warning" ? "border-amber-400/60 dark:border-amber-500/30"
                                     : "border-border"
@@ -304,37 +363,51 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                                 }`}>{iconFor(g)}</span>
                                 <div className="min-w-0 flex-1">
                                     <div className="flex flex-wrap items-center gap-2 text-sm font-semibold leading-5">
-                                        {g.title}
+                                        {g.items.length === 1 ? itemTitle(g.items[0]) : g.title}
                                         {g.items.some((i) => i.retryExhausted && !i.retryBlocked) ? (
                                             <span data-studio-retry-exhausted className="rounded border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 text-[10px] font-medium text-destructive">已达上限 · 可手动重试</span>
                                         ) : null}
                                     </div>
                                     <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{g.detail}</div>
-                                    {g.reason ? <div className="mt-2 rounded-md border border-border/60 bg-background/50 p-2 text-[11px] leading-relaxed text-muted-foreground" title={g.reason}>
-                                        <span className="align-middle">{g.reason}</span>
+                                    {g.reason ? <div className="mt-2">
+                                        <p className="line-clamp-1 break-all text-[11px] text-muted-foreground" title={g.reason}>{g.reason}</p>
+                                        <details className="mt-1 text-[11px] text-muted-foreground">
+                                            <summary className="cursor-pointer">{t("studioInbox.details")}</summary>
+                                            <ul className="mt-1 space-y-1 break-all">
+                                                {g.items.map(item=><li key={item.id}>{item.title} · {item.detail}</li>)}
+                                            </ul>
+                                        </details>
                                     </div> : null}
+                                    {/* 文字模型缺失（渠道弃用等）就地给换模型入口，省一次去设置页的往返 */}
+                                    <TextModelQuickSwap text={g.reason || g.detail} />
                                     {g.items.length > 1 ? (
                                         <div className="mt-2 flex flex-wrap gap-1.5">
-                                            {g.items.slice(0, 8).map((it) => (
+                                            {visibleItems.map((it, index) => (
                                                 <button key={it.id} type="button" onClick={() => openChip(it)}
                                                     className="rounded border border-border bg-background/60 px-2 py-0.5 text-[10px] text-muted-foreground hover:text-foreground">
-                                                    {chipLabel(it)}
+                                                    {chipLabel(it, index)}
                                                 </button>
                                             ))}
-                                            {g.items.length > 8 ? <span className="text-[10px] text-muted-foreground">另有 {g.items.length - 8} 项</span> : null}
+                                            {g.items.length > 8 ? <button type="button" aria-expanded={expanded.has(g.key)}
+                                                onClick={()=>setExpanded(previous=>{const next=new Set(previous);if(next.has(g.key))next.delete(g.key);else next.add(g.key);return next;})}
+                                                className="rounded border border-border px-2 py-0.5 text-[10px] font-medium hover:bg-muted">{expanded.has(g.key) ? t("studioInbox.collapseItems") : t("studioInbox.moreItems",{count:g.items.length-8})}</button> : null}
                                         </div>
                                     ) : null}
                                 </div>
-                                <div className="flex shrink-0 flex-col items-end gap-1.5">
-                                    <button type="button" disabled={busy} onClick={action.fn}
-                                        className="h-8 rounded-md bg-foreground px-3 text-[11px] font-medium text-background transition hover:opacity-90 disabled:opacity-50">
+                                <div className="flex shrink-0 flex-col items-end gap-1.5 max-w-[44%]">
+                                    <button type="button" disabled={busy || (statsPending && g.key === "media_ready")} onClick={action.fn}
+                                        className="min-h-8 rounded-md bg-foreground px-3 text-[11px] font-medium text-background transition hover:opacity-90 disabled:opacity-50">
                                         {g.kind === "review" ? <Play className="mr-1 inline size-3" /> : null}{action.label}
                                     </button>
+                                    {"primaryTaskId" in action && g.items.length === 1 && g.items[0].kind === "segment_failed" && onOpenSegment && g.items[0].episodeId && g.items[0].segmentId ?
+                                        <button type="button" disabled={busy} className="h-7 rounded-md border border-border px-2 text-[11px] text-muted-foreground hover:bg-muted"
+                                            onClick={() => onOpenSegment(g.items[0])}>查看本段视频与任务</button> : null}
                                     {recoveryItems.map(item => {
                                         const canRetry = studioRetryCandidates([item], true).size > 0;
                                         const multi = g.items.length > 1;
                                         return <div key={item.id} className="flex flex-wrap justify-end gap-1">
-                                            {item.runtimeTaskId && onInspectTask ? <button type="button" disabled={busy} onClick={() => onInspectTask(item)}
+                                            {multi&&<span className="w-full break-all text-right text-[10px] text-muted-foreground">{itemTitle(item,visibleItems.indexOf(item))}</span>}
+                                            {item.runtimeTaskId && onInspectTask && (!("primaryTaskId" in action) || action.primaryTaskId!==item.id) ? <button type="button" disabled={busy} onClick={() => onInspectTask(item)}
                                                 className="h-7 rounded-md border border-border px-2 text-[11px] text-muted-foreground hover:bg-muted"
                                                 aria-label={multi ? `检查原任务：${item.title}` : undefined}>检查原任务</button> : null}
                                             {canRetry ? <button type="button" disabled={busy} onClick={() => onRetryJob(item)}
@@ -356,7 +429,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                         </article>
                     );
                 })}
-                </div>
+                </section>
+                ))}
             </div>
         </div>
     );

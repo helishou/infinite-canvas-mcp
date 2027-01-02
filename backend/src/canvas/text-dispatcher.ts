@@ -7,7 +7,7 @@ import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generatio
 import type { ResolvedConfig } from "../config.js";
 import type { GenerationLog, RuntimeTask } from "../db.js";
 import type { Stores } from "../stores/types.js";
-import { decodeChannelModel, modelOptionName } from "./model-workflow.js";
+import { modelOptionName, resolveConfiguredModelIdentity, modelIdentityError } from "./model-workflow.js";
 import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import { resolveCanvasExecutor } from "./executor-registry.js";
 import { prepareCanvasGenerationTarget } from "./generation-target.js";
@@ -62,7 +62,7 @@ export type TextProvider = {
 type TextRequest = (provider: TextProvider, prompt: string, imageDataUrls: string[], signal?: AbortSignal) => Promise<string>;
 
 /** 生成日志只展示模型调用设置，节点归属与运行时标记留在任务/日志绑定字段。 */
-const TEXT_LOG_EXCLUDED_PARAMS = new Set(["targetTextNodeId", "nodeId", "segmentId", "generationLogHandled"]);
+const TEXT_LOG_EXCLUDED_PARAMS = new Set(["targetTextNodeId", "nodeId", "segmentId", "generationLogHandled", "studioPromptTarget"]);
 
 /**
  * 从 ai.config 解析一次文本调用的渠道与凭据。
@@ -74,14 +74,11 @@ export function resolveTextProvider(
     params?: { systemPrompt?: unknown; reasoningEffort?: unknown },
 ): TextProvider {
     const config = recordOf(aiConfig);
-    const decoded = decodeChannelModel(modelValue);
     const model = modelOptionName(modelValue).trim();
-    const channels = arrayRecords(config.channels);
-    const channel = decoded
-        ? channels.find((item) => String(item.id || "") === decoded.channelId)
-        : channels.find((item) => arrayRecords(item.models).some((entry) => String(entry.name || "") === model)) || channels[0];
-    if (!channel) throw new Error(`文本模型「${model}」没有可用渠道配置`);
-    const declaration = arrayRecords(channel.models).find((entry) => String(entry.name || "") === model);
+    const identity = resolveConfiguredModelIdentity(aiConfig, modelValue);
+    if (identity.status === "missing" || identity.status === "ambiguous") throw modelIdentityError(modelValue, identity.status);
+    const channel = recordOf(identity.channel);
+    const declaration = identity.status === "resolved" ? identity.model : undefined;
     if (String(declaration?.script || "").trim()) throw new Error(`文本模型「${model}」使用浏览器自定义脚本，Backend 无头执行暂不支持该脚本`);
     const id = `${channel.id}::${model}`;
     const name = `${channel.name || channel.id} / ${model}`;
@@ -96,8 +93,8 @@ export function resolveTextProvider(
     }
     const apiFormat = String(channel.apiFormat || config.apiFormat || "openai");
     if (apiFormat !== "openai" && apiFormat !== "openai-chat") throw new Error(`Backend 文本执行器暂不支持渠道协议：${apiFormat}`);
-    const baseUrl = String(channel.baseUrl || config.baseUrl || "").trim();
-    const apiKey = String(channel.apiKey || config.apiKey || "").trim();
+    const baseUrl = String(channel.baseUrl || "").trim();
+    const apiKey = String(channel.apiKey || "").trim();
     if (!baseUrl) throw new Error(`文本模型「${model}」缺少 Base URL`);
     // 本机引擎（comfyui2api 默认不设 COMFYUI2API_TOKEN）不需要密钥：回环地址允许空 key。
     const loopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(baseUrl);
@@ -125,23 +122,24 @@ export class CanvasTextDispatcher {
         private readonly config: ResolvedConfig,
         private readonly stores: Stores,
         private readonly requestText: TextRequest = requestOpenAiText,
+        private readonly stallMs = Math.max(60_000, Number(process.env.CANVAS_TEXT_STALL_MS) || 5 * 60_000),
     ) {}
 
     /**
      * Hermes 渠道（导演 agent 的运行时）由宿主注入：text-dispatcher 拿不到
      * HermesAgent（它在 index.ts 里创建得更晚），所以用 setter 而不是构造参数。
      */
-    private hermesRunner?: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string }) => Promise<string>;
+    private hermesRunner?: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string; recoverOnly?: boolean }) => Promise<string>;
 
-    setHermesRunner(runner: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string }) => Promise<string>) {
+    setHermesRunner(runner: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string; recoverOnly?: boolean }) => Promise<string>) {
         this.hermesRunner = runner;
     }
 
     /** 导演 agent（Hermes）跑一次文本生成；图片参考暂不支持（Hermes structured 吃文件路径，与 dataUrl 通道不同）。 */
-    private async runHermes(provider: TextProvider, prompt: string, imageDataUrls: string[], signal?: AbortSignal, taskId?: string) {
+    private async runHermes(provider: TextProvider, prompt: string, imageDataUrls: string[], signal?: AbortSignal, taskId?: string, recoverOnly?: boolean) {
         if (!this.hermesRunner) throw new Error("Hermes 运行时不可用：导演 agent 未连接（请确认设置里的导演渠道已启动）");
         if (imageDataUrls.length) throw new Error("Hermes 渠道的文本任务暂不支持图片参考，请改用 API 渠道或去掉参考图");
-        return await this.hermesRunner({ model: provider.model, prompt, imageDataUrls, signal, taskId });
+        return await this.hermesRunner({ model: provider.model, prompt, imageDataUrls, signal, taskId, recoverOnly });
     }
 
     start(rawInput: CanvasTextGenerationInput) {
@@ -220,6 +218,7 @@ export class CanvasTextDispatcher {
 
     resume(task: RuntimeTask) {
         if (task.kind !== "canvas-text" || !["queued", "running"].includes(task.status)) return;
+        if (this.controllers.has(task.id) || this.stores.tasks.get(task.id)?.status !== task.status) return;
         const input = task.input as CanvasTextGenerationInput;
         const log = this.findLog(task.id);
         const startedAt = log ? Date.parse(log.startedAt) : Date.parse(task.createdAt);
@@ -227,9 +226,21 @@ export class CanvasTextDispatcher {
         try {
             const project = this.canvasTarget(input);
             const node = project && arrayRecords(project.nodes).find((node) => node.id === input.nodeId);
+            if (task.status === "running") {
+                const saved = arrayRecords(task.result?.texts);
+                if (saved.length === Math.max(1, Math.min(4, Math.floor(Number(input.count || 1))))
+                    && saved.every((item,i) => item.index === i && typeof item.content === "string" && item.content.trim())) {
+                    const contents = saved.map(item => String(item.content));
+                    if (!project || recordOf(node?.metadata).runtimeTaskId === task.id)
+                        this.writeBackCanvasText(task.id, input, contents, String(task.params.model || input.model), String(input.params?.reasoningEffort || "auto"));
+                    this.completeExternalLog(task.id, contents);
+                    this.stores.tasks.update(task.id, { status: "succeeded", progress: 1 });
+                    return;
+                }
+            }
             if (project && recordOf(node?.metadata).runtimeTaskId !== task.id) throw new Error("文本任务已失去节点绑定，保留当前画布，不恢复旧任务");
             provider = this.resolveProvider(input);
-            if (provider.kind === "codex-cli" && task.status === "running") throw new Error("Codex CLI 文本请求已中断，原输入与任务已保留；未自动重跑，请确认后重试");
+            if (provider.kind !== "hermes" && task.status === "running") throw new Error("文本请求已中断，原输入和已返回的内容已保留；未自动重跑");
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             this.stores.tasks.update(task.id, { status: "failed", error: message });
@@ -239,7 +250,7 @@ export class CanvasTextDispatcher {
         }
         const controller = new AbortController();
         this.controllers.set(task.id, controller);
-        void withChannelSlot(this.stores, "text", channelIdOfModel(input.model), () => this.execute(input, provider, task, controller, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null)).catch((error) => {
+        return withChannelSlot(this.stores, "text", channelIdOfModel(input.model), () => this.execute(input, provider, task, controller, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null)).catch((error) => {
             const failure = error instanceof Error ? error : new Error(String(error));
             const current = this.stores.tasks.get(task.id);
             if (current && current.status !== "cancelled" && current.status !== "failed") {
@@ -266,16 +277,31 @@ export class CanvasTextDispatcher {
         const imageDataUrls = await Promise.all((input.references || []).map(async (reference) => normalizeImageDataUrl(await this.referenceDataUrl(reference))));
         if (imageDataUrls.length) await ensureImageSupport(provider, controller.signal);
         const count = Math.max(1, Math.min(4, Math.floor(Number(input.count || 1))));
-        const contents: string[] = [];
-        for (let index = 0; index < count; index++) {
+        const recovering = task.status === "running";
+        const contents: string[] = recovering ? arrayRecords(task.result?.texts).map(item => String(item.content)) : [];
+        // Hermes 渠道偶发 ACP 会话有心跳但始终不产出正文，runHermesPooled 的 agent.lastActivityAt
+        // 看门狗不会触发；按任务级「无产出」上限兜底，终止原任务并留下可操作诊断，不自动重跑。
+        const stallMs = this.stallMs;
+        const withStallGuard = <T>(pending: Promise<T>): Promise<T> => {
+            if (provider.kind !== "hermes") return pending;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            return Promise.race([pending, new Promise<never>((_, reject) => {
+                timer = setTimeout(() => {
+                    controller.abort();
+                    reject(new Error(`HERMES_TEXT_TASK_STALLED: Hermes 文本任务 ${Math.round(stallMs / 1000)} 秒未产出文本，已终止原任务（未自动重跑，可安全重试）`));
+                }, stallMs);
+                timer.unref?.();
+            })]).finally(() => { if (timer) clearTimeout(timer); });
+        };
+        for (let index = contents.length; index < count; index++) {
             if (controller.signal.aborted) return;
-            const content = provider.kind === "hermes"
-                ? (await this.runHermes(provider, input.prompt, imageDataUrls, controller.signal, task.id)).trim()
-                : (await this.requestTextWithRetry(provider, input.prompt, imageDataUrls, controller.signal)).trim();
+            const content = (provider.kind === "hermes"
+                ? await withStallGuard(this.runHermes(provider, input.prompt, imageDataUrls, controller.signal, count === 1 ? task.id : `${task.id}:part:${index + 1}`, recovering))
+                : await this.requestText(provider, input.prompt, imageDataUrls, controller.signal)).trim();
             if (controller.signal.aborted) return; // 提供方可能忽略 AbortSignal；迟到结果不能把 cancelled 改回 succeeded。
             if (!content) throw new Error("文本模型返回了空内容");
             contents.push(content);
-            this.stores.tasks.update(task.id, { progress: 0.1 + ((index + 1) / count) * 0.75 });
+            this.stores.tasks.update(task.id, { progress: 0.1 + ((index + 1) / count) * 0.75, result: {texts: contents.map((content,index) => ({index,content}))} });
         }
         this.writeBackCanvasText(task.id, input, contents, provider.model, provider.reasoningEffort);
         this.updateLog(logId, {
@@ -349,30 +375,6 @@ export class CanvasTextDispatcher {
         this.updateLog(logId, { status, ...(error ? { error } : {}), finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - (log ? Date.parse(log.startedAt) : Date.now())) });
     }
 
-    /**
-     * 在任务自身的 controller 未取消的前提下，对文本提供方请求做有限重试。
-     * 用于吸收运行环境（如 WorkBuddy 运行时对后台请求的强制中断）抛出的
-     * “signal is aborted without reason” 类中止错误，而不是一次失败就判定任务失败。
-     * 一旦检测到用户主动取消（signal 已 abort）则立即抛出，不重试。
-     */
-    private async requestTextWithRetry(provider: TextProvider, prompt: string, imageDataUrls: string[], signal: AbortSignal, maxAttempts = 3): Promise<string> {
-        let lastError: unknown;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-            if (signal.aborted) throw new Error("Aborted");
-            try {
-                return await this.requestText(provider, prompt, imageDataUrls, signal);
-            } catch (error) {
-                lastError = error;
-                const err = error instanceof Error ? error : new Error(String(error));
-                const aborted = err.name === "AbortError" || /abort|without reason|this operation was aborted/i.test(err.message);
-                // 非中止类错误、用户主动取消、或已到最大重试次数：直接抛出。
-                if (!aborted || signal.aborted || attempt >= maxAttempts) throw error;
-                await new Promise((resolve) => setTimeout(resolve, 300 * attempt));
-            }
-        }
-        throw lastError instanceof Error ? lastError : new Error(String(lastError));
-    }
-
     private canvasTarget(input: CanvasTextGenerationInput) {
         if (!input.nodeId) return null;
         if (!input.projectId) throw new Error("画布文本任务指定 nodeId 时必须提供 projectId");
@@ -416,10 +418,28 @@ export class CanvasTextDispatcher {
     }
 
     private findActiveTask(input: CanvasTextGenerationInput) {
-        if (!input.projectId || !input.nodeId) return null;
-        for (const status of ["running", "queued"] as const) {
-            const active = this.stores.tasks.list({ kind: "canvas-text", status, projectId: input.projectId, limit: 500 })
-                .find((task) => String((task.input as CanvasTextGenerationInput).nodeId || "") === input.nodeId);
+        const statuses = ["running", "queued"] as const;
+        if (input.projectId || input.nodeId) {
+            for (const status of statuses) {
+                const active = this.stores.tasks.list({ kind: "canvas-text", status, projectId: input.projectId, limit: 500 })
+                    .find((task) => String((task.input as CanvasTextGenerationInput).nodeId || "") === input.nodeId);
+                if (active) return active;
+            }
+        }
+        // 管线拆镜等无画布节点的文本任务没有 (projectId,nodeId) 去重键；
+        // 相同 prompt+model 的在途任务必须复用，避免超时重试堆叠重复调用上游模型。
+        const fingerprint = crypto.createHash("sha256")
+            .update(JSON.stringify([input.prompt, input.model, input.params?.reasoningEffort || "", input.count || 1]))
+            .digest("hex");
+        for (const status of statuses) {
+            const active = this.stores.tasks.list({ kind: "canvas-text", status, limit: 500 })
+                .find((task) => {
+                    const candidate = task.input as CanvasTextGenerationInput;
+                    return candidate.projectId === input.projectId && candidate.nodeId === input.nodeId
+                        && crypto.createHash("sha256")
+                            .update(JSON.stringify([candidate.prompt, candidate.model, candidate.params?.reasoningEffort || "", candidate.count || 1]))
+                            .digest("hex") === fingerprint;
+                });
             if (active) return active;
         }
         return null;
@@ -547,8 +567,8 @@ export class CanvasTextDispatcher {
 }
 
 /** Hermes 直连 runner：由 index.ts 用已存在的 productionHermes 注入；直连 requestOpenAiText 的链路（script/outline/topic/grouping/translation）由此支持 hermes 渠道。 */
-let hermesTextRunner: ((request: { model: string; prompt: string; systemPrompt?: string }) => Promise<string>) | undefined;
-export function setHermesTextRunner(runner: (request: { model: string; prompt: string; systemPrompt?: string }) => Promise<string>) {
+let hermesTextRunner: ((request: { model: string; prompt: string; systemPrompt?: string; signal?: AbortSignal }) => Promise<string>) | undefined;
+export function setHermesTextRunner(runner: (request: { model: string; prompt: string; systemPrompt?: string; signal?: AbortSignal }) => Promise<string>) {
     hermesTextRunner = runner;
 }
 
@@ -557,7 +577,8 @@ export async function requestOpenAiText(provider: TextProvider, prompt: string, 
     if (provider.kind === "hermes") {
         if (!hermesTextRunner) throw new Error("Hermes 文本执行器未就绪：导演渠道未连接，请用 API 模型或稍后重试");
         if (imageDataUrls.length) throw new Error("Hermes 文本任务暂不支持图片参考，请改用 API 模型");
-        return await hermesTextRunner({ model: provider.model, prompt, systemPrompt: provider.systemPrompt });
+        signal?.throwIfAborted();
+        return await hermesTextRunner({ model: provider.model, prompt, systemPrompt: provider.systemPrompt, signal });
     }
     const userContent: string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }> = imageDataUrls.length
         ? [{ type: "text", text: prompt }, ...imageDataUrls.map((url) => ({ type: "image_url" as const, image_url: { url } }))]

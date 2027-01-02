@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
+import { activePreviewShotIndex, composeClipSeconds, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, previewShotWindow } from "./studio-final-preview";
 
 const source = {
     fps_num: 24,
@@ -59,10 +59,20 @@ test("成片预览：播放器实测时长做最终锚点，拼接误差也能�
     assert.deepEqual(shots.map((s) => Number(s.end.toFixed(3))), [2.16, 5.4, 6.3, 9]);
 });
 
-test("成片预览：无成片时单段播放只显示该段镜头，时间从 0 起", () => {
+test("成片预览：单段时间轴投影的时间从 0 起", () => {
     const { shots, totalSec } = finalPreviewTimeline(source, clips, { segmentIndex: 1 });
     assert.equal(totalSec, 4);
     assert.deepEqual(shots.map((s) => [s.no, s.start, s.end]), [[3, 0, 1], [4, 1, 4]]);
+});
+
+test("待合成预览按当前 Clip 的实测时间高亮全集行，不跨到尚无视频的段", () => {
+    const { shots } = finalPreviewTimeline(source, [clips[1]], { videoDuration: 14 });
+    assert.deepEqual(shots.map(shot => shot.no), [1, 2, 3, 4]);
+    assert.equal(activePreviewShotIndex(shots, 0, { segmentIndex: 0, duration: 0 }), -1);
+    assert.equal(activePreviewShotIndex(shots, 0, { segmentIndex: 1, duration: 8 }), 2);
+    assert.equal(activePreviewShotIndex(shots, 2, { segmentIndex: 1, duration: 8 }), 3);
+    assert.deepEqual(previewShotWindow(shots[3], 8), { start: 2, end: 8 });
+    assert.equal(activePreviewShotIndex(shots, 99, { segmentIndex: 1, duration: 8 }), 3);
 });
 
 test("成片预览：缺 shot_ids/segment_id 时按累计帧窗落段，不丢镜头", () => {
@@ -85,7 +95,7 @@ test("成片预览：无剧情段时全部镜头归一段，仍按真实视频�
 });
 
 test("成片预览：空镜头不编造，时间码与当前镜吸附", () => {
-    assert.deepEqual(finalPreviewTimeline({ shots: [] }), { shots: [], totalSec: 0 });
+    assert.deepEqual(finalPreviewTimeline({ shots: [] }), { shots: [], totalSec: 0, segments: [] });
     assert.equal(formatPreviewTimecode(30.249), "00:30.249");
     assert.equal(formatPreviewTimecode(125.06), "02:05.060");
     const { shots } = finalPreviewTimeline(source, clips);
@@ -129,4 +139,60 @@ test("缺 story_order 回退到全片镜号；无镜头的段不拿别段的镜�
     assert.deepEqual(finalPreviewTimeline(draft, clips, { segmentIndex: 1 }).shots.map(s => s.no), [3, 4]);
     const empty = { ...source, segments: [...source.segments, { id: "seg3", shot_ids: [] }] };
     assert.deepEqual(finalPreviewTimeline(empty, clips, { segmentIndex: 2 }).shots, []);
+});
+
+test("剧内最小 story_order 为 6 仍按 1–4 编号，分段/成片共用且不改原批注 key", () => {
+    const [s1, s2, s3, s4] = source.shots.map((shot, index) => ({ ...shot, story_order: [6, 7, 11, 15][index] }));
+    const draft = { ...source, shots: [s3, s4, s1, s2] };
+    const { shots } = finalPreviewTimeline(draft, clips, { videoDuration: 9 });
+    const identity = ({ key, id, no }: typeof shots[number]) => [key, id, no];
+    assert.deepEqual(shots.map(identity), [["s1:0", "s1", 1], ["s2:1", "s2", 2], ["s3:2", "s3", 3], ["s4:3", "s4", 4]]);
+    assert.deepEqual(finalPreviewTimeline(draft, clips, { segmentIndex: 1 }).shots.map(identity), shots.slice(2).map(identity));
+    assert.deepEqual(draft.shots.map(shot => shot.story_order), [11, 15, 6, 7]);
+});
+
+test("合成切点按实际生成时长（videoDurationSec），缺失才回退分镜计划秒数", () => {
+    assert.equal(composeClipSeconds({ duration: 13, videoDurationSec: 13.7 }), 13.7);
+    assert.equal(composeClipSeconds({ duration: 13 }), 13);
+    assert.equal(composeClipSeconds({ duration: 0, videoDurationSec: 0 }), 0);
+    assert.equal(composeClipSeconds(undefined), 0);
+    // 预览段边界同样按实际生成时长排布，不再按计划 13s 缩放。
+    const { totalSec } = finalPreviewTimeline(source, [
+        { id: "c1", targetId: "seg1", storageKey: "video:a", duration: 6, videoDurationSec: 6.7 },
+        { id: "c2", targetId: "seg2", storageKey: "video:b", duration: 4, videoDurationSec: 4.5 },
+    ]);
+    assert.equal(Math.round(totalSec * 10) / 10, 11.2);
+});
+
+test("混合已知/未知镜长仍严格落在本段内；后续段和海报坐标不重叠", () => {
+    const draft = {...source, shots: source.shots.map((shot, i) => i === 1 ? {...shot,duration_frames:0} : shot)};
+    const {shots,segments,totalSec}=finalPreviewTimeline(draft,[
+        {...clips[0],videoDurationSec:6.7}, {...clips[1],videoDurationSec:4.5}
+    ]);
+    assert.equal(shots[0].start,0);
+    assert.equal(shots[0].end,3.35);
+    assert.equal(shots[1].clipStart,3.35);
+    assert.equal(shots[1].end,shots[2].start);
+    assert.equal(shots[1].clipEnd,6.7);
+    assert.equal(segments[0].end,segments[1].start);
+    assert.equal(totalSec,11.2);
+    assert.equal(segments[0].durationSource,"media");
+    assert.equal(shots[3].end,totalSec);
+    assert.equal(activePreviewShotIndex(shots,6.7),2);
+});
+
+test("没有镜头的已编排段保留时长，不将真实空窗高亮成下一镜；丢失归档不可播放", () => {
+    const draft={...source,segments:[source.segments[0],{id:"gap",shot_ids:[],duration_frames:24},source.segments[1]]};
+    const {shots,segments}=finalPreviewTimeline(draft,[clips[0],{...clips[1],outputState:"archive_missing"}]);
+    assert.equal(segments[1].duration,1);
+    assert.equal(segments[1].firstShot,undefined);
+    assert.equal(segments[2].playable,false);
+    assert.equal(shots[2].clipKey,"");
+    assert.equal(activePreviewShotIndex(shots,6.5),-1);
+});
+
+test("ms-only shot and formal frame shot use seconds weighting, not mixed-frame arithmetic",()=>{
+    const mixed={fps_num:25,fps_den:1,shots:[{id:"a",durationMs:4000,story_order:0},{id:"b",duration_frames:25,durationMs:3000,story_order:1}],segments:[{id:"segment",shot_ids:["a","b"]}]};
+    const {shots,totalSec}=finalPreviewTimeline(mixed,[{id:"clip",targetId:"segment",storageKey:"video:example",duration:5}]);
+    assert.equal(totalSec,5);assert.deepEqual(shots.map(s=>[s.start,s.end]),[[0,4],[4,5]]);
 });

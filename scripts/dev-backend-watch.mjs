@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { watch, existsSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -101,7 +102,9 @@ export function startBackendWatch({ cwd = backend, directories = [path.join(back
     const watchers = [];
     const publicPort = configuredPublicPort ?? (Number(env.PORT) || 17370);
     const backendPort = configuredBackendPort ?? (Number(env.INFINITE_CANVAS_BACKEND_LISTEN_PORT) || 17372);
-    const proxy = createStableBackendProxy({ port: publicPort, targetPort: backendPort, log });
+    // This proof stays inside the watcher/child pair; it is never given to a client.
+    const folderLocalProof = randomBytes(32).toString('hex');
+    const proxy = createStableBackendProxy({ port: publicPort, targetPort: backendPort, log, folderLocalProof });
 
     function requestReload() {
         if (stopped || !dirty || debounce) return;
@@ -123,7 +126,7 @@ export function startBackendWatch({ cwd = backend, directories = [path.join(back
         }
         const startedAt = performance.now();
         child = spawn(process.execPath, watchSources ? ['--import', tsx, 'src/index.ts'] : ['dist/index.js'], {
-            cwd, env: { ...env, PORT: String(publicPort), INFINITE_CANVAS_BACKEND_LISTEN_PORT: String(backendPort), INFINITE_CANVAS_DEV_WATCH: '1' }, stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
+            cwd, env: { ...env, PORT: String(publicPort), INFINITE_CANVAS_BACKEND_LISTEN_PORT: String(backendPort), INFINITE_CANVAS_DEV_WATCH: '1', INFINITE_CANVAS_FOLDER_PROXY_PROOF: folderLocalProof }, stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
         });
         proxy.setChildStatus({ pid: child.pid ?? null, expectedPort: backendPort, actualPort: null, ready: false, startedAt: new Date().toISOString(), portMismatch: false });
         proxy.setLockStatus(readLockStatus(path.join(backendDataDir(cwd, env), 'backend.lock'), child.pid ?? null, false));

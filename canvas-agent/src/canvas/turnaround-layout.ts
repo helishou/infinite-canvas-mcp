@@ -1,7 +1,7 @@
 /**
  * 角色设定图（四视图／三视图）的布局契约。
  *
- * 对齐本仓技能模块 `.agents/skills/acheng-director/references/60-assets-and-keyframes.md`：
+ * 对齐本仓导演技能 `.agents/skills/director-assistant/references/quality-gate.md` 的角色设定图质量约束：
  * ①正面脸及肩部（锁骨以上）②右侧脸及肩部（锁骨以上）③无头正面服装全身（锁骨以下到鞋底）
  * ④完整背面全身（后脑到鞋底）；2×2 网格、等宽双列、顶行占 1/3 高、底行占 2/3；
  * 同一人同比例同服装同姿势同光线，双手空手下垂，禁手持武器道具，图内无文字水印。

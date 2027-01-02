@@ -15,8 +15,8 @@ export const H3_RUNTIME_NODE_FIELDS = [
     "cancelRequested", "errorDetails", "content", "storageKey",
 ] as const;
 export const H3_RUNTIME_SEGMENT_FIELDS = [
-    "status", "progress", "runtimeTaskId", "parentTaskId", "result", "resultStorageKey", "generationLogId", "results", "errorDetails",
-    "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin",
+    "status", "progress", "runtimeTaskId", "parentTaskId", "recoverableVideoTaskId", "result", "resultStorageKey", "generationLogId", "results", "errorDetails",
+    "historySelectionId", "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin", "tailFrameAnchor", "referencePromptBaseline", "outputConfirmation",
 ] as const;
 export const H3_LOCAL_VIEW_FIELDS = [
     "playhead", "selectedSegmentId", "h3PlaybackAll", "h3PlayRequest", "h3Scrubbing", "h3FocusRequest", "h3FocusHandled",
@@ -28,7 +28,7 @@ export const H3_LOCAL_VIEW_FIELDS = [
 
 /** 普通生成节点在任务绑定期间由 Backend 独占的瞬态字段。媒体正文与结果槽仍允许细粒度用户操作。 */
 export const CANVAS_ACTIVE_TASK_NODE_FIELDS = [
-    "status", "runProgress", "runtimeTaskId", "errorDetails", "generationTaskId",
+    "status", "runProgress", "runtimeTaskId", "errorDetails", "generationTaskId", "recoverableVideoTaskId",
 ] as const;
 
 /** A storage key identifies bytes, not a take. Older Clips without a receipt
@@ -40,9 +40,28 @@ export function selectedH3Take(clip: Record<string, unknown> | undefined): Recor
     const rows = Array.isArray(clip.results) ? clip.results as Record<string, unknown>[] : [];
     const matches = rows.filter(row => row?.storageKey === key && (!logId || row.generationLogId === logId));
     const origin = clip.archivedResultOrigin as Record<string, unknown> | undefined;
+    if (origin?.storageKey === key && !logId && origin.source === "take" && takeSelectionEvidence(origin).takeVersion !== undefined
+        && !matches.some(row => row.generationLogId)) return { ...matches[0], ...origin };
     if (origin?.storageKey === key && origin.generationLogId && (!logId || logId === origin.generationLogId)
         && !matches.some(row => row.generationLogId && row.generationLogId !== origin.generationLogId)) {
         return { ...matches[0], ...origin };
     }
     return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Non-generation provenance is deliberately distinct from model-input freshness. */
+export function takeSelectionEvidence(origin: Record<string, unknown> | undefined): {takeVersion?: number; takeSha256?: string} {
+    return origin?.source === "take" && typeof origin.adoptedVersion === "number" && Number.isInteger(origin.adoptedVersion)
+        && origin.adoptedVersion > 0 && typeof origin.sha256 === "string" && /^[a-f0-9]{64}$/i.test(origin.sha256)
+        ? { takeVersion: origin.adoptedVersion, takeSha256: origin.sha256 } : {};
+}
+
+/** Unmarked old anchors were sampled at a guessed near-end timestamp. Keep their media
+ * and receipts, but only reuse a verified extraction for the currently selected video. */
+export const H3_TAIL_CAPTURE_METHOD = "last-decoded-v1";
+export function exactH3TailFrameKey(clip: Record<string, unknown> | undefined): string {
+    const anchor = clip?.tailFrameAnchor as Record<string, unknown> | undefined;
+    return anchor?.captureMethod === H3_TAIL_CAPTURE_METHOD && typeof clip?.resultStorageKey === "string"
+        && !!clip.resultStorageKey && anchor.sourceStorageKey === clip.resultStorageKey && typeof anchor.storageKey === "string"
+        ? anchor.storageKey : "";
 }

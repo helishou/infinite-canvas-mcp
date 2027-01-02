@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { CharacterGroupParseError, h3RefCandidates, normalizeDroppedH3Ref, orderedGroupStoryboardRefs, readCharacterGroupFromDrop } from "./h3-refs.ts";
+import { CharacterGroupParseError, h3RefCandidates, normalizeDroppedH3Ref, orderedGroupStoryboardRefs, readCharacterGroupFromDrop, readH3ReferenceOrigin, writeH3ReferenceOrigin } from "./h3-refs.ts";
 
 function transfer(payload: Record<string, unknown>) {
     const encoded = JSON.stringify(payload);
@@ -120,4 +120,21 @@ test("H3 media drops keep explicit roles and accept archived storage-only media"
     assert.equal(media?.type, "image");
     assert.equal(drop({ storageKey: "image:archive", role: "not-a-role" })?.role, undefined);
     assert.equal(drop({ origin: "h3-output", storageKey: "video:old-clip" }), null);
+});
+
+test("H3 drag origin is scoped to canvas and node, not the reusable Clip ID or slot index", () => {
+    const data = new Map<string, string>();
+    const transfer = { setData: (kind: string, value: string) => void data.set(kind, value), getData: (kind: string) => data.get(kind) || "" };
+    writeH3ReferenceOrigin(transfer, { projectId: "canvas", nodeId: "A", segmentId: "segment-1", bindingId: "binding" });
+    assert.deepEqual(readH3ReferenceOrigin(transfer, "canvas", "A"), { segmentId: "segment-1", bindingId: "binding" });
+    assert.equal(readH3ReferenceOrigin(transfer, "canvas", "B"), undefined);
+    assert.equal(readH3ReferenceOrigin(transfer, "other-canvas", "A"), undefined);
+});
+
+test("drag copies retain a storage-only scene's provenance and a reference usage", () => {
+    const data = { type: "image", nodeId: "scene-1", storageKey: "image:scene", role: "scene", usage: "first_frame" };
+    const ref = normalizeDroppedH3Ref({ dataTransfer: {
+        getData: (kind: string) => kind === "application/x-infinite-canvas-ref" ? JSON.stringify(data) : "",
+    } } as Parameters<typeof normalizeDroppedH3Ref>[0]);
+    assert.deepEqual([ref?.type, ref?.nodeId, ref?.storageKey, ref?.role, ref?.usage], ["image", "scene-1", "image:scene", "scene", "first_frame"]);
 });

@@ -12,7 +12,8 @@ import { modelScenarioUnsupported, resolveModelChannel, resolveModelWorkflow, re
 import { fetchWorkflowDetail, isWorkflowImageField, workflowRequiresPrompt, type WorkflowDetail } from "@/services/api/workflows";
 import { fetchChannelModelDetail } from "@/services/api/image";
 import type { WorkflowField } from "@/types/workflow";
-import { migrateWorkflowParams, reconcileWorkflowParams, workflowAspectOption, workflowDimensionSize } from "@/lib/canvas/canvas-workflow-params";
+import { migrateWorkflowParams, reconcileWorkflowParams, syncEngineDimensionValues, workflowAspectOption, workflowDimensionSize } from "@/lib/canvas/canvas-workflow-params";
+import { resolveComfyImageSize } from "@/services/api/comfyui";
 
 type CanvasImageSettingsPopoverProps = {
     config: AiConfig;
@@ -182,6 +183,9 @@ export function CanvasImageSettingsPopover({ config, targetLabel, onConfigChange
 
     const workflowFields = (activeWorkflowDetail?.config?.fields || []).filter((field) => !isWorkflowImageField(field, activeWorkflowDetail?.workflow) && !field.isPrompt);
     const customFields = workflowFields.length ? workflowFields : channelFields;
+    // 引擎渠道模型（OpenAI 兼容 /v1/models 上报字段）的字段是「自定义参数」，不替代通用参数：
+    // 质量/生成张数/宽高比/尺寸照常显示；只有本地 ComfyUI 工作流模型（字段即工作流输入）才隐藏标准项。
+    const engineChannelModel = workflowFields.length === 0 && channelFields.length > 0;
     const hasRunningHubBinding = Boolean(activeWorkflowDetail?.config?.runningHubProfileId);
     const runTarget = runTargetOverride || activeWorkflowDetail?.config?.runTarget || "local";
     const aspectField = customFields.find((field) => field.input === "aspect_ratio" && field.type === "dropdown");
@@ -191,12 +195,11 @@ export function CanvasImageSettingsPopover({ config, targetLabel, onConfigChange
     // 按钮和提交请求都跟随这两个字段，而不是节点上可能残留的旧尺寸。
     const workflowSize = workflowDimensionSize(customFields, comfyParams);
     const displayedSize = workflowSize
-        ? imageSizeLabel(workflowSize)
+        ? imageSizeLabel(engineChannelModel && activeSize !== "auto" ? activeSize : workflowSize)
         : selectedAspect?.match(/^\s*(\d+\s*:\s*\d+)/)?.[1].replace(/\s/g, "") || imageSizeLabel(activeSize);
-    // 隐藏标准项的唯一依据是「本次真的要渲染工作流参数」。之前只判断渠道是不是 comfyui，
-    // 于是取不到工作流字段时标准项也被一起藏掉，面板只剩透明背景和张数。
+    // 隐藏标准项的唯一依据是「本地 ComfyUI 工作流参数」，引擎渠道字段不隐藏通用参数。
     const showsWorkflowParams = customFields.length > 0;
-    const hideStandardImageOptions = showsWorkflowParams || channelFields.length > 0;
+    const hideStandardImageOptions = showsWorkflowParams && !engineChannelModel;
     // ComfyUI 模型但没解析出参数：明确说明原因，不再给一个看不出所以然的空面板。
     const workflowParamsMissing = isLocalCustomWorkflow && !showsWorkflowParams;
     // 缺参数有两种完全不同的原因：带参考图时该场景被配成「不支持」，以及真的读不到字段配置。
@@ -228,6 +231,19 @@ export function CanvasImageSettingsPopover({ config, targetLabel, onConfigChange
         }
     }, [comfyParams, customFields, onComfyParamsChange, workflowDetail, workflowName, config, referenceCount]);
 
+    // 引擎渠道模型显示通用参数后：标准尺寸/宽高比变化要同步写进它上报的 width/height 字段，
+    // 否则字段里残留的旧像素会让后端判「字段与目标尺寸冲突」或按旧尺寸出图。
+    useEffect(() => {
+        if (!engineChannelModel || !onComfyParamsChange) return;
+        // 只认明确的像素或比例尺寸；auto 或其它写法保持引擎字段原值（resolveComfyImageSize 对未知值会兜底成 1024x1024，这里先挡掉）。
+        const explicitSize = /^\d+\s*x\s*\d+$/i.test(activeSize) || /^\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?$/.test(activeSize);
+        const dimensions = explicitSize ? resolveComfyImageSize(activeSize) : null;
+        const next = syncEngineDimensionValues(customFields, comfyParamsRef.current, dimensions);
+        if (!next || next === comfyParamsRef.current) return;
+        comfyParamsRef.current = next;
+        onComfyParamsChange(next);
+    }, [activeSize, customFields, engineChannelModel, onComfyParamsChange]);
+
     const panel =
         open && buttonRect ? (
             <ImageSettingsPortal
@@ -254,6 +270,7 @@ export function CanvasImageSettingsPopover({ config, targetLabel, onConfigChange
                     if (ratio) updateConfig("size", ratio);
                 } : undefined}
                 hideStandardImageOptions={hideStandardImageOptions}
+                collapseCustomFields={engineChannelModel}
                 workflowParamsMissing={workflowParamsMissing}
                 workflowParamsBlockedByScenario={workflowParamsBlockedByScenario}
                 debugScenario={`${scenario} · ${referenceCount} 张参考图`}
@@ -298,6 +315,7 @@ function ImageSettingsPortal({
     customFieldValues,
     onCustomFieldChange,
     hideStandardImageOptions,
+    collapseCustomFields,
     workflowParamsMissing,
     workflowParamsBlockedByScenario,
     debugScenario,
@@ -316,6 +334,7 @@ function ImageSettingsPortal({
     customFieldValues?: Parameters<typeof ImageSettingsPanel>[0]["customFieldValues"];
     onCustomFieldChange?: Parameters<typeof ImageSettingsPanel>[0]["onCustomFieldChange"];
     hideStandardImageOptions: boolean;
+    collapseCustomFields: boolean;
     workflowParamsMissing: boolean;
     workflowParamsBlockedByScenario: boolean;
     debugScenario: string;
@@ -349,6 +368,7 @@ function ImageSettingsPortal({
                 customFieldValues={customFieldValues}
                 onCustomFieldChange={onCustomFieldChange}
                 hideStandardImageOptions={hideStandardImageOptions}
+                collapseCustomFields={collapseCustomFields}
                 workflowParamsMissing={workflowParamsMissing}
                 workflowParamsBlockedByScenario={workflowParamsBlockedByScenario}
                 debugScenario={debugScenario}

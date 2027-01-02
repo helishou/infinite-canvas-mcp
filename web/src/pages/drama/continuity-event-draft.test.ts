@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { appendContinuityChange, continuityChangeFormInput, type ContinuityChangeInput } from './continuity-event-draft';
+import { replayContinuityFact } from "./continuity-timeline-model";
+import { appendContinuityChange, appendContinuityFirstObservation, continuityChangeFormInput, type ContinuityChangeInput } from './continuity-event-draft';
 const shots = [{ id: 'S', timeline_id: 'T', story_order: 1, start_frame: 200, end_frame: 272, duration_frames: 72 }];
 const fixture = (): Record<string, any> => ({ contract_version: 2, facts: [{ id: 'F', allowed_values: ['a', 'b'] }], timelines: [{ id: 'T' }], initial: [{ timeline_id: 'T', fact_id: 'F', value: 'a' }], events: [] as Record<string, any>[], requirements: [] as Record<string, any>[], coverage: [] as Record<string, any>[] });
 const input: ContinuityChangeInput = { shotId: 'S', factId: 'F', frame: '36', after: 'b', reason: 'The object changes hands', sourceBlockId: 'B' };
@@ -79,4 +80,25 @@ test('first-change input never overwrites an existing baseline, a prior event or
  assert.throws(() => appendContinuityChange(noInitial, shots, selected, 'digest', id, true), /EVENT_ANCHOR_OCCUPIED/);
  assert.throws(() => appendContinuityChange(noInitial, shots, { ...selected, frame: '12' }, 'stale', id, true), /EVENT_COVERAGE_REVIEW_REQUIRED/);
  assert.deepEqual(noInitial.initial, []);
+});
+
+test('first shot observation is atomic, refuses absent subjects and never backfills an earlier shot', () => {
+ const shots = ['S1', 'S2', 'S3', 'S4'].map((name, index) => ({
+  id: name, timeline_id: 'T', story_order: index, start_frame: index * 24, duration_frames: 24, end_frame: (index + 1) * 24,
+  subject_usages: index === 1 ? [{ subjectId: 'SUB', presentation: 'offscreen_voice' }] :
+   [{ subjectId: 'SUB', presentation: 'visible', localStartFrame: 4, localEndFrame: 20 }],
+ }));
+ const subjects = [{ id: 'SUB', entityRef: { kind: 'character', id: 'C' } }];
+ const previous = { ...fixture(), facts: [], initial: [], events: [] };
+ const draft = { ...input, shotId: 'S3', after: ' 白衣 ', sourceBlockId: '', newFact: { subjectId: 'SUB', name: ' 衣装 ' } };
+ assert.throws(() => appendContinuityFirstObservation(previous, shots, subjects, { ...draft, shotId: 'S2' }, undefined, id, true), /EVENT_FIELDS_REQUIRED/);
+ const result = appendContinuityFirstObservation(previous, shots, subjects, draft, undefined, id, true);
+ assert.deepEqual(previous.facts, []);
+ assert.deepEqual(previous.events, []);
+ assert.deepEqual(result.ledger.facts[0], { id: result.factId, object_kind: 'character', object_id: 'C', display_name: '衣装', allowed_values: ['白衣'], value_descriptions: { 白衣: '白衣' } });
+ assert.equal(result.ledger.events[0].local_frame, 4);
+ assert.equal(result.ledger.events[0].before, 'unknown');
+ assert.deepEqual(result.ledger.requirements[0].event_ids, [result.eventId]);
+ assert.deepEqual(replayContinuityFact(result.ledger, shots, 'T', result.factId).map(shot => shot.after), ['unknown','unknown','白衣','白衣']);
+ assert.throws(() => appendContinuityFirstObservation(result.ledger, shots, subjects, draft, undefined, id, true), /FIRST_OBSERVATION_DUPLICATE/);
 });

@@ -2,12 +2,18 @@ import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generatio
 import { BackendApiError, cancelBackendTask, fetchBackendTask, startCanvasGeneration } from "../backend-api";
 import { abortCanvasBrowserTask, kickCanvasBrowserTask } from "./canvas-browser-task";
 
+/** Browser channels need a worker after the Backend has accepted the task. */
+export async function startBrowserAwareCanvasGeneration(input: CanvasGenerationCommand) {
+    const started = await startCanvasGeneration(input);
+    if (started.executor.startsWith("browser-") || started.task?.kind === "canvas-browser-script") kickCanvasBrowserTask(started.taskId);
+    return started;
+}
+
 /** 所有 Backend 托管生成共用：一次提交，结果只读任务终态，画布变化由 realtime ops 到达。 */
 export async function observeCanvasGenerationTask(input: CanvasGenerationCommand, signal: AbortSignal, label: string, pollMs = 1000) {
     signal.throwIfAborted();
     // POST 不随观察取消中断：先拿稳定 taskId，再向 Backend 发取消，避免请求已落地但页面丢失任务身份。
-    const started = await startCanvasGeneration(input);
-    if (started.executor.startsWith("browser-") || started.task?.kind === "canvas-browser-script") kickCanvasBrowserTask(started.taskId);
+    const started = await startBrowserAwareCanvasGeneration(input);
     if (signal.aborted) {
         abortCanvasBrowserTask(started.taskId);
         await cancelBackendTask(started.taskId);

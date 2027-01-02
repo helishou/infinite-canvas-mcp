@@ -1,0 +1,348 @@
+{
+ "session": "e5e7a4d5-d4d6-4965-92e0-1b65ae5a05a0",
+ "schemas": {
+  "h3_get_clip": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "projectId": {
+     "type": "string"
+    },
+    "nodeId": {
+     "type": "string",
+     "description": "画布节点 id；单段读取省略时按 segmentId 自动定位"
+    },
+    "segmentId": {
+     "type": "string",
+     "minLength": 1,
+     "description": "画布 Clip ID 或制作段 ID（productionClipProjection.targetId）"
+    },
+    "segmentIds": {
+     "type": "array",
+     "minItems": 1,
+     "items": {
+      "type": "string",
+      "minLength": 1
+     },
+     "description": "与 segmentId 二选一；同一快照批量读取保存摘要、fields 和 include:runtime，去重并保持请求顺序；同样兼容制作段 ID"
+    },
+    "include": {
+     "type": "array",
+     "items": {
+      "type": "string",
+      "enum": [
+       "prompt",
+       "references",
+       "runtime",
+       "result"
+      ]
+     },
+     "uniqueItems": true
+    },
+    "ifRevision": {
+     "type": "integer",
+     "minimum": 0,
+     "description": "正文已完整读取时传入其画布 revision；未变化时只返回当前状态摘要和 unchanged:true，不重复返回正文。include:result 时忽略此条件。"
+    },
+    "ifChanged": {
+     "type": "string",
+     "pattern": "^[a-fA-F0-9]{64}$",
+     "description": "上次同一范围读取返回的 contentFingerprint；内容未变只返回 unchanged:true 与指纹，不重复返回正文。按内容哈希判断，无关修订不会让它失效。"
+    },
+    "taskId": {
+     "type": "string",
+     "minLength": 1,
+     "description": "include:result 时核对的精确历史/当前任务 ID；省略从 Clip 的结果记录解析"
+    },
+    "storageKey": {
+     "type": "string",
+     "minLength": 1,
+     "description": "include:result 时核对的精确归档视频；必须属于此 Clip 和任务，不按目录最新文件猜测"
+    },
+    "fields": {
+     "type": "array",
+     "minItems": 1,
+     "maxItems": 9,
+     "items": {
+      "type": "string",
+      "enum": [
+       "prompt",
+       "openingState",
+       "endingState",
+       "continuityIn",
+       "continuityOut",
+       "summary",
+       "soundscape",
+       "music",
+       "timeline"
+      ]
+     },
+     "uniqueItems": true
+    }
+   },
+   "required": [
+    "projectId"
+   ],
+   "oneOf": [
+    {
+     "required": [
+      "segmentId"
+     ]
+    },
+    {
+     "required": [
+      "segmentIds"
+     ]
+    }
+   ],
+   "if": {
+    "required": [
+     "segmentIds"
+    ]
+   },
+   "then": {
+    "required": [
+     "nodeId"
+    ],
+    "properties": {
+     "include": {
+      "type": "array",
+      "items": {
+       "enum": [
+        "runtime"
+       ]
+      }
+     },
+     "taskId": false,
+     "storageKey": false
+    }
+   },
+   "additionalProperties": {}
+  },
+  "h3_run_clip": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "expectedPlanHash": {
+     "type": "string",
+     "description": "本次相同运行范围的 h3_preview_run planHash"
+    },
+    "idempotencyKey": {
+     "type": "string",
+     "description": "稳定运行幂等键；未知结果使用原键恢复"
+    },
+    "nodeId": {
+     "type": "string",
+     "description": "画布节点 id"
+    },
+    "projectId": {
+     "type": "string",
+     "description": "画布项目 id"
+    },
+    "segmentId": {
+     "type": "string",
+     "description": "片段稳定 id；优先使用它定位片段"
+    },
+    "segmentIndex": {
+     "type": "integer",
+     "description": "兼容旧调用的片段下标；省略则运行首个未完成的片段"
+    },
+    "endSegmentId": {
+     "type": "string",
+     "description": "本次运行包含的最后一个 Clip；必须与预检时的取值一致"
+    },
+    "runFromCurrent": {
+     "type": "boolean",
+     "description": "是否从所选 Clip 连跑到段末；必须与预检时的取值一致，否则 planHash 不匹配"
+    },
+    "skipCompleted": {
+     "type": "boolean",
+     "description": "是否跳过已有结果的 Clip；必须与预检时的取值一致"
+    },
+    "forceRegenerate": {
+     "type": "boolean",
+     "description": "强制重新生成（不复用已有成片缓存）；预检传了它，这里也必须传同一个值"
+    },
+    "params": {
+     "type": "object",
+     "description": "设置类参数（aspectRatio/megapixels/steps/loraSlots 等）会在运行前自动写回 Clip 保存值，面板随之显示新值；aspectRatio 传裸比例（如 9:16）或完整标签均可，会自动归一"
+    }
+   },
+   "required": [
+    "projectId",
+    "nodeId"
+   ],
+   "additionalProperties": {}
+  },
+  "h3_preview_run": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "projectId": {
+     "type": "string"
+    },
+    "nodeId": {
+     "type": "string"
+    },
+    "nodeIds": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "segmentId": {
+     "type": "string"
+    },
+    "segmentIds": {
+     "type": "array",
+     "maxItems": 200,
+     "items": {
+      "type": "string",
+      "minLength": 1
+     }
+    },
+    "endSegmentId": {
+     "type": "string"
+    },
+    "runFromCurrent": {
+     "type": "boolean"
+    },
+    "skipCompleted": {
+     "type": "boolean"
+    },
+    "forceRegenerate": {
+     "type": "boolean"
+    },
+    "params": {
+     "type": "object"
+    },
+    "view": {
+     "type": "string",
+     "enum": [
+      "summary",
+      "full",
+      "diagnostics",
+      "reused"
+     ]
+    },
+    "pageSize": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 20,
+     "default": 10
+    },
+    "cursor": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "projectId"
+   ],
+   "additionalProperties": {}
+  },
+  "h3_get_task": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "taskId": {
+     "type": "string",
+     "description": "任务 id"
+    }
+   },
+   "required": [
+    "taskId"
+   ],
+   "additionalProperties": {}
+  },
+  "h3_status": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "projectId": {
+     "type": "string"
+    },
+    "nodeId": {
+     "type": "string"
+    },
+    "segmentId": {
+     "type": "string",
+     "description": "与 projectId 一起按 Clip 发现任务链"
+    },
+    "taskId": {
+     "type": "string",
+     "description": "直查任务（与 segmentId 路径二选一）"
+    }
+   },
+   "additionalProperties": false
+  },
+  "h3_run_all_clips": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "expectedPlanHash": {
+     "type": "string",
+     "description": "本次相同运行范围的 h3_preview_run planHash"
+    },
+    "idempotencyKey": {
+     "type": "string",
+     "description": "稳定运行幂等键；未知结果使用原键恢复"
+    },
+    "projectId": {
+     "type": "string",
+     "description": "画布项目 id"
+    },
+    "nodeIds": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "限定运行的节点 id;省略则运行全部 H3 节点"
+    },
+    "endSegmentId": {
+     "type": "string",
+     "description": "本次运行包含的最后一个 Clip；限定连续组范围"
+    },
+    "startSegmentId": {
+     "type": "string",
+     "description": "从该稳定 Clip id 起运行当前及后续片段；组中段须有匹配的上一段 AV 潜变量"
+    },
+    "skipCompleted": {
+     "type": "boolean",
+     "description": "是否跳过已有结果；默认 true，潜空间续写必须为 false"
+    },
+    "runFromCurrent": {
+     "type": "boolean",
+     "description": "是否从起点连跑到段末；默认 true。必须与预检取值一致，否则 planHash 不匹配"
+    },
+    "forceRegenerate": {
+     "type": "boolean",
+     "description": "强制重新生成（不复用已有成片缓存）；预检传了它，这里也必须传同一个值"
+    },
+    "params": {
+     "type": "object",
+     "description": "设置类参数（aspectRatio/megapixels/steps/loraSlots 等）会在运行前自动写回 Clip 保存值，面板随之显示新值；aspectRatio 传裸比例（如 9:16）或完整标签均可，会自动归一"
+    },
+    "waitForCompletion": {
+     "type": "boolean",
+     "description": "true=提交后在 MCP 内等到本批父任务终态，返回 wait.status(succeeded|partial|timeout|needs_confirmation)、outputs、pending、blocked；默认 false，提交后立即返回任务摘要"
+    },
+    "timeoutMs": {
+     "type": "integer",
+     "minimum": 1000,
+     "maximum": 1800000,
+     "description": "waitForCompletion=true 时的最长等待时间，默认 60000ms；超时返回 pending 与进度比例，原任务保留不重提"
+    },
+    "pollMs": {
+     "type": "integer",
+     "minimum": 250,
+     "maximum": 10000,
+     "description": "waitForCompletion=true 时的轮询间隔，默认 2000ms"
+    }
+   },
+   "required": [
+    "projectId"
+   ],
+   "additionalProperties": {}
+  }
+ }
+}

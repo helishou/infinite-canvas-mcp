@@ -37,13 +37,13 @@ test("前端技能广场覆盖四范围、分类、搜索排序、详情与安�
     assert.match(api, /fileToBase64/, "上传走 base64 JSON，复用现有 request 通道");
 });
 
-test("技能广场作为默认视图，原 Acheng 项目管理保留为可切换 Tab", () => {
+test("SkillsPage 直接渲染通用技能广场，不再内置 Acheng 项目管理", () => {
     const index = read("./index.tsx");
     assert.match(index, /import \{ SkillMarket \} from "\.\/market"/);
-    assert.match(index, /useState<"market" \| "acheng">\("market"\)/, "默认进入技能广场");
-    assert.match(index, /view === "market" \? <SkillMarket \/> : <AchengSkillManager \/>/, "两个视图都保留");
-    assert.match(index, /function AchengSkillManager\(\)/, "原项目管理逻辑未删");
-    assert.match(index, /data-testid="skills-view-switch"/);
+    assert.match(index, /export default function SkillsPage\(\)[\s\S]*<SkillMarket\s*\/>/, "SkillsPage 直接返回 SkillMarket");
+    assert.doesNotMatch(index, /AchengSkillManager/, "Acheng 项目管理组件已删除");
+    assert.doesNotMatch(index, /\/api\/acheng-skills/, "不再调用已下线的 acheng-skills 接口");
+    assert.doesNotMatch(index, /skills-view-switch/, "旧的广场/管理 Tab 切换已删除");
 });
 
 test("中英文案覆盖广场、范围、分类、安装与详情", () => {

@@ -42,9 +42,30 @@ export function buildReferenceIndex(source: Record<string, unknown>): ReferenceI
     const characters = new Map<string, string>();
     const props = new Map<string, string>();
     const scenes = new Map<string, string>();
+    // Explicit entity links reconcile the two registered ID domains. A
+    // display name shared by unrelated entities is not identity evidence.
+    const plans = rows(source.asset_plan);
+    const linkedEntity = new Map(plans.flatMap(row => {
+        const asset = text(row.asset_id ?? row.id), entity = text(row.entity_id);
+        return asset && entity ? [[asset, entity] as const] : [];
+    }));
+    const ambiguous = new Map<Map<string, string>, Set<string>>();
     const put = (map: Map<string, string>, name: unknown, id: unknown) => {
-        const n = text(name), key = text(id);
-        if (n && key && !map.has(n)) map.set(n, key);
+        const n = text(name), raw = text(id);
+        // Character/scene references use entity IDs; the canonical prop
+        // contract (ChapterBeat.propIds -> shotInputs.assetIds) uses asset IDs.
+        const key = map === props ? raw : linkedEntity.get(raw) || raw;
+        if (!key) return;
+        // Stable IDs remain valid even if their names are absent or ambiguous.
+        map.set(key, key);
+        if (raw !== key) map.set(raw, key);
+        if (!n) return;
+        const blocked = ambiguous.get(map) || new Set<string>();
+        ambiguous.set(map, blocked);
+        if (blocked.has(n)) return;
+        if (map.has(n) && map.get(n) !== key) { blocked.add(n); map.delete(n); }
+        else map.set(n, key);
+
     };
     for (const row of rows(source.character_registry)) {
         const id = text(row.id);
@@ -53,32 +74,34 @@ export function buildReferenceIndex(source: Record<string, unknown>): ReferenceI
             put(characters, typeof alias === "object" ? (alias as Record<string, unknown>).name : alias, id);
         }
     }
-    for (const card of rows(source.asset_cards)) {
-        const kind = text(card.asset_kind ?? card.kind).toLowerCase();
-        const id = text(card.id ?? card.asset_id);
-        if (kind === "character") put(characters, card.asset_name ?? card.name ?? card.character_name, id);
-        else if (kind === "scene") put(scenes, card.asset_name ?? card.name, id);
-        else if (kind === "prop" || kind === "asset") put(props, card.asset_name ?? card.name, id);
+    for (const row of rows(source.scene_registry)) put(scenes, row.name ?? row.scene_name, row.id);
+    for (const row of [...rows(source.asset_cards), ...plans]) {
+        const kind = text(row.asset_kind ?? row.kind).toLowerCase();
+        const id = text(row.id ?? row.asset_id ?? row.entity_id);
+        const name = row.asset_name ?? row.name ?? row.character_name;
+        if (kind === "character") put(characters, name, id);
+        else if (kind === "scene") put(scenes, name, id);
+        else if (kind === "prop" || kind === "asset") {
+            put(props, name, id);
+            const entity = text(row.entity_id) || linkedEntity.get(id);
+            // Permit a proven legacy entity ID as an alias, but do not
+            // conflate distinct prop assets sharing an entity or label.
+            if (entity && entity !== id) put(props, entity, id);
+        }
     }
-    for (const plan of rows(source.asset_plan)) {
-        const kind = text(plan.kind ?? plan.asset_kind).toLowerCase();
-        const id = text(plan.asset_id ?? plan.id ?? plan.entity_id);
-        if (kind === "character") put(characters, plan.asset_name ?? plan.name, id);
-        else if (kind === "prop" || kind === "asset") put(props, plan.asset_name ?? plan.name, id);
-        else if (kind === "scene") put(scenes, plan.asset_name ?? plan.name, id);
-    }
-    for (const scene of rows(source.scene_registry)) put(scenes, scene.name ?? scene.scene_name, scene.id);
-    // script_scenes 只兜底：它的 id 是剧本场次 ID，不是绑定参考图用的场景资产 ID。
+    // Script occurrence names are a last-resort locator; they must never
+    // disambiguate or override a registered scene asset.
     for (const epScene of rows(source.script_scenes)) {
-        const id = text(epScene.id);
-        put(scenes, epScene.scene_name ?? epScene.title ?? epScene.name, id);
-        put(scenes, epScene.scene_id, id);
+        const id = text(epScene.id), name = text(epScene.scene_name ?? epScene.title ?? epScene.name);
+        if (!scenes.has(name) && !ambiguous.get(scenes)?.has(name)) put(scenes, name, id);
+        const env = text(epScene.scene_id);
+        if (!scenes.has(env) && !ambiguous.get(scenes)?.has(env)) put(scenes, env, id);
     }
     return { characters, props, scenes };
 }
 
 const names = (value: unknown): string[] =>
-    (Array.isArray(value) ? value : []).map(item => text(typeof item === "object" ? (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label : item)).filter(Boolean);
+    (Array.isArray(value) ? value : []).map(item => text(item && typeof item === "object" ? (item as Record<string, unknown>).id ?? (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label : item)).filter(Boolean);
 
 /** 名字数组按白名单转 ID（保序去重，非法名字丢弃）；已是 ID 的原样保留（仍须在白名单值里）。 */
 function toIds(values: unknown, index: Map<string, string>): string[] {
@@ -100,14 +123,15 @@ function toIds(values: unknown, index: Map<string, string>): string[] {
  * 分镜 stage 早于 assets stage，写回那一刻索引可能为空；留痕让后续 prompts 阶段在资产齐全后
  * 用 parseHermesRefNames + buildReferenceIndex 兜底映射，避免引用被静默丢弃。
  */
-export function hermesRefNameTraces(shot: Record<string, unknown>): Record<string, unknown> {
-    const traces: Record<string, unknown> = {};
-    const characters = names(shot.characterNames ?? shot.character_ids ?? shot.characters);
-    const props = names(shot.propNames ?? shot.prop_ids ?? shot.props);
-    const scene = text(shot.sceneName ?? shot.scene_name);
+export function hermesRefNameTraces(shot: Record<string, unknown>, index: ReferenceIndex): Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName" | "hermesReferenceTraceMode"> {
+    const traces: Pick<ChapterBeat, "hermesCharacterNames" | "hermesPropNames" | "hermesSceneName" | "hermesReferenceTraceMode"> = {};
+    const characters = names(shot.characterIds ?? shot.character_ids ?? shot.characterNames ?? shot.characters).filter(name => !index.characters.has(name));
+    const props = names(shot.propIds ?? shot.prop_ids ?? shot.propNames ?? shot.props).filter(name => !index.props.has(name));
+    const scene = text(shot.sceneId ?? shot.scene_id ?? shot.sceneName ?? shot.scene_name);
     if (characters.length) traces.hermesCharacterNames = characters;
     if (props.length) traces.hermesPropNames = props;
     if (scene) traces.hermesSceneName = scene;
+    if (characters.length || props.length) traces.hermesReferenceTraceMode = "unresolved";
     return traces;
 }
 
@@ -141,6 +165,13 @@ export function hermesShotToBeat(shot: Record<string, unknown>, index: Reference
     const stripQuotes = (value: string) => value.trim().replace(/^[「『\u201C\u201D\uFF02'"]+|[」』\u201C\u201D\uFF02'"]+$/g, "").trim();
     const speaker = text(shot.speaker) || (quoted ? quoted[1].trim() : voiceNames[0]) || "";
     const dialogue = quoted ? stripQuotes(quoted[2]) : rawDialogue;
+    const cast = shot.characterIds ?? shot.character_ids ?? shot.characterNames ?? shot.characters;
+    // voiceNames lists speakers, not necessarily visible performers. Only
+    // infer off-screen speech when the author explicitly supplied the cast.
+    const explicitOffscreen = toIds(shot.offscreenCharacterIds ?? shot.offscreen_character_ids, index.characters);
+    const castFullyResolved = Array.isArray(cast) && names(cast).every(name => index.characters.has(name));
+    const voiceOnly = castFullyResolved ? toIds([...voiceNames, ...(speaker ? [speaker] : [])], index.characters) : [];
+    const offscreenCharacterIds = [...new Set([...explicitOffscreen, ...voiceOnly])].filter(id => !characterIds.includes(id));
     const beat: ChapterBeat = {
         title: text(shot.title) || "镜头",
         visual: text(shot.visual || shot.framePrompt),
@@ -151,6 +182,8 @@ export function hermesShotToBeat(shot: Record<string, unknown>, index: Reference
         ...(dialogue ? { dialogue } : {}),
         ...(speaker ? { speaker } : {}),
         ...(characterIds.length ? { characterIds } : {}),
+        ...(offscreenCharacterIds.length ? { offscreenCharacterIds } : {}),
+        ...hermesRefNameTraces(shot, index),
         ...(propIds.length ? { propIds } : {}),
         ...(sceneId ? { sceneId } : {}),
         ...(text(shot.size) ? { shotSize: text(shot.size) } : {}),

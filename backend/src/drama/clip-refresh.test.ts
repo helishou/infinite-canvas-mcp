@@ -49,11 +49,11 @@ test("current refresh receipt is the newest operation per Clip and remains owner
     db.close();
 });
 
-test("automatic Clip refresh advances once from continuity check through compile and reference sync", async () => {
+test("automatic Clip refresh synchronizes just the selected Clip once without a compiler", async () => {
     const { db, store } = makeStore();
     const source = director();
     const job = store.register("edit-1", 4, source, source, "CLIP_A");
-    let enqueues = 0, applications = 0;
+    let applications = 0;
     const service = {
         clipRefreshStore: () => store,
         get: () => ({ revision: 4, draft: { director: source } }),
@@ -64,17 +64,15 @@ test("automatic Clip refresh advances once from continuity check through compile
         checkContinuity: () => { throw new Error("a current continuity receipt should be reused"); },
     };
     const compilations = {
-        enqueue: () => { enqueues++; return { status: "succeeded", preparedId: "prepared-1" }; },
-        getCompilation: (_id: string, _owner: string, _operationId: string, view?: string) => view === "targets"
-            ? { items: [{ targetId: "CLIP_A", status: "ready" }], total: 1 }
-            : { status: "succeeded", preparedId: "prepared-1" },
-        apply: () => { applications++; return { revision: 5, sourceHash: "b".repeat(64), referenceSync: [{ targetId: "CLIP_A", status: "ready", referenceCount: 2 }] }; },
-    };
-    new ClipRefreshCoordinator(service as any, compilations as any, "owner").wake("EP");
+        prepareTargets: async (id: string, revision: number, targets: string[], _operationId: string, scope: unknown, options: unknown) => {
+            assert.deepEqual([id, revision, targets, scope, options], ["EP", 4, ["segment:CLIP_A"], undefined, { directClipSync: true }]);
+            applications++;
+            return { revision: 5, draft: { director: source }, referenceSync: [{ targetId: "CLIP_A", status: "ready", referenceCount: 2 }] };
+        },
+    };    new ClipRefreshCoordinator(service as any, compilations as any, "owner").wake("EP");
     await new Promise<void>(resolve => setImmediate(resolve));
     const current = store.get(job.compilationOperationId)!;
     assert.equal(current.status, "succeeded");
-    assert.equal(enqueues, 1);
     assert.equal(applications, 1);
     assert.equal(clipRefreshReceipt(current).mediaSubmitted, false);
     assert.equal(current.application.referenceSync[0].referenceCount, 2);
@@ -94,7 +92,7 @@ test("automatic Clip refresh is superseded when the target input changes and nev
         resolveSubjectPictureInputs: (_id: string, value: DirectorProduction) => value,
         targetOccupancy: () => [],
     };
-    const compilations = { enqueue: () => { enqueues++; return { status: "succeeded", preparedId: "unexpected" }; } };
+    const compilations = { prepareTargets: async () => { enqueues++; throw new Error("stale task must not execute"); } };
     const coordinator = new ClipRefreshCoordinator(service as any, compilations as any, "owner");
     coordinator.wake("EP");
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -103,7 +101,7 @@ test("automatic Clip refresh is superseded when the target input changes and nev
     db.close();
 });
 
-test("automatic Clip refresh carries the compiler target diagnostic instead of replacing it with a generic not-ready error", async () => {
+test("automatic Clip refresh carries the target diagnostic instead of replacing it with a generic not-ready error", async () => {
     const { db, store } = makeStore();
     try {
         const source = director(), entry = store.register("edit-diagnostic", 4, source, source, "CLIP_A");
@@ -113,13 +111,9 @@ test("automatic Clip refresh carries the compiler target diagnostic instead of r
             resolveSubjectPictureInputs: (_id: string, value: DirectorProduction) => value,
             targetOccupancy: () => [],
         };
-        const compilations = {
-            enqueue: () => ({ status: "succeeded", preparedId: "prepared-not-ready" }),
-            getCompilation: (_id: string, _owner: string, _operationId: string, view?: string) => view === "targets"
-                ? { items: [{ targetId: "CLIP_A", status: "blocked", diagnostics: [{ code: "INVALID_SUBJECT_SOURCE", path: "shots.S1.camera", message: "framing is required" }] }], total: 1 }
-                : { status: "succeeded", preparedId: "prepared-not-ready" },
-        };
-        new ClipRefreshCoordinator(service as any, compilations as any, "owner").wake("EP");
+            const compilations = {
+            prepareTargets: async () => ({ revision: 4, draft: { director: source }, referenceSync: [{ targetId: "CLIP_A", status: "blocked", diagnostics: [{ code: "INVALID_SUBJECT_SOURCE", path: "shots.S1.camera", message: "framing is required" }] }] }),
+        };        new ClipRefreshCoordinator(service as any, compilations as any, "owner").wake("EP");
         await new Promise<void>(resolve => setImmediate(resolve));
         assert.equal(store.get(entry.compilationOperationId)?.status, "blocked");
         assert.deepEqual(store.get(entry.compilationOperationId)?.diagnostics, [{ code: "INVALID_SUBJECT_SOURCE", path: "shots.S1.camera", message: "framing is required" }]);
@@ -152,11 +146,11 @@ test("a parent edit operation returns one aggregated status for all its targeted
   assert.equal(summary.targetCount, 2);
   assert.equal(summary.status, "running");
   assert.deepEqual(summary.counts, { ready: 1, running: 1, blocked: 0, failed: 0 });
-  assert.deepEqual(summary.phases, { source: "saved", compilation: "running", application: "pending", mediaSubmitted: false });
+  assert.deepEqual(summary.phases, { source: "saved", refresh: "running", application: "pending", mediaSubmitted: false });
   assert.deepEqual(summary.targets.map((item: any) => item.segmentId), ["CLIP_A", "CLIP_B"]);
   assert.equal(summary.mediaSubmitted, false);
   const one: any = coordinator.inspect("EP", first.operationId);
-  assert.deepEqual(one.phases, { source: "saved", compilation: "succeeded", application: "ready", mediaSubmitted: false });
+  assert.deepEqual(one.phases, { source: "saved", refresh: "succeeded", application: "ready", mediaSubmitted: false });
   assert.deepEqual(one.referenceSync.map((item: any) => item.targetId), ["CLIP_A"], "a per-Clip receipt never carries unrelated sync blockers");
  } finally { db.close(); }
 });
@@ -175,7 +169,6 @@ test("异步校验期间被其它编辑改写时按退避重排同一 operationI
     const source = director();
     const entry = store.register("edit-conflict", 4, source, source, "CLIP_A");
     const enqueues: string[] = [];
-    let applies = 0;
     const service = {
         clipRefreshStore: () => store,
         get: () => ({ revision: 4, draft: { director: source } }),
@@ -183,23 +176,17 @@ test("异步校验期间被其它编辑改写时按退避重排同一 operationI
         targetOccupancy: () => [],
     };
     const compilations = {
-        enqueue: (_id: string, _owner: string, operationId: string) => { enqueues.push(operationId); return { status: "succeeded", preparedId: `prepared-${enqueues.length}` }; },
-        getCompilation: (_id: string, _owner: string, _operationId: string, view?: string) => view === "targets"
-            ? { items: [{ targetId: "CLIP_A", status: "ready" }], total: 1 }
-            : { status: "succeeded", preparedId: `prepared-${enqueues.length}` },
-        apply: () => {
-            applies++;
-            if (applies === 1) throw new Error("SOURCE_CHANGED_DURING_VALIDATION: 制作依赖在异步校验期间变化，请重试");
-            return { revision: 5, sourceHash: "b".repeat(64), referenceSync: [{ targetId: "CLIP_A", status: "ready", referenceCount: 1 }] };
+        prepareTargets: async (_id: string, _revision: number, _targets: string[], operationId: string) => {
+            enqueues.push(operationId);
+            if (enqueues.length === 1) throw new Error("SOURCE_CHANGED_DURING_VALIDATION: 制作依赖在异步校验期间变化，请重试");
+            return { revision: 5, draft: { director: source }, referenceSync: [{ targetId: "CLIP_A", status: "ready", referenceCount: 1 }] };
         },
-    };
-    const coordinator = new ClipRefreshCoordinator(service as any, compilations as any, "owner");
+    };    const coordinator = new ClipRefreshCoordinator(service as any, compilations as any, "owner");
     coordinator.wake("EP");
     await new Promise<void>(resolve => setImmediate(resolve));
     const retried = store.get(entry.operationId)!;
     assert.equal(retried.status, "queued", "瞬时冲突不应落成终态 failed");
     assert.equal(retried.attempts, 1);
-    assert.equal(retried.compileOperationId, `${entry.compilationOperationId}:r1`, "重排必须换编译 id，否则同 id 幂等重放拿不到新结果");
     assert.equal(retried.diagnostics[0].code, "CLIP_REFRESH_RETRY_SCHEDULED");
     assert.ok(Date.parse(retried.nextAttemptAt!) > Date.now());
     // 退避等待期内再次唤醒不推进
@@ -231,13 +218,8 @@ test("重排次数用尽后仍然失败，不会无限重试", async () => {
         targetOccupancy: () => [],
     };
     const compilations = {
-        enqueue: () => ({ status: "succeeded", preparedId: "prepared" }),
-        getCompilation: (_id: string, _owner: string, _operationId: string, view?: string) => view === "targets"
-            ? { items: [{ targetId: "CLIP_A", status: "ready" }], total: 1 }
-            : { status: "succeeded", preparedId: "prepared" },
-        apply: () => { throw new Error("SOURCE_CHANGED_DURING_VALIDATION: 一直冲突"); },
-    };
-    const coordinator = new ClipRefreshCoordinator(service as any, compilations as any, "owner");
+        prepareTargets: async () => { throw new Error("SOURCE_CHANGED_DURING_VALIDATION: 一直冲突"); },
+    };    const coordinator = new ClipRefreshCoordinator(service as any, compilations as any, "owner");
     for (let attempt = 0; attempt < 5; attempt++) {
         const pending = store.get(entry.operationId)!;
         if (pending.nextAttemptAt) { pending.nextAttemptAt = new Date(Date.now() - 1).toISOString(); store.save(pending); }
@@ -248,4 +230,28 @@ test("重排次数用尽后仍然失败，不会无限重试", async () => {
     assert.equal(settled.status, "failed");
     assert.equal(settled.attempts, 3);
     db.close();
+});
+
+test("restart restores the committed preparation before comparing stale inputs", async () => {
+    const { db, store } = makeStore();
+    try {
+        const source = director();
+        const entry = store.register("edit-recovered", 4, source, source, "CLIP_A");
+        entry.status = "applying";
+        store.save(entry);
+        const service = {
+            clipRefreshStore: () => store,
+            clipRefreshPreparationReceipt: (id: string, operationId: string) => {
+                assert.equal(id, "EP");
+                assert.equal(operationId, `clip-input-sync:${entry.compilationOperationId}`);
+                return { revision: 5, draft: { director: source }, referenceSync: [{ targetId: "CLIP_A", status: "ready" }] };
+            },
+            get: () => { assert.fail("a committed receipt must be recovered before checking the current draft"); },
+        };
+        const runner = { prepareTargets: () => { assert.fail("a committed preparation must not run again"); } };
+        new ClipRefreshCoordinator(service as any, runner as any, "owner").recover();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.equal(store.get(entry.operationId)?.status, "succeeded");
+        assert.equal(store.get(entry.operationId)?.application.revision, 5);
+    } finally { db.close(); }
 });

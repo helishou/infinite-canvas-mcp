@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
-import { markProductionEntry, productionPresentationPath, productionTarget, productionLocationKey } from "@/lib/production-navigation";
+import { productionPresentationPath, productionTarget, productionLocationKey } from "@/lib/production-navigation";
 import { fetchProductionReadiness } from "@/services/backend-api";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
@@ -40,6 +40,10 @@ export function ProductionFollowController() {
                 useProductionFollowStore.getState().pause("Backend 当前工作目标已变化；请确认后恢复跟随");
                 return;
             }
+            // A successful, identity-checked read clears only the transient read
+            // failure. Unsaved edits and dialogs remain independent navigation guards.
+            useProductionFollowStore.getState().setGuardReason("backend", "");
+            if (!stillCurrent()) return;
             useProductionFollowStore.getState().setPresentation(presentation);
             const latest = useProductionFollowStore.getState();
             if (!latest.following || latest.guardReason) {
@@ -51,7 +55,6 @@ export function ProductionFollowController() {
                 id: canvas.dataset.canvasProjectId || "",
                 path: productionLocationKey(location.pathname, location.search),
             } : undefined, active.destination);
-            if (path.startsWith("/director/")) markProductionEntry();
             if (path !== productionLocationKey(location.pathname, location.search)) {
                 latest.expectPath(path);
                 navigate(path, { replace: true });
@@ -101,7 +104,7 @@ export function ProductionFollowController() {
             if (latestPresentation?.taskId && payload?.type === "task.updated" && payload.entityId === latestPresentation.taskId && payload.payload?.status && !["queued", "running"].includes(payload.payload.status)) void refreshPresentation(Symbol());
             if (latestPresentation?.taskId && payload?.type === "canvas.updated" && payload.entityId === latestPresentation.canvasId && payload.payload?.operations?.some(op => op.nodeId === latestPresentation.nodeId && op.segmentId !== latestPresentation.segmentId && ["running", "loading"].includes(op.patch?.status || ""))) void refreshPresentation(Symbol());
         };
-        const resume = () => { forceFocus.current = true; void refreshPresentation(); };
+        const resume = () => { forceFocus.current = true; void refreshPresentation(Symbol()); };
         window.addEventListener("backend-event", refresh);
         window.addEventListener("backend-connected", resume);
         window.addEventListener("production-follow-resume", resume);

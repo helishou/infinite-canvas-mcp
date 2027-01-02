@@ -116,10 +116,11 @@ try {
     assert.deepEqual(writes.map(({ ops }) => ops[0].segments.map(segment => segment.shot_ids.length)), [[1, 3], [2, 2], [3, 1]]);
     assert.equal(await page.locator('[data-studio-video="1"]').count(), 0);
     await page.locator("[data-studio-segment-cover]").first().click();
+    await page.locator("[data-studio-history-toggle]").click();
     const history = page.locator('[data-studio-version="canvas:video:old-seg1"]');
     await history.getByText("设为当前").waitFor();
     await history.getByText("预览").click();
-    const preview = page.locator("[data-studio-version-preview-modal] video");
+    const preview = page.locator("[data-studio-inline-history-preview] video");
     await preview.waitFor();
     assert.match(await preview.getAttribute("src"), /old-seg1/);
     assert.equal(writes.length, 3);

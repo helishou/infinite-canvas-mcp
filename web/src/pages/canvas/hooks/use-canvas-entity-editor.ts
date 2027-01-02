@@ -63,7 +63,7 @@ export function useCanvasEntityEditor({ projectId, setNodes, setSelectedNodeIds,
     const { t } = useTranslation();
     const [editor, setEditor] = useState<EntityEditor | null>(null);
     const open = useCallback((node: CanvasNodeData) => {
-        if (isEntityAssetNode(node)) setEditor({ type: node.type, nodeId: node.id });
+        if (isEntityAssetNode(node) && !node.metadata?.sharedAssetHistoricalAlias) setEditor({ type: node.type, nodeId: node.id });
     }, []);
     const close = useCallback(() => setEditor(null), []);
 

@@ -1,3 +1,5 @@
+import { ASSET_LIBRARY_PATH, ASSET_LIBRARY_BATCH_PATH, assetLibraryPath, assetLibraryItemPath, type AssetScope, type AssetWriteContext, type AssetWriteReceipt } from "../canvas/asset-library-api.js";
+import { canvasOpsPath, canvasCommandBody } from "../canvas/collaboration-api.js";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -6,10 +8,10 @@ import type { ProductionDiagnostic, ProductionNextAction } from "../drama/produc
 import type { RuntimeTask, RuntimeTaskEvent } from "./types.js";
 import type {
   CanvasGenerationCommand,
-  CanvasGenerationStartResult,
+  CanvasGenerationStartResult, CanvasGenerationBatchInput, CanvasGenerationBatchResult, H3ConfirmationInput, H3StopBinding, H3ReleasedBinding,
 } from "../canvas/generation-contract.js";
 import {
-  CANVAS_GENERATION_PATH,
+  CANVAS_GENERATION_PATH, CANVAS_GENERATION_BATCH_PATH, H3_EXECUTION_PREVIEW_PATH, canvasTaskListPath, canvasTaskReceiptPath, type CanvasTaskQuery,
   CANVAS_TASKS_PATH,
   canvasTaskActionPath,
   canvasTaskPath,
@@ -22,6 +24,8 @@ export type BackendClientErrorKind =
   | "timeout"
   | "cancelled"
   | "invalid_response";
+
+export type H3StatusQuery = { h3: true; scope?: { projectId: string; nodeId: string; segmentId: string } };
 
 export class BackendClientError extends Error {
   readonly kind: BackendClientErrorKind;
@@ -114,7 +118,9 @@ function errorPayload(value: unknown) {
     diagnostics: Array.isArray(body.diagnostics) ? body.diagnostics as ProductionDiagnostic[] : undefined,
     nextActions: Array.isArray(body.nextActions) ? body.nextActions as ProductionNextAction[] : undefined,
     // 未识别的结构化上下文字段（details）只在确实是对象时透传，避免把字符串错误体当成上下文。
-    details: body.details && typeof body.details === "object" && !Array.isArray(body.details) ? body.details as Record<string, unknown> : undefined,
+    details: Array.isArray(body.failures)
+      ? { ...(body.details && typeof body.details === "object" && !Array.isArray(body.details) ? body.details : {}), failures: body.failures }
+      : body.details && typeof body.details === "object" && !Array.isArray(body.details) ? body.details as Record<string, unknown> : undefined,
   };
 }
 
@@ -147,6 +153,8 @@ export class BackendClient {
   /** 读请求 15s；写请求按耗时预算放宽，避免把仍在进行的写误报为超时。 */
   private timeoutFor(method: string, path: string): number {
     if (method === "GET") return 15_000;
+    if (/\/final\/recompose$/.test(path)) return 330_000;
+    if (/\/director-visual-inspection$/.test(path)) return 180_000;
     if (/\/production\/ops|\/compile|apply-compilation|scene-work/.test(path)) return 90_000;
     return 30_000;
   }
@@ -321,6 +329,18 @@ export class BackendClient {
     return Array.isArray(data.episodes) ? data.episodes : [];
   }
 
+  async searchDramaEpisodes(keyword: string, page = 1, pageSize = 20, dramaId?: string) {
+    const params = new URLSearchParams({ keyword, page: String(page), pageSize: String(pageSize) });
+    if (dramaId) params.set("dramaId", dramaId);
+    return this.get<{
+      ok: boolean; keyword: string; page: number; pageSize: number; hasMore: boolean;
+      matches: Array<{
+        dramaId: string; dramaName: string; episodeId: string | null; episodeNumber: number | null;
+        episodeTitle: string | null; canvasId: string | null; matchedBy: "drama-name" | "episode-title" | "drama-tag" | "outline-text";
+      }>;
+    }>(`/drama/projects/search?${params}`);
+  }
+
   async listDramaEpisodeSummaries(dramaId: string, page: number, pageSize: number) {
     return this.get<{
       ok: boolean; dramaId: string; total: number; page: number; pageSize: number;
@@ -404,7 +424,7 @@ export class BackendClient {
       project?: Record<string, unknown>;
       revision?: number;
       operationResults?: unknown[];
-    }>(`/canvas/projects/${encodeURIComponent(projectId)}/ops`, {
+    }>(canvasOpsPath(projectId), canvasCommandBody({
       expectedRevision,
       operations,
       operationId,
@@ -414,7 +434,7 @@ export class BackendClient {
         label: "Canvas Agent",
       },
       ...(mcpCommand ? { mcpCommand } : {}),
-    }, signal);
+    }), signal);
     if (!data.project)
       throw new Error(`Backend canvas ops returned no project: ${projectId}`);
     return {
@@ -439,7 +459,7 @@ export class BackendClient {
   }
 
   async commitMcpAssetCommand(input: { operationId: string; tool: string; request: unknown; assets: Array<Record<string, unknown>> }) {
-    return this.post<Record<string, unknown>>("/canvas/assets/mcp-upsert-batch", input);
+    return this.post<Record<string, unknown>>(ASSET_LIBRARY_BATCH_PATH, input);
   }
 
   async diagnoseCanvasProject(projectId: string) {
@@ -451,10 +471,19 @@ export class BackendClient {
     }>(`/canvas/projects/${encodeURIComponent(projectId)}/diagnostics`);
   }
 
+  /**
+   * h3-run 一律按「作者已手工保存输入」提交：后端在 Agent 持有本集创作权时要求显式纯执行
+   * （native-generation.ts 的 EXECUTION_ONLY_MODE_REQUIRED），网页端在 startCanvasGeneration
+   * 里补同一字段，这里补齐 MCP 侧，两个入口共用一条命令。
+   */
+  private manualH3Run<T extends CanvasGenerationCommand>(command: T): T {
+    return command.operation === "h3-run" ? { ...command, manualSavedInput: true } : command;
+  }
+
   async canvasRunGeneration(input: CanvasGenerationCommand) {
     const data = await this.post<{ ok: boolean } & CanvasGenerationStartResult>(
       CANVAS_GENERATION_PATH,
-      input,
+      this.manualH3Run(input),
     );
     if (!data.task && !data.taskId)
       throw new BackendClientError(
@@ -469,35 +498,47 @@ export class BackendClient {
     return data;
   }
 
+  async canvasRunGenerationBatch(input: CanvasGenerationBatchInput, signal?: AbortSignal) {
+    try {
+      const command = input.command ? { ...input, command: this.manualH3Run(input.command) } : input;
+      return await this.post<CanvasGenerationBatchResult>(CANVAS_GENERATION_BATCH_PATH, command, signal);
+    } catch (error) {
+      if (error instanceof BackendClientError && error.status === 400 && Array.isArray(error.details?.failures)) {
+        return { ok: false, tasks: [], failures: error.details.failures as CanvasGenerationBatchResult["failures"] };
+      }
+      throw error;
+    }
+  }
+
   async previewH3Generation(input: CanvasGenerationCommand) {
-    return this.post<import('../canvas/generation-contract.js').H3ExecutionPreview>('/canvas/generation/h3-preview', input);
+    return this.post<import('../canvas/generation-contract.js').H3ExecutionPreview>(H3_EXECUTION_PREVIEW_PATH, this.manualH3Run(input));
   }
 
   // ── Assets ───────────────────────────────────────────────────────────
 
-  async listAssets(options: { kind?: string; folderId?: string } = {}) {
-    const params = new URLSearchParams();
-    if (options.kind) params.set("kind", options.kind);
-    if (options.folderId) params.set("folderId", options.folderId);
-    const qs = params.toString();
+  async listAssets(options: AssetScope = {}) {
     const data = await this.get<{
       ok: boolean;
       assets?: unknown[];
       folders?: unknown[];
-    }>(`/canvas/assets${qs ? `?${qs}` : ""}`);
+    }>(assetLibraryPath(options));
     return { assets: data.assets || [], folders: data.folders || [] };
+  }
+
+  patchAsset(id: string, patch: Record<string, unknown>, context: AssetWriteContext) {
+    return this.patch<AssetWriteReceipt>(assetLibraryItemPath(id), { ...patch, ...context });
   }
 
   async upsertAsset(asset: Record<string, unknown>) {
     const data = await this.post<{ asset?: Record<string, unknown> }>(
-      "/canvas/assets",
+      ASSET_LIBRARY_PATH,
       asset,
     );
     return data.asset || asset;
   }
 
   async replaceAssets(assets: unknown[], folders: unknown[]) {
-    return this.put<{ ok: boolean }>("/canvas/assets", { assets, folders });
+    return this.put<{ ok: boolean }>(ASSET_LIBRARY_PATH, { assets, folders });
   }
 
   /** 本地图像计算：只传媒体库 storageKey，由 Backend 读字节并计算。 */
@@ -638,13 +679,13 @@ export class BackendClient {
   // ── Tasks ────────────────────────────────────────────────────────────
 
   async getTask(
-    id: string,
+    id: string, view: "full" | "receipt" = "full",
   ): Promise<{ task: RuntimeTask; events: RuntimeTaskEvent[] }> {
     const data = await this.get<{
       ok: boolean;
       task?: RuntimeTask;
       events?: RuntimeTaskEvent[];
-    }>(canvasTaskPath(id));
+    }>(view === "receipt" ? canvasTaskReceiptPath(id) : canvasTaskPath(id));
     if (!data.task)
       throw new BackendClientError(
         `Backend ${canvasTaskPath(id)} returned no task`,
@@ -665,6 +706,7 @@ export class BackendClient {
       response = await fetch(`${this.backendUrl}${path}`, {
         headers: { accept: "text/event-stream", authorization: `Bearer ${this.backendToken}` },
         signal,
+        redirect: "error",
       });
     } catch (error) {
       throw new BackendClientError(`Backend GET /events failed`, {
@@ -721,38 +763,11 @@ export class BackendClient {
   }
 
   async listTasks(
-    options: {
-      status?: string;
-      kind?: string;
-      model?: string;
-      scope?: "all" | "canvas" | "image" | "video";
-      projectId?: string;
-      nodeIds?: string[];
-      segmentIds?: string[];
-      taskId?: string;
-      taskIds?: string[];
-      limit?: number;
-      offset?: number;
-    } = {},
+    options: CanvasTaskQuery = {},
     signal?: AbortSignal,
   ) {
-    const query = new URLSearchParams();
-    if (options.status) query.set("status", options.status);
-    if (options.kind) query.set("kind", options.kind);
-    if (options.model) query.set("model", options.model);
-    if (options.scope) query.set("scope", options.scope);
-    if (options.projectId) query.set("projectId", options.projectId);
-    if (options.nodeIds?.length)
-      query.set("nodeIds", options.nodeIds.join(","));
-    if (options.segmentIds?.length)
-      query.set("segmentIds", options.segmentIds.join(","));
-    if (options.taskId) query.set("taskId", options.taskId);
-    if (options.taskIds?.length)
-      query.set("taskIds", options.taskIds.join(","));
-    if (options.limit) query.set("limit", String(options.limit));
-    if (options.offset) query.set("offset", String(options.offset));
     const data = await this.get<{ tasks?: RuntimeTask[] }>(
-      `${CANVAS_TASKS_PATH}${query.size ? `?${query.toString()}` : ""}`,
+      canvasTaskListPath(options),
       signal,
     );
     return data.tasks || [];
@@ -778,10 +793,12 @@ export class BackendClient {
     return data.task;
   }
 
-  async cancelTask(id: string): Promise<RuntimeTask> {
-    const data = await this.post<{ ok: boolean; task?: RuntimeTask }>(
-      canvasTaskActionPath(id, "cancel"),
-    );
+  async stopTask(id: string, binding?: H3StopBinding) {
+    return this.post<{ ok: boolean; task?: RuntimeTask; releasedBinding?: H3ReleasedBinding }>(canvasTaskActionPath(id, "cancel"), binding ? { binding } : undefined);
+  }
+
+  async cancelTask(id: string, binding?: H3StopBinding): Promise<RuntimeTask> {
+    const data = await this.stopTask(id, binding);
     if (!data.task)
       throw new Error(`backend task cancel returned no task: ${id}`);
     return data.task;
@@ -805,7 +822,7 @@ export class BackendClient {
     return data.task;
   }
 
-  async resolveH3Confirmation(id: string, request: { action: "confirm" | "keep_first_pass" | "discard"; segmentId: string; expectedRevision: number; postpassParams?: Record<string, unknown> }): Promise<RuntimeTask> {
+  async resolveH3Confirmation(id: string, request: H3ConfirmationInput): Promise<RuntimeTask> {
     const data = await this.post<{ ok: boolean; task?: RuntimeTask }>(h3ConfirmationPath(id), request);
     if (!data.task) throw new Error(`backend H3 confirmation returned no task: ${id}`);
     return data.task;
@@ -873,14 +890,15 @@ export class BackendClient {
 
   // ── ComfyUI Bridge（总后台权威 /comfy/*） ─────────────────────────────
 
-  async comfyStatus(): Promise<Record<string, unknown>> {
+  async comfyStatus(query?: H3StatusQuery): Promise<Record<string, unknown>> {
+    const search = query ? `?${new URLSearchParams({ h3: "1", ...query.scope })}` : "";
     const data = await this.get<{
       ok: boolean;
       connected?: boolean;
       url?: string;
       error?: string | null;
       [k: string]: unknown;
-    }>("/comfy/status");
+    }>(`/comfy/status${search}`);
     return data as Record<string, unknown>;
   }
 

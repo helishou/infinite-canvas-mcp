@@ -5,11 +5,14 @@ import type { BackendDatabase } from "../db.js";
 import type { CanvasCommandContext } from "../canvas/collaboration.js";
 import { directorHash, withoutDirectorProjection } from "./director.js";
 import { productionModeFromH3TaskMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
+import { invalidateEpisodePrompts } from "./production-edit/prompt-invalidation.js";
 import { SourceHistory } from "./production-edit/source-history.js";
 import { isOwnedH3ExecutionNode, type SegmentExecutionOwner } from "./segment-execution.js";
 import { pruneUnboundClipVideoModels } from "./studio-clip-video-models.js";
+import { cleanupDeletedClipFromDraft } from "./production-scene-archive.js";
 
 const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) : [];
+const idsOf = (value: unknown): string[] => Array.isArray(value) ? value.map(String) : [];
 const record = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 
 type Owner = SegmentExecutionOwner & { table: string; column: string };
@@ -111,18 +114,35 @@ export function syncH3ProductionEdits(
     if (!draft.director || !isSubjectPromptAssembly(draft.director.source)) return [];
 
     const director = draft.director, source = director.source;
-    const prior = { ...source };
+    const prior = structuredClone(source);
     const revision = row.revision + 1;
+    // 画布删掉正式 Clip 段时，连同该段独占的镜头 / shotInputs / keyframes / 边界一并清理；
+    // 仅 syncStructure 重写 segments 会在制作台留下无 Clip 归属的孤立镜头。
+    const beforeTargets = new Set([...beforeSegs.values()].flat().map(target).filter(Boolean));
+    const afterTargets = new Set([...afterSegs.values()].flat().map(target).filter(Boolean));
+    const previousClips = rows(source.segments).map(segment => String(segment.id));
+    const retainedShots = new Set(rows(source.segments)
+        .filter(segment => afterTargets.has(String(segment.id)))
+        .flatMap(segment => idsOf(segment.shot_ids)));
+    let removedClips = false;
+    for (const deletedTarget of beforeTargets) {
+        if (afterTargets.has(deletedTarget)) continue;
+        const segment = rows(source.segments).find(item => String(item.id) === deletedTarget);
+        if (!segment) continue;
+        const shotIds = new Set(idsOf(segment.shot_ids).filter(id => !retainedShots.has(id)));
+        if (cleanupDeletedClipFromDraft(draft, deletedTarget, previousClips, shotIds)) removedClips = true;
+    }
     const moved = structure && syncStructure(source, beforeSegs, afterSegs);
-    if (moved) {
+    if (moved || removedClips) {
         const history = new SourceHistory(db.db, owner);
         history.ensureBaseline(row.revision, prior);
         history.recordChanges(prior, source, revision, operationId);
         if (owner.kind === "episode") pruneUnboundClipVideoModels(db, owner.id, source.segments);
     }
     const switched = modes.size && synchronizeDirectorModesFromH3(director, after, owner, modes);
-    if (!switched && !moved) return [];
-    if (!switched) director.sourceHash = directorHash(source);
+    if (!switched && !moved && !removedClips) return [];
+    if (owner.kind === "episode") invalidateEpisodePrompts(db, owner.id, prior, source);
+    if (!switched && !removedClips) director.sourceHash = directorHash(source);
     director.executionAuthorized = false;
     for (const artifact of director.artifacts ?? []) {
         if (artifact.status === "ready" && !compilationArtifactFreshness(director, artifact).current) artifact.status = "stale";

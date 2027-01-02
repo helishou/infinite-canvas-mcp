@@ -1,140 +1,82 @@
-import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { DatabaseSync } from "node:sqlite";
+import { decodeStoredJson } from "../json-storage.js";
+import { readOrderedNodes, readProjectHeader } from "../stores/canvas-project-storage.js";
 
-import { DB_FILE } from "../config.js";
-import { readRawProject } from "../stores/canvas-project-storage.js";
-import { iterateRawProjects } from "../stores/canvas-project-storage.js";
-
-// 共享素材库的资产记录（assets 表，带 metadata.sharedAssetSource）如果其源画布
-// （sharedAssetSource.sourceProjectId）或源节点（sourceNodeId）已不存在，则记录悬空。
-//
-// 运行时时 Backend 的读取入口（listAssets / listAssetsPage）会自动清除「悬空且无存活画布引用」
-// 的记录（drama-asset-library.ts 的 purgeOrphanedSharedAssets），本脚本是同样的不变量在
-// 后端停止时的离线版本：
-//   默认          — dry-run，打印计划；仍被引用的孤儿标记 missing（与 runtime 占位投影一致）。
-//   --apply       — 执行标记/解除标记，留改动前快照。
-//   --purge       — 额外删除「悬空且无任何 sharedAssetReference/sharedAssetOrigin 引用」的记录行。
-// 脚本幂等：可反复运行、可接入定时任务。建议在后端停止时执行，避免与应用写请求交错。
-const apply = process.argv.includes("--apply");
-const purge = process.argv.includes("--purge");
-
-interface PlanRow {
-    id: string;
-    kind: string;
-    title: string;
-    sourceProjectId: string;
-    sourceNodeId: string;
-    action: "mark_missing" | "clear_missing" | "purge";
-    reason?: "source_project_missing" | "source_node_missing";
+type Row = Record<string, unknown>;
+type Diagnostic = {
+    id: string; kind: string; title: string;
+    sourceProjectId?: string; sourceNodeId?: string;
+    status: "valid" | "dangling" | "unresolved" | "stale_missing_flag";
+    reason?: string; legacyMissingFlag: boolean;
+};
+/**
+ * A missing source does NOT establish that its directory row is disposable.
+ * Frozen tasks, published versions, archived consumers and legacy addresses may
+ * depend on it even when no current canvas is linked. This diagnostic never
+ * attempts to prove absence of references, mark metadata, or delete rows.
+ */
+export function auditDanglingSharedAssets(db: DatabaseSync) {
+    const group: Diagnostic[] = [];
+    const sources = new Map<string, { nodeIds: Set<string>; error?: string; exists: boolean }>();
+    const getProject = (id: string) => {
+        if (!sources.has(id)) {
+            try {
+                const header = readProjectHeader(db, id);
+                sources.set(id, { exists: Boolean(header), nodeIds: new Set(header ? readOrderedNodes(db, id).map(n => String(n.id)) : []) });
+            } catch { sources.set(id, { exists: true, nodeIds: new Set(), error: "source_project_storage_unrecognized" }); }
+        }
+        return sources.get(id)!;
+    };
+    for(const r of db.prepare("SELECT id,kind,title,metadata_json,drama_id FROM assets ORDER BY id").iterate() as Iterable<Row>) {
+        let meta: Row;
+        const entry: Diagnostic = { id:String(r.id),kind:String(r.kind),title:String(r.title),status:"unresolved",legacyMissingFlag:false };
+        try { meta=decodeStoredJson<Row>(r.metadata_json); }
+        catch { group.push({...entry,reason:"asset_metadata_unrecognized"});continue; }
+        if(!meta || typeof meta!=="object"||Array.isArray(meta)) {group.push({...entry,reason:"asset_metadata_unrecognized"});continue;}
+        if(!Object.hasOwn(meta,"sharedAssetSource"))continue;
+        entry.legacyMissingFlag=meta.sharedAssetMissing===true;
+        const s=meta.sharedAssetSource;
+        if(!s||typeof s!=="object"||Array.isArray(s)) { group.push({...entry,reason:"source_address_unrecognized"});continue; }
+        const src=s as Row, project=src.sourceProjectId, node=src.sourceNodeId;
+        if(typeof project!=="string"||!project||typeof node!=="string"||!node||typeof src.dramaId!=="string"||!src.dramaId||typeof src.assetId!=="string"||!src.assetId) {
+            group.push({...entry,reason:"source_address_incomplete"});continue;
+        }
+        entry.sourceProjectId=project;entry.sourceNodeId=node;
+        const owner = db.prepare("SELECT folder_id FROM drama_projects WHERE shared_asset_canvas_id=?").all(project);
+        if (src.dramaId!==r.drama_id || (owner.length && (owner.length!==1 || owner[0].folder_id!==src.dramaId))) {
+            group.push({...entry,reason:"source_owner_conflict"});continue;
+        }
+        const actual=getProject(project);
+        if(actual.error){group.push({...entry,reason:actual.error});continue;}
+        if(!actual.exists){group.push({...entry,status:"dangling",reason:"source_project_missing"});continue;}
+        if(!owner.length && !db.prepare("SELECT folder_id FROM drama_projects WHERE folder_id=? AND shared_asset_canvas_id=?").get(src.dramaId,project)){
+            group.push({...entry,reason:"source_owner_unverified"});continue;
+        }
+        if(!actual.nodeIds.has(node)){group.push({...entry,status:"dangling",reason:"source_node_missing"});continue;}
+        group.push({...entry,status:entry.legacyMissingFlag?"stale_missing_flag":"valid"});
+    }
+    const summary = { total:group.length, valid:group.filter(r=>r.status==="valid").length, dangling:group.filter(r=>r.status==="dangling").length,
+        unresolved:group.filter(r=>r.status==="unresolved").length, staleMissingFlag:group.filter(r=>r.status==="stale_missing_flag").length, purged:0 };
+    return {ok:true,dryRun:true,applied:false,summary,entries:group,
+        next:"Use pnpm shared-identity:audit / plan; only explicitly prepared, verified rehearsal copies support apply. Preserve all legacy rows and historical addresses."};
 }
-
-function projectNodes(db: DatabaseSync, projectId: string): Array<{ id: string }> | null {
-    const raw = readRawProject(db, projectId);
-    if (!raw) return null;
+export async function cli(argv: string[]) {
+    // Retire both historic mutating flags before resolving or opening a database.
+    const {values} = parseArgs({args:argv,strict:true,options:{db:{type:"string"},apply:{type:"boolean"},purge:{type:"boolean"}}});
+    if(values.apply||values.purge)throw new Error("Unsafe legacy --apply/--purge is retired. No records were changed; use read-only diagnosis, then shared-identity:plan and guarded copy rehearsal.");
+    const dbPath=values.db|| (await import("../config.js")).DB_FILE;
+    const db=new DatabaseSync(dbPath,{readOnly:true});
     try {
-        const project = raw as { nodes?: Array<{ id?: string }> };
-        return (project.nodes || []).filter((n): n is { id: string } => Boolean(n && n.id));
-    } catch {
-        return null;
-    }
+        db.exec("PRAGMA query_only=ON;BEGIN");
+        try {const result=auditDanglingSharedAssets(db);db.exec("COMMIT");return result;}
+        catch(e){db.exec("ROLLBACK");throw e;}
+    }finally{db.close();}
 }
-
-const db = new DatabaseSync(DB_FILE, { readOnly: true });
-let candidates: Array<{ id: string; kind: string; title: string; metadata_json: string }>;
-try {
-    candidates = db.prepare(
-        `SELECT id, kind, title, metadata_json FROM assets
-         WHERE json_extract(metadata_json, '$.sharedAssetSource.sourceProjectId') IS NOT NULL`,
-    ).all() as Array<{ id: string; kind: string; title: string; metadata_json: string }>;
-} finally {
-    db.close();
+if(process.argv[1]&&fileURLToPath(import.meta.url)===path.resolve(process.argv[1])) {
+    cli(process.argv.slice(2)).then(result=>console.log(JSON.stringify(result,null,2))).catch(error=>{
+        console.error(error instanceof Error?error.message:String(error));process.exitCode=1;
+    });
 }
-
-const plan: PlanRow[] = [];
-const stats = { total: candidates.length, markMissing: 0, clearMissing: 0, purge: 0, valid: 0, invalidMeta: 0 };
-const reader = new DatabaseSync(DB_FILE, { readOnly: true });
-try {
-    for (const row of candidates) {
-        let meta: Record<string, unknown> = {};
-        try { meta = JSON.parse(row.metadata_json || "{}"); } catch { stats.invalidMeta++; continue; }
-        const source = meta.sharedAssetSource as { dramaId?: string; assetId?: string; sourceProjectId?: string; sourceNodeId?: string } | undefined;
-        if (!source?.sourceProjectId || !source?.sourceNodeId) { stats.invalidMeta++; continue; }
-        const nodes = projectNodes(reader, source.sourceProjectId);
-        const projectExists = nodes !== null;
-        const nodeExists = projectExists && nodes!.some((n) => n.id === source.sourceNodeId);
-        const dangling = !projectExists || !nodeExists;
-        const alreadyMissing = meta.sharedAssetMissing === true;
-        // 与 runtime 的 assetConsumers 同一口径：sharedAssetReference（assetId+dramaId）或 sharedAssetOrigin（源画布+节点）。
-        let consumers = 0;
-        if (dangling) for (const project of iterateRawProjects(reader)) for (const node of (project.nodes as Array<{ metadata?: Record<string, any> }> | undefined) ?? []) {
-            const reference = node.metadata?.sharedAssetReference;
-            const origin = node.metadata?.sharedAssetOrigin;
-            if ((reference?.assetId === source.assetId && reference?.dramaId === source.dramaId)
-                || (origin?.sourceProjectId === source.sourceProjectId && origin?.sourceNodeId === source.sourceNodeId)) consumers++;
-        }
-
-        if (dangling && purge && !consumers) {
-            plan.push({ id: row.id, kind: row.kind, title: row.title, sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId, action: "purge", reason: projectExists ? "source_node_missing" : "source_project_missing" });
-            stats.purge++;
-        } else if (dangling && !alreadyMissing) {
-            plan.push({ id: row.id, kind: row.kind, title: row.title, sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId, action: "mark_missing", reason: projectExists ? "source_node_missing" : "source_project_missing" });
-            stats.markMissing++;
-        } else if (!dangling && alreadyMissing) {
-            plan.push({ id: row.id, kind: row.kind, title: row.title, sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId, action: "clear_missing" });
-            stats.clearMissing++;
-        } else {
-            stats.valid++;
-        }
-    }
-} finally {
-    reader.close();
-}
-
-const summary = { ...stats, planned: plan.length };
-
-if (!plan.length || !apply) {
-    console.log(JSON.stringify({ ok: true, applied: false, summary, plan }, null, 2));
-    process.exit(0);
-}
-
-// ---- --apply ----
-const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-const receiptFile = path.join(path.dirname(DB_FILE), `dangling-shared-assets-${stamp}.json`);
-const before = new DatabaseSync(DB_FILE, { readOnly: true });
-const snapshot = plan.map((p) => {
-    const row = before.prepare("SELECT id, kind, title, metadata_json FROM assets WHERE id = ?").get(p.id) as { id: string; kind: string; title: string; metadata_json: string };
-    return { ...p, beforeMetadata: JSON.parse(row.metadata_json || "{}") };
-});
-before.close();
-fs.writeFileSync(receiptFile, JSON.stringify({ dbFile: DB_FILE, summary, snapshot }, null, 2));
-
-const writer = new DatabaseSync(DB_FILE);
-let changed = 0;
-try {
-    writer.exec("BEGIN IMMEDIATE");
-    try {
-        const update = writer.prepare("UPDATE assets SET metadata_json = ?, updated_at = ? WHERE id = ?");
-        for (const p of plan) {
-            if (p.action === "purge") { changed += Number(writer.prepare("DELETE FROM assets WHERE id = ?").run(p.id).changes); continue; }
-            const row = writer.prepare("SELECT metadata_json FROM assets WHERE id = ?").get(p.id) as { metadata_json: string };
-            const meta = JSON.parse(row.metadata_json || "{}") as Record<string, unknown>;
-            if (p.action === "mark_missing") {
-                meta.sharedAssetMissing = true;
-                meta.sharedAssetMissingReason = p.reason;
-            } else {
-                meta.sharedAssetMissing = false;
-                delete meta.sharedAssetMissingReason;
-            }
-            changed += Number(update.run(JSON.stringify(meta), new Date().toISOString(), p.id).changes);
-        }
-        writer.exec("COMMIT");
-    } catch (error) {
-        writer.exec("ROLLBACK");
-        throw error;
-    }
-} finally {
-    writer.close();
-}
-
-console.log(JSON.stringify({ ok: true, applied: true, changed, receiptFile, summary }));

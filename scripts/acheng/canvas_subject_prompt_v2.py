@@ -10,7 +10,7 @@ from pathlib import Path
 
 _continuity_path = Path(__file__).with_name("continuity_v2.py")
 if not _continuity_path.is_file():
-    _continuity_path = Path(__file__).resolve().parents[2] / ".agents" / "skills" / "acheng-director" / "scripts" / "continuity_v2.py"
+    _continuity_path = Path(__file__).resolve().parents[2] / ".agents" / "runtime" / "acheng-director" / "scripts" / "continuity_v2.py"
 _runtime_scripts = _continuity_path.parent
 if str(_runtime_scripts) not in sys.path:
     sys.path.insert(0, str(_runtime_scripts))
@@ -173,10 +173,17 @@ def binding_ids(subject, usage, *, allow_missing=False):
     # An empty explicit selection is a deliberate "no picture" choice and must
     # not fall back to a purpose default. Keep parity with
     # resolveSubjectPictureBindingIds in canvas-agent.
-    if usage.get("pictureBindingMode") == "explicit" or explicit:
-        return explicit
     requirements = {str(item.get("factId")): str(item.get("value")) for item in rows(usage.get("stateRequirements"))}
     purposes = usage.get("referencePurpose") or ["identity"]
+    if usage.get("pictureBindingMode") == "explicit" or explicit:
+        character = subject.get("kind") == "character" or (subject.get("entityRef") or {}).get("kind") == "character"
+        if explicit and character and usage.get("presentation") == "visible" and "identity" in purposes and not allow_missing:
+            eligible = [str(item["id"]) for item in bindings if "identity" in string_rows(item.get("provides"))
+                        and all(requirements.get(str(key)) == str(value) for key, value in (item.get("applicableState") or {}).items())]
+            if not set(eligible).intersection(explicit):
+                suffix = "; eligible bindings from the same Subject: " + ", ".join(eligible) if eligible else ""
+                raise ValueError("Subject " + str(subject.get("id")) + " requires an identity picture; clothing does not supply identity" + suffix)
+        return explicit
     scene_environment = (subject.get("entityRef") or {}).get("kind") == "scene" and "environment" in [str(value) for value in purposes]
     # Scene environment references are visible background inputs even when the
     # Subject itself is carried as state context. Other non-visible usages
@@ -643,10 +650,18 @@ def adapt_production(production, *, draft=False):
                 subject = subject_by_id.get(subject_id)
                 if not subject:
                     raise ValueError("Shot " + shot_id + " refers to an unknown Subject " + subject_id)
-                for binding_id in binding_ids(subject, usage, allow_missing=draft):
+                try:
+                    selected_ids = binding_ids(subject, usage, allow_missing=draft)
+                except ValueError as exc:
+                    raise ValueError(f"Clip {segment_id} / Shot {shot_id}: {exc}") from exc
+                for binding_id in selected_ids:
                     snapshot = snapshots.get(binding_id)
                     if not snapshot:
-                        raise ValueError("Subject image " + binding_id + " is not in the frozen compiler inputs")
+                        binding = next((item for item in rows(subject.get("pictureBindings")) if str(item.get("id")) == binding_id), {})
+                        purpose = ", ".join(string_rows(usage.get("referencePurpose"))) or "identity"
+                        raise ValueError(f"Clip {segment_id} / Shot {shot_id}: Subject {subject_id}, {purpose}, "
+                                         f"binding {binding_id}, asset {binding.get('assetId') or 'unassigned'}; "
+                                         "pictureBindings snapshot missing; select or archive a usable image in this Shot")
                     digest = str(snapshot.get("sha256") or "")
                     if not digest or not snapshot.get("file"):
                         raise ValueError("Subject image " + binding_id + " has no verified media file")
@@ -996,6 +1011,21 @@ def adapt_production(production, *, draft=False):
                                                "text": part, "language": str(utterance.get("language") or ("Chinese" if any("\u4e00" <= char <= "\u9fff" for char in part) else "English")),
                                                "delivery": str(utterance.get("delivery") or "natural, intelligible delivery"),
                                                "voiceover": bool(utterance.get("voiceover")), "start": int(ref["localStartFrame"]), "end": int(ref["localEndFrame"])})
+            if not rows(shot.get("utterance_refs")):
+                # 旧形状台词（shot.dialogues 直写、无 utterance_refs）：原样进入编译。
+                # 台词权威仍在源稿这些行上；_source_map_inputs 同条件补 SourceMap 映射。
+                for line in rows(shot.get("dialogues")):
+                    spoken = str(line.get("text") or "")
+                    if not spoken.strip():
+                        continue
+                    speaker = str(line.get("speaker") or line.get("speaker_name") or line.get("speakerName") or "")
+                    next_shot["dialogues"].append({"utterance_id": "", "_shot_id": shot_id, "source_text": spoken,
+                                                    "source_start": 0, "source_end": len(spoken),
+                                                    "character_id": speaker, "speaker_name": speaker or "旁白", "speaker_id": "",
+                                                    "text": spoken, "language": str(line.get("language") or ("Chinese" if any("一" <= char <= "鿿" for char in spoken) else "English")),
+                                                    "delivery": str(line.get("delivery") or "natural, intelligible delivery"),
+                                                    "voiceover": bool(line.get("voiceover")), "start": 0,
+                                                    "end": int(shot.get("duration_frames") or 0)})
             selected_fact_ids = _used_continuity_fact_ids(shot, ledger_facts_by_id)
             next_shot["_canvas_v2_events"] = [event for event in rows((source.get("ledger") or {}).get("events"))
                                                if str(event.get("shot_id")) == shot_id and str(event.get("fact_id")) in selected_fact_ids]
@@ -1060,6 +1090,15 @@ def _source_map_inputs(source, segment, shot_ids, windows, subject_uses):
                        "sourceStart": utf16_length(text[:start]), "sourceEnd": utf16_length(text[:end]), "needle": text[start:end]}
             if mapping["needle"]:
                 mappings.append(mapping)
+        if not rows(shot.get("utterance_refs")):
+            # 旧形状台词行没有 utterance 身份：映射直接指回 shot.dialogues 原文，
+            # 反向同步按原文唯一命中回写（production-edit/prompt.ts）。
+            for line in rows(shot.get("dialogues")):
+                spoken = str(line.get("text") or "")
+                if not spoken.strip():
+                    continue
+                mappings.append({"sourceKind": "shot", "sourceId": shot_id, "field": "dialogues", "sourceValue": spoken,
+                                 "sourceStart": 0, "sourceEnd": utf16_length(spoken), "needle": spoken})
     return {"segmentId": str(segment.get("id")), "sourceHash": str(source.get("_canvas_subject_source_hash") or ""), "entries": mappings}
 
 
@@ -1133,7 +1172,7 @@ def _camera_move_catalog():
     roots = [script.parent, Path.cwd(), *list(script.parents)[1:6]]
     for root in roots:
         for candidate in (root / "data" / "camera-moves.json",
-                          root / ".agents" / "skills" / "acheng-director" / "data" / "camera-moves.json"):
+                          root / ".agents" / "runtime" / "acheng-director" / "data" / "camera-moves.json"):
             try:
                 if not candidate.is_file():
                     continue
@@ -1720,7 +1759,7 @@ def _load_runtime_helper(name):
         return sys.modules[name]
     candidate = Path(__file__).resolve().parent / f"{name}.py"
     if not candidate.is_file():
-        candidate = Path(__file__).resolve().parents[2] / ".agents" / "skills" / "acheng-director" / "scripts" / f"{name}.py"
+        candidate = Path(__file__).resolve().parents[2] / ".agents" / "runtime" / "acheng-director" / "scripts" / f"{name}.py"
     spec = importlib.util.spec_from_file_location(name, candidate)
     module = importlib.util.module_from_spec(spec); sys.modules[name] = module; spec.loader.exec_module(module); return module
 

@@ -2,12 +2,15 @@ import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generatio
 import type { CanvasImageReference } from "../engine-contract/contracts.js";
 import type { DirectImageBackend } from "../engine-contract/chatgpt-image.js";
 import type { Stores } from "../stores/types.js";
-import { findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } from "./engine-channel.js";
-import { resolveCanvasExecutor } from "./executor-registry.js";
+import { findChannelConfig, findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } from "./engine-channel.js";
+import { MUSE_IMAGE_MODEL_RE, resolveCanvasExecutor } from "./executor-registry.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import {
   builtinWorkflowName,
   decodeChannelModel,
+  findChannelModel,
+  resolveConfiguredModelIdentity,
+  modelIdentityError,
   modelOptionName,
   resolveWorkflowBindingForModel,
   usesWorkflowExecutor,
@@ -15,6 +18,7 @@ import {
 } from "./model-workflow.js";
 
 export type CanvasImageGenerationInput = {
+  executionOnly?: boolean;
   projectId?: string;
   nodeId?: string;
   sourceNodeId?: string;
@@ -110,17 +114,22 @@ export class CanvasImagePlanner {
   }
 
   plan(input: CanvasImageGenerationInput): CanvasImageExecutionPlan {
-    const selectedModel = String(input.model || "").trim();
+    const requestedModel = String(input.model || "").trim();
+    const savedChannelId = String(input.params?.channelId || "").trim();
+    const selectedModel = !decodeChannelModel(requestedModel) && savedChannelId ? `${savedChannelId}::${requestedModel}` : requestedModel;
     const model = modelOptionName(selectedModel).trim();
     if (!model) throw new Error("画布图片生成缺少模型");
     const aiConfig = this.stores.settings.get("ai.config");
-    const channelId = decodeChannelModel(selectedModel)?.channelId;
+    const identity = resolveConfiguredModelIdentity(aiConfig, selectedModel);
+    if (identity.status === "ambiguous" || (identity.status === "missing" && decodeChannelModel(selectedModel))) throw modelIdentityError(selectedModel, identity.status);
+    const channelId = decodeChannelModel(selectedModel)?.channelId || (identity.status === "resolved" ? String(identity.channel.id) : undefined);
     const params = {
-      ...(channelId ? { channelId } : {}),
       ...(input.params || {}),
+      ...(channelId ? { channelId } : {}),
     };
     // 分辨率档位（影策 1k/2k/4k）→ 像素 size：优先级 显式 size > width/height > 档位。
-    const resolvedSize = resolveImageSize(input);
+    const resolvedSize = MUSE_IMAGE_MODEL_RE.test(model) && /^[1-9]\d*:[1-9]\d*$/.test(String(input.size || "").trim())
+      ? String(input.size).trim() : resolveImageSize(input);
     const normalized = {
       ...input,
       ...(resolvedSize ? { size: resolvedSize } : {}),
@@ -132,8 +141,11 @@ export class CanvasImagePlanner {
     // comfyui 渠道的模型也交给引擎：画布不再自己跑工作流执行器。
     const engineTarget = findEngineChannel(aiConfig, selectedModel) ?? findComfyuiEngineTarget(aiConfig, selectedModel);
     if (engineTarget && !input.maskEdit) {
+      const legacy = resolveWorkflowBindingForModel(aiConfig, selectedModel, executionImageInputs(input).length);
+      if (!legacy.ok && legacy.reason === "unsupported") throw new Error(workflowResolutionMessage(legacy));
       return { executor: "engine-image", input: normalized, engine: engineTarget };
     }
+    if (input.executionOnly) throw new Error("EXECUTION_ONLY_ROUTE_UNVERIFIED: 请选择支持纯执行的固定引擎工作流");
     if (usesWorkflowExecutor(aiConfig, selectedModel)) {
       const resolved = resolveWorkflowBindingForModel(
         aiConfig,
@@ -166,6 +178,14 @@ export class CanvasImagePlanner {
       };
     }
 
+    // The Muse2API alias uses the documented direct image API, not the
+    // Media2API workflow protocol. Require an explicitly configured channel.
+    const configured = findChannelModel(aiConfig, selectedModel);
+    const directChannel = findChannelConfig(aiConfig, selectedModel);
+    if (MUSE_IMAGE_MODEL_RE.test(model) && configured?.model.capability === "image" && directChannel
+        && ["api", "local"].includes(directChannel.kind) && directChannel.apiFormat === "openai" && directChannel.baseUrl) {
+      return { executor: "direct-image", input: normalized };
+    }
     const executor = resolveCanvasExecutor(
       { mode: "image", model },
       this.directImage.supports(model),

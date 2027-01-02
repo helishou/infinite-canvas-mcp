@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { batchResolutionParam } from "./studio-detail-panel";
+import { batchResolutionParam } from "./studio-batch-resolution";
 
 test("批选分辨率：空/非法档位返回 null，本次请求不带标准分辨率参数", () => {
     assert.equal(batchResolutionParam(""), null);

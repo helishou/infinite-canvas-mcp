@@ -29,3 +29,12 @@ test("片段镜头帧数按 fps_num/fps_den 汇总，只算指定段", () => {
     assert.equal(shotsDurationSecOf(source, []), null);
     assert.equal(shotsDurationSecOf(null, ["a"]), null);
 });
+
+test("legacy ms only and canonical folder seconds maintain the correct units",()=>{
+    for(const [fps_num,fps_den] of [[24,1],[25,1],[30,1],[24000,1001]]){
+        const source={fps_num,fps_den,shots:[{id:"legacy",durationMs:4000},{id:"formal",duration_frames:96,durationMs:12345}]};
+        assert.equal(shotsDurationSecOf(source,["legacy"]),4);
+        assert.equal(shotsDurationSecOf(source,["formal"]),96*fps_den/fps_num);
+        assert.equal(shotsDurationSecOf({...source,durationAuthority:"seconds",shots:[{id:"folder",duration_seconds:4.123,duration_frames:100}]},["folder"]),4.123);
+    }
+});

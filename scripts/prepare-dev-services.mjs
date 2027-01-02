@@ -68,10 +68,14 @@ if (process.argv[1] && path.resolve(process.argv[1]) === script) {
         { name: 'plugins', inputs: [...sharedInputs, 'scripts/build-official-plugins.mjs', 'plugins/canvas/registry', 'plugins/canvas/sdk',
             'plugins/canvas/markdown', 'plugins/canvas/svg', 'plugins/canvas/html', 'plugins/canvas/panorama', 'plugins/canvas/sticky-note'],
             outputs: ['plugins/canvas/registry/dist', 'web/public/plugins'], build: [{ cwd: root, args: ['scripts/build-official-plugins.mjs'] }] },
-        { name: 'canvas-agent', inputs: [...sharedInputs, 'canvas-agent/src', 'canvas-agent/scripts', 'canvas-agent/package.json', 'canvas-agent/tsconfig.json', '.agents/skills/canvas-video-production-sop'],
+        { name: 'canvas-agent', inputs: [...sharedInputs, 'canvas-agent/src', 'canvas-agent/scripts', 'canvas-agent/package.json', 'canvas-agent/tsconfig.json', '.agents/runtime/canvas-video-production-sop'],
             outputs: ['canvas-agent/dist'], build: [
                 { cwd: path.join(root, 'canvas-agent'), args: ['scripts/build-tsc.mjs'] },
                 { cwd: path.join(root, 'canvas-agent'), args: ['--stack-size=8000', 'scripts/bundle-production-sop.mjs'] },
+            ] },
+        { name: 'media-engine', inputs: [...sharedInputs, 'media-engine/src', 'media-engine/package.json', 'media-engine/tsconfig.json'],
+            outputs: ['media-engine/dist'], build: [
+                { cwd: path.join(root, 'media-engine'), args: ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.json'] },
             ] },
     ], (group) => {
         for (const step of group.build) {

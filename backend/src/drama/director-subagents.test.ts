@@ -67,7 +67,10 @@ test("bound packages freeze formal input and modules; adoption is atomic, replay
     const packet = stores.tasks.get(taskId)!.input.workPackage as any;
     assert.equal(packet.owner.id, "canvas"); assert.equal(packet.director.workflow.sceneWorks, undefined);
     assert.ok(calls[0].readRoots?.length); assert.match(calls[0].prompt, /正式冻结工作包/);
-    for (const module of ["shots", "performance", "effects"]) assert.ok(calls[0].prompt.replaceAll("\\", "/").includes(`modules/${module}/SKILL.md ---`), `mandatory ${module} contract is preloaded into the request`);
+    // director-assistant 布局（2bec715b 起）：核心合同 + shots 角色方法文件全部按 `--- 已核验并预载的专业文件 <path> ---` 预载。
+    const mandatory = ["SKILL.md", "references/canvas-project-authoring.md", "references/quality-gate.md", "references/film-grammar.md", "references/rhythm-camera.md", "references/camera-controls.md", "references/continuity-ledger.md", "references/scene-playbooks.md", "references/h3-delivery.md"];
+    for (const file of mandatory) assert.ok(calls[0].prompt.replaceAll("\\", "/").includes(`${file} ---`), `mandatory ${file} contract is preloaded into the request`);
+    assert.deepEqual(packet.modules, ["shots", "performance", "effects"]);
     settles[0](complete); await tick();
     const first = service.execute({ ...read(taskId), view: "result", chunkBytes: 25 }) as any;
     // Unrelated source changes advance revision without invalidating scene A.

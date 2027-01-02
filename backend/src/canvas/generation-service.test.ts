@@ -373,7 +373,7 @@ test("普通视频命令进入 Backend 视频父任务并按画布图谱解析�
                 nodes: [
                     { id: "config", type: "config" },
                     { id: "result", type: "video" },
-                    { id: "scene", type: "image", metadata: { storageKey: "image:scene" } },
+                    { id: "scene", type: "scene", metadata: { sceneImage: { storageKey: "image:scene" }, sceneColorCardPrompt: "DO NOT APPEND" } },
                 ],
                 connections: [{ id: "scene-config", fromNodeId: "scene", toNodeId: "config", order: 0 }],
             }) },
@@ -384,8 +384,9 @@ test("普通视频命令进入 Backend 视频父任务并按画布图谱解析�
     const result = await service.start({ mode: "video", projectId: "project-1", nodeId: "result", sourceNodeId: "config", model: "local::movie", prompt: "test", idempotencyKey: "video-key" });
 
     assert.equal(result.task, task);
+    assert.equal(received?.prompt, "test");
     assert.equal(received?.clientTaskId, "video-key");
-    assert.deepEqual((received?.references as Array<{ id: string }>).map((reference) => reference.id), ["scene"]);
+    assert.deepEqual((received?.references as Array<{ id: string }>).map((reference) => reference.id), ["scene:scene"]);
 });
 
 test("画布图谱没有参考图时保留视频命令里的显式图片", async (t) => {

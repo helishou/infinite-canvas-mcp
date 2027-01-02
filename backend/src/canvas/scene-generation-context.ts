@@ -1,20 +1,9 @@
-type SceneNode = Record<string, unknown>;
+export type SceneNode = Record<string, unknown>;
 
-export function sceneNodesByIds(project: { nodes?: unknown }, ids: string[]) {
-    const nodes = Array.isArray(project.nodes) ? project.nodes as SceneNode[] : [];
-    const byId = new Map(nodes.map((node) => [String(node.id || ""), node]));
-    const added = new Set<string>();
-    return ids.flatMap((id) => {
-        const node = byId.get(id);
-        if (!node || node.type !== "scene" || added.has(id)) return [];
-        added.add(id);
-        return [node];
-    });
-}
-
-export function appendScenePalettePrompt(prompt: string, scenes: SceneNode[]) {
+/** 纯提取场景色卡文本，供撰写期作为素材交给写作模型；H3 生成链路不再追加到正文。 */
+export function scenePaletteBlocks(scenes: SceneNode[]) {
     const seen = new Set<string>();
-    const blocks = scenes.flatMap((node) => {
+    return scenes.flatMap((node) => {
         const id = String(node.id || "");
         if (id && seen.has(id)) return [];
         if (id) seen.add(id);
@@ -29,7 +18,6 @@ export function appendScenePalettePrompt(prompt: string, scenes: SceneNode[]) {
         const missingColors = colors.filter((hex) => !notedColors.has(hex));
         return [`【场景色彩：${name}】${notes ? `\n${notes}` : ""}${missingColors.length ? `\nHEX 色号：${missingColors.join("、")}` : ""}`];
     });
-    return blocks.length ? [prompt.trim(), ...blocks].filter(Boolean).join("\n\n") : prompt;
 }
 
 function normalizeHex(value: unknown) {
@@ -39,4 +27,25 @@ function normalizeHex(value: unknown) {
 
 function recordOf(value: unknown): Record<string, unknown> {
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** Scope palette context by exact formal asset/node identifiers. Names are
+ * labels only. If there is no identity proof on old data, retain the prior
+ * contextual behaviour rather than guessing which palette applies. */
+export function scenePaletteBlocksForReferences(scenes: SceneNode[], referenceBindings: Record<string, unknown>[], assetNodes: Record<string, unknown>) {
+    const sceneRefs = referenceBindings.filter(row => row.role === "scene");
+    const identities = new Set(sceneRefs.flatMap(row => {
+        const assetId = String(row.assetId || "");
+        const registered = recordOf(assetNodes[assetId]);
+        return [assetId, String(row.sourceNodeId || ""), String(registered.nodeId || "")].filter(Boolean);
+    }));
+    if (!identities.size) return scenePaletteBlocks(scenes).slice(0, 6);
+    const matching = scenes.filter(node => {
+        const metadata = recordOf(node.metadata);
+        return [node.id, metadata.sceneAssetId, metadata.productionAssetId, metadata.sharedLibraryAssetId]
+            .some(value => value != null && identities.has(String(value)));
+    });
+    // A mismatching, proven formal reference must never receive another
+    // scene's palette. Old scenes without identity evidence retain context.
+    return scenePaletteBlocks(matching).slice(0, 6);
 }

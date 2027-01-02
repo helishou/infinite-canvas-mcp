@@ -1,19 +1,22 @@
 import crypto from "node:crypto";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import fs from "node:fs";
-import { canonicalProduction, productionSceneEntries, type DirectorProduction, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, productionSceneEntries, type DirectorProduction, type DirectorEngine, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../db.js";
 import { resolveCanvasCharacterImageReferences, resolveCanvasImageReferenceNode } from "../canvas/image-references.js";
-import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { isSubjectPromptAssembly, resolveSubjectPictureBindingIds } from "@basketikun/canvas-agent/drama/production-contract";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import { ref2vaPromptDiagnostics, ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { assertImageReferenceCoverage } from "./image-inputs.js";
 import { productionCanvasContext } from "./production-canvas.js";
-import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
+import { isArchivedStoryboardKeyframeBinding, storyboardImageEnabled } from "./storyboard-media.js";
 
-export function assertDirectorEngine(_engine: DirectorProduction["engine"]) {
-    return resolveAchengEngine();
+/**
+ * 旧外部 Acheng 引擎已移除：导演制作的源稿校验由随包原生校验器在 production 层完成。
+ * 保留这个注入位仅为兼容 EpisodeProductionService 的测试替身与既有调用形状，不再解析任何运行包。
+ */
+export function assertDirectorEngine(_engine?: DirectorEngine | null): undefined {
+    return undefined;
 }
 
 export const directorHash = (value: unknown) => crypto.createHash("sha256").update(canonicalProduction(value)).digest("hex");
@@ -63,7 +66,9 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         const assetIds = subjectAssembly ? usages.flatMap(usage => resolveSubjectPictureBindingIds(subjectsById.get(String(usage.subjectId)), usage).bindingIds.map(bindingId => String(subjectBindings.get(bindingId)?.assetId || "")))
             : [...(input?.assetIds || [])];
         const keyframeAssetIds = subjectAssembly ? list(s.keyframes).filter(frame => frame.anchor !== "composition").map(frame => String(frame.assetId || frame.id)) : input?.keyframeAssetId ? [input.keyframeAssetId] : [];
-        const assetNodeIds = [...new Set([...assetIds, ...keyframeAssetIds].flatMap(id => d.assets[id]?.nodeId ? [d.assets[id]!.nodeId!] : []))];
+        const selectedKeyframeIds = keyframeAssetIds.filter(id => storyboardImageEnabled(data.settings, d.assets[id],
+            list(s.keyframes).find(frame => String(frame.assetId || frame.id) === id)));
+        const assetNodeIds = [...new Set([...assetIds, ...selectedKeyframeIds].flatMap(id => d.assets[id]?.nodeId ? [d.assets[id]!.nodeId!] : []))];
         const durationFrames = subjectAssembly ? Number(s.duration_frames) : Number(s.end_frame) - Number(s.start_frame);
         const duration = durationFrames / fps;
         const projectedState = stateProjection[String(s.id)];
@@ -81,7 +86,7 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
             sound: prose(subjectAssembly ? { utterance_refs: s.utterance_refs, audio: s.audio } : { dialogues: s.dialogues, audio: s.audio }), assetNodeIds,
             ...(characters ? { characters } : {}),
             ...(subjectAssembly && window ? { startFrame: window.startFrame, endFrame: window.endFrame, stateUnresolved: projectedState?.unresolved || [] } : {}),
-            keyframePolicy: data.settings.storyboardImageMode === "skip" || subjectAssembly && !keyframeAssetIds.length ? "none" : input?.keyframePolicy || (keyframeAssetIds.length ? "reuse" : "none") };
+            keyframePolicy: data.settings.storyboardImageMode === "skip" ? (selectedKeyframeIds.length ? "reuse" : "none") : subjectAssembly && !keyframeAssetIds.length ? "none" : input?.keyframePolicy || (keyframeAssetIds.length ? "reuse" : "none") };
     });
     // Stored Subject Prompt v2 drafts keep only the authored source: the legacy
     // `clipGroups`/`shots`/`scenes` projection is derived and never persisted, so a
@@ -130,8 +135,10 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         if (artifact.status === "ready" && (!compilationArtifactFreshness(d, artifact).current || artifact.receipt.promptHash !== artifact.sha256)) throw new Error(`产物 ${artifact.id} 回执版本不一致`);
 
     }
-    const sourceContract = /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
-    const promptIssues = ref2vaPromptDiagnostics(d, sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
+    // V2 geometry/receipt projection must not depend on an external compiler package.
+    // 旧外部运行包的源合同已移除；历史非原生稿的提示词体检统一使用保守的 2900 字上限，
+    // 原生 Subject Prompt 稿不受该上限约束（传 null）。
+    const promptIssues = ref2vaPromptDiagnostics(d, subjectAssembly || !d.engine ? null : 2900);
     if (promptIssues.length) throw new ProductionValidationError(promptIssues);
 }
 

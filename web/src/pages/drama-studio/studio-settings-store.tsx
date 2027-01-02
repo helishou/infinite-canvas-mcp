@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { DirectorReviewPolicy } from "@basketikun/canvas-agent/drama/production-contract";
-import { DRAMA_VIDEO_RESOLUTION_TIERS, dramaVideoResolutionShortSide, type DramaVideoAspectRatio } from "@basketikun/canvas-agent/drama/video-resolution";
+import { DRAMA_VIDEO_RESOLUTION_TIERS, dramaVideoResolutionShortSide, type DramaVideoResolutionTier, type DramaVideoAspectRatio } from "@basketikun/canvas-agent/drama/video-resolution";
 import { modelOptionLabel, selectableModelsByCapability, useConfigStore, VIDEO_CONCAT_MODEL, type ReasoningEffort } from "@/stores/use-config-store";
 import { cn } from "@/lib/utils";
 
@@ -56,7 +56,7 @@ export function reviewPolicyForMode(mode: (typeof REVIEW_POLICY_MODES)[number], 
 }
 
 /** 剧目级视频分辨率档位（短边像素）+「模型默认」；档位真值来自共享 drama/video-resolution 模块。 */
-export const VIDEO_RESOLUTION_OPTIONS: Array<{ value: string; label: string }> = [
+export const VIDEO_RESOLUTION_OPTIONS: Array<{ value: DramaVideoResolutionTier | ""; label: string }> = [
     { value: "", label: "模型默认" },
     ...DRAMA_VIDEO_RESOLUTION_TIERS.map((tier) => ({ value: tier, label: tier })),
 ];
@@ -71,6 +71,8 @@ export function resolutionTierMatches(registered: string, tier: string) {
     const shortSide = dramaVideoResolutionShortSide(registered);
     return shortSide !== null && shortSide === dramaVideoResolutionShortSide(tier);
 }
+
+export type StudioVoiceProfile = { id: string; name: string; description: string; sampleRef: string };
 
 export type StudioProductionSettings = {
     // 文字步骤模型（#29）
@@ -105,7 +107,7 @@ export type StudioProductionSettings = {
     hook: string;
     cliffhanger: string;
     // 音色库（#43）
-    voiceProfiles: Array<{ id: string; name: string; description: string; sampleRef: string }>;
+    voiceProfiles: StudioVoiceProfile[];
     // 审阅方式（影策 reviewMode：sample|every|auto）：启动流水线时真实下发服务端闸门
     reviewMode: "sample" | "every" | "auto";
     // 导演审阅策略（production-contract directorReviewPolicySchema）：与 reviewMode 两套独立闸门，
@@ -128,7 +130,7 @@ export type StudioProductionSettings = {
     bibleModel: string;
     scriptModel: string;
     textThinking: { plan: ReasoningEffort; extract: ReasoningEffort; storyboard: ReasoningEffort; prompt: ReasoningEffort };
-    // 写作技能（来自本地技能库，真值引用 {name,title,path}；plan 用 acheng/story 作默认，其余按槽位映射）
+    // 写作技能（来自本地技能库，真值引用 {name,title,path}；留空时 plan 走内置 story 槽，其余按槽位映射）
     textSkills: { plan: SkillRef | null; extract: SkillRef | null; storyboard: SkillRef | null; prompt: SkillRef | null };
     // 参考图设定版式（用真实 imageKind 值，"auto" = 跟随资产类型）
     referenceLayout: "auto" | string;
@@ -334,6 +336,20 @@ export function loadStudioSettings(dramaId: string | null): StudioProductionSett
 /** 写入某剧目的制作设置（设置页「保存设置」与新建页「创建」共用同一落点）。 */
 export function saveStudioSettings(dramaId: string, settings: StudioProductionSettings) {
     localStorage.setItem(studioSettingsStorageKey(dramaId), JSON.stringify(settings));
+}
+
+/** Update only the library, leaving saved settings and unrelated drafts alone. */
+export function saveStudioVoiceProfiles(
+    dramaId: string,
+    update: (profiles: StudioVoiceProfile[]) => StudioVoiceProfile[],
+): StudioVoiceProfile[] {
+    const key = studioSettingsStorageKey(dramaId);
+    const raw = localStorage.getItem(key);
+    const saved = raw ? JSON.parse(raw) as Partial<StudioProductionSettings> : {};
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("Invalid studio settings");
+    const profiles = update(Array.isArray(saved.voiceProfiles) ? saved.voiceProfiles : []);
+    localStorage.setItem(key, JSON.stringify({ ...saved, voiceProfiles: profiles }));
+    return profiles;
 }
 
 /** 一组并列选项按钮（分段控件），用于智能/固定、对白密度、转场等分段选项。 */

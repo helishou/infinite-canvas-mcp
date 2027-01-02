@@ -13,7 +13,7 @@
 
 ## 数据、媒体与执行
 
-- SQLite 是业务权威；媒体在 Backend 媒体目录。数据目录读取实际配置，不根据仓库位置、历史本机路径或端口猜。
+- 现有数据库项目以 SQLite 为业务权威；媒体在 Backend 媒体目录。format-1/2 独立文件工程的创作权威在其显式打开的本机目录，按画布数据契约的例外处理。数据目录读取实际配置，不根据仓库位置、历史本机路径或端口猜。
 - 文件、目录和存储格式迁移：先备份，复制后校验，确认索引与文件一致再切换；保留原文件，不因字段冗余就直接删掉用户唯一记录。
 - 通用任意文件资产复用媒体与资产记录；保留文件名/MIME/扩展名/字节数/storageKey，按所属项目隔离。清理前检查共享关系。
 - ComfyUI 安装目录只承载执行缓存；设置它不得改 MEDIA_DIR。输入按需准备，输出归档回 Backend。
@@ -39,7 +39,7 @@
 - 模型或工作流新增优先扩展已有执行器注册和输入契约；不要为每个模型再开专用 MCP/API。
 - H3/ComfyUI 排障方法按需读[工程 Skill](../.agents/skills/canvas-h3-implementation/SKILL.md)。
 
-## Production 编译素材
+## Production 制作稿素材
 
-- 编译只解析已登记在 Backend `media_files` 的正式媒体路径；SQLite 的 `storageKey` 与 SHA-256 是持久身份，媒体字节只保留在 MediaStore。缺少索引或摘要不匹配时阻塞编译，不在 `production-compilations/inputs` 建第二份内容池。
-- prepare 与 enqueue 共用 `collectMaterial` / `resolveArchivedMaterial` 校验入口；编译器只在单次作业工作目录写临时产物，完成、失败或取消后清理。绝对路径仅允许在执行期间交给编译器，禁止写入持久源稿、作业摘要或回执。
+- 当前 Clip 的镜头、参考和最终正文沿制作稿 `/ops` 一次保存，不调用旧 Acheng 编译、不创建编译或返修任务。只读源稿结构校验、现有流水线唤醒是不同路径，不把它们当作出片。
+- 正式媒体以 Backend `media_files` 的 `storageKey` 与 SHA-256 为持久身份，媒体字节只保留在 MediaStore；制作稿只引用这些身份，不建第二份内容池。绝对路径不得写入持久源稿、作业摘要或回执。

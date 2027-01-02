@@ -332,7 +332,7 @@ test("request.operation：taskMode 映射与承接首帧覆盖", () => {
     }
     assert.equal(deriveSegmentState(segmentOf(d, "E01-SEG02"), d, undefined, undefined, {
         clipState: { taskMode: "ref2va", tailFrameContinuation: true }, segmentIndex: 1, previousVideoReady: false,
-    }).request?.operation, "image_to_video", "有承接首帧时按图生视频提交");
+    }).request?.operation, "reference_to_video", "尾帧接续是多图参考，不锁定首帧");
     assert.equal(deriveSegmentState(segment, d).request, undefined, "无请求真值不下发 request");
 });
 
@@ -443,7 +443,7 @@ test("deriveSegmentStates/withSegmentState：新真值按段下发，运行时�
     };
     const map = deriveSegmentStates(d, tailRuntime, "episode-e1");
     assert.equal(map.get("E01-SEG02")!.request?.firstFramePending, true, "上一段仍在生成 → 本段首帧待就绪");
-    assert.equal(map.get("E01-SEG02")!.request?.operation, "image_to_video");
+    assert.equal(map.get("E01-SEG02")!.request?.operation, "reference_to_video");
 });
 
 test("route 形状：runtime.clipStates 自带 referenceBindings/segmentIndex/waitReason 时直接消费真值", () => {

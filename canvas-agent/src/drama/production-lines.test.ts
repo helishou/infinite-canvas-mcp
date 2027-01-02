@@ -30,6 +30,9 @@ test("extractClipDialogues 完整标签提取并拒绝嵌套", () => {
     const nested = extractClipDialogues("<d>[Chinese] 坏 <d>嵌套</d> 尾</d> <d>[Chinese] 好句</d>");
     assert.equal(nested.malformed, 1);
     assert.deepEqual(nested.lines, ["好句"]);
+    for (const broken of ["<d>[Chinese] 残句", "孤立闭合</d>", "<d>[Chinese] </d>"]) {
+        assert.deepEqual(extractClipDialogues(broken), { lines: [], malformed: 1 });
+    }
 });
 
 test("EP4 回归：新词在源稿与 Clip 全在、旧词归零时 consistent:true", () => {
@@ -93,4 +96,13 @@ test("planLinePatches os：帧窗越界拒写，且同 shot 已有出声行不�
     const [bad] = planLinePatches(source, [{ shotId: "SH2", kind: "os", speakerName: "陆沉", newText: "越界。", localStartFrame: 0, localEndFrame: 999 }]);
     assert.equal(bad.status, "rejected");
     assert.match(bad.reason || "", /FRAME_WINDOW_INVALID/);
+});
+
+test("对白补丁不会用旧式 dialogues 覆盖 v2，也不会提交同镜竞争写入", () => {
+    const source = { shots: [{ id: "S1", dialogues: [{ speaker: "甲", text: "原文" }] }] };
+    const line = { shotId: "S1", kind: "spoken" as const, oldText: "原文", newText: "新文" };
+    assert.match(planLinePatches({ ...source, prompt_assembly: { version: 2 } }, [line])[0].reason || "", /STRUCTURED_DIALOGUE_EDIT_REQUIRED/);
+    const conflicting = planLinePatches(source, [line, { ...line, newText: "另一句" }]);
+    assert.equal(conflicting.length, 2);
+    assert.ok(conflicting.every(row => row.status === "rejected" && !row.sourcePatch));
 });

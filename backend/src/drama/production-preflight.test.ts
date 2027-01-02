@@ -7,7 +7,7 @@ import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "./production.js";
 import { directorHash } from "./director.js";
 import { emptyEpisodeProduction, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
-import { getProductionContract, preflightDirector, preflightProductionRequest } from "@basketikun/canvas-agent/skills/acheng";
+import { bundledSourceValidatorIdentity, getProductionContract, preflightDirector, preflightProductionRequest } from "@basketikun/canvas-agent/skills/production-runtime";
 
 function fixture(t: test.TestContext) {
     const dir = mkdtempSync(join(tmpdir(), "production-preflight-"));
@@ -99,7 +99,7 @@ test("target edits save a next source revision while the original run remains oc
 
 test("offline warnings do not make Backend preflight reject an unfinished v2 source", async t => {
     const contract = getProductionContract();
-    assert.ok((contract as any).engine?.runtimeId, "the no-argument guide identifies the active engine");
+    assert.equal(contract.engine, null, "the native contract guide no longer identifies an external engine");
     const { db } = fixture(t);
     const service = new EpisodeProductionService(db);
     const source = { version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1, subject_registry: [], scene_registry: [{ id: "ROOM", name: "Room" }],
@@ -107,7 +107,7 @@ test("offline warnings do not make Backend preflight reject an unfinished v2 sou
         segments: [{ id: "SEG001", timeline_id: "main", shot_ids: ["SHOT1"], mode: "Ref2VA", mode_lock: true, mode_selection_reason: "Use the actual reference." }],
         asset_cards: [{ id: "asset", recipe: "invented" }], style_lock: { preserve_scope: "palette", exclude_scope: ["x"] },
         ledger: { contract_version: 2, facts: [], timelines: [{ id: "main", label: "Main" }], initial: [], events: [], requirements: [], coverage: [] } };
-    const director: DirectorProduction = { schemaVersion: 1, engine: contract.engine, source, sourceHash: directorHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
+    const director: DirectorProduction = { schemaVersion: 1, sourceValidator: bundledSourceValidatorIdentity(), source, sourceHash: directorHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
     const offline = await preflightDirector(director);
     const online = await service.preflight("episode", { action: "edit", request: { operationId: "check", expectedRevision: 0, ops: [{ type: "set_director_production", director }] } });
     assert.equal(offline.valid, true, JSON.stringify(offline.diagnostics));

@@ -3,12 +3,42 @@ import type { GenerationLog, GenerationLogStatus } from "../db.js";
 import type { GenerationLogInput, LogDeleteScope, Stores } from "../stores/types.js";
 import type { Express } from "express";
 import type { BackendDatabase } from "../db.js";
+import { findVerifiedInheritedClipCandidate } from "../drama/clip-inheritance.js";
+import { segmentExecutionTargets } from "../drama/segment-execution.js";
 
 export function registerGenerationLogHttpRoutes(app: Express, { db, stores, events }: {
   db: BackendDatabase;
   events: BackendEventBus;
   stores: Pick<Stores, "logs">;
 }) {
+  // A history page can be truncated. Only a missing receipt permits the separate
+  // canvas-only restore; a foreign/failed receipt is never treated as missing.
+  app.get("/generation-logs/:id/selection-receipt", (req, res) => {
+    const log = db.getGenerationLog(req.params.id);
+    if (!log) return void res.json({ ok: true, exists: false });
+    const { projectId, nodeId, segmentId, storageKey } = req.query;
+    if (log.projectId !== projectId && typeof projectId === "string" && typeof nodeId === "string"
+        && typeof segmentId === "string" && typeof storageKey === "string") {
+      const episode = db.getDramaEpisodeByCanvasId(projectId), project = db.getCanvasProject(projectId);
+      if (episode && project) {
+        const matches = [...segmentExecutionTargets(project.nodes, {kind:"episode",id:episode.id}).entries()]
+          .filter(([, target]) => target.nodeId === nodeId && target.segmentId === segmentId);
+        if (matches.length === 1 && findVerifiedInheritedClipCandidate(db, {episodeId:episode.id,projectId,nodeId,segmentId,
+            targetId:matches[0][0],storageKey,generationLogId:log.id}))
+          return void res.json({ok:true,exists:true,inherited:true});
+      }
+    }
+    if (log.projectId !== req.query.projectId || log.nodeId !== req.query.nodeId || log.segmentId !== req.query.segmentId
+        || log.status !== "success" || !log.runtimeTaskId || !log.outputs.some(out => out.storageKey === req.query.storageKey))
+      return void res.status(409).json({ ok: false, error: "此历史任务的对象、成片或成功回执与所选版本不符" });
+    res.json({ ok: true, exists: true });
+  });
+  // Read an exact historical receipt without scanning/truncating a project log page.
+  app.get("/generation-logs/:id", (req, res) => {
+    const log = db.getGenerationLog(req.params.id);
+    if (!log) return void res.status(404).json({ ok: false, error: "生成记录不存在" });
+    res.json({ ok: true, log });
+  });
   app.get("/generation-logs", (req, res) => {
     const projectId = req.query.projectId as string | undefined;
     // dramaId：按剧目过滤。生成日志只带画布 project_id，所以先把该剧分集画布解析成 projectIds，在存储层做 IN 过滤（不先截断再内存过滤）。

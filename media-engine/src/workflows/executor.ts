@@ -1,8 +1,9 @@
+import { ComfyPromptResponseError, readComfyPromptResponse } from "../comfyui/prompt-response.js";
 import { comfyWorkflowSwitch } from "../comfyui/workflow-switch.js";
 import { ComfyExecutionClock, comfyTimeoutMessage, readComfyQueueState, resolveComfyTimeoutMs } from "../comfyui/execution-clock.js";
 import type { WorkflowConfig, WorkflowField, RuntimeTask, EnginePersistence } from "../contracts.js";
 import type { ComfyUiBackend } from "../comfyui/bridge.js";
-import { collectOutputMedia, extractComfyErrorMessage, formatComfyNodeErrors, formatComfyPromptErrorDetails } from "../comfyui/bridge.js";
+import { collectOutputMedia, extractComfyErrorMessage } from "../comfyui/bridge.js";
 import type { MediaStore, TaskStore } from "../contracts.js";
 import type { EngineEventBus } from "../events.js";
 import { redactInlineMedia } from "../runtime/redact-inline-media.js";
@@ -48,6 +49,7 @@ type RunResult = {
 
 /** OOM 判据与 backend/src/error-taxonomy.ts 的 DEVICE_OUT_OF_MEMORY 保持一致。 */
 function isComfyOomError(error: unknown): boolean {
+    if (error instanceof ComfyPromptResponseError) return false; // A rejected option such as "bedroom" is not a runtime OOM.
     const message = error instanceof Error ? error.message : String(error);
     return /OOM|out of memory|OutOfMemory|显存不足|CUDA error/i.test(message);
 }
@@ -1352,16 +1354,7 @@ export class WorkflowExecutor {
                 } catch (error) {
                     throw workflowRequestError("提交 ComfyUI 工作流", promptEndpoint, error);
                 }
-                if (!response.ok) {
-                    const raw = (await response.text()).trim().replace(/\s+/g, " ").slice(0, 4000);
-                    const details = formatComfyPromptErrorDetails(raw);
-                    throw new Error(`ComfyUI /prompt failed: HTTP ${response.status}${details ? `: ${details}` : ""}`);
-                }
-                const body = await response.json() as { prompt_id?: string; node_errors?: unknown };
-                if (!body.prompt_id) {
-                    throw new Error(body.node_errors ? formatComfyNodeErrors(body.node_errors) : "ComfyUI did not return prompt_id");
-                }
-                return { ...body, prompt_id: body.prompt_id };
+                return readComfyPromptResponse(response);
             }, controller.signal);
             const promptId = body.prompt_id!;
             capturedPromptId = promptId;

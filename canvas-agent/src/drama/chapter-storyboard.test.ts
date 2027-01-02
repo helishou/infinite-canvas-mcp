@@ -23,6 +23,27 @@ const base: ChapterStoryboardInput = {
     ],
 };
 
+test("超长对白保留说话人、参考和原文，沿标点切开并给尾句留时间", () => {
+    const dialogue = "老师提醒大家把这几段连起来读一遍，看看这几个字放在一起是什么意思。".repeat(3);
+    const beat = { title: "讲课", visual: "老师面向学生", speaker: "老师", dialogue, seconds: 3,
+        characterIds: ["teacher"], propIds: ["book"] };
+    const plan = planChapterStoryboard({ ...base, segmentMode: "auto", scenes: [{ ...base.scenes[0], beats: [beat] }] });
+    assert.ok(plan.shots.length > 1);
+    assert.equal(plan.shots.map(shot => shot.dialogue?.text).join(""), dialogue);
+    for (const shot of plan.shots) {
+        assert.match(shot.dialogue!.text, /[，。]$/);
+        assert.equal(shot.dialogue!.speaker, "老师");
+        assert.deepEqual(shot.characters, ["teacher"]);
+        assert.deepEqual(shot.propAssetIds, ["book"]);
+        assert.ok(shot.duration_frames >= 4 * 24 && shot.duration_frames <= 15 * 24);
+    }
+    const locked = planChapterStoryboard({ ...base, scenes: [{ ...base.scenes[0], beats: [
+        { ...beat, timedSource: { seconds: 12, dialogues: [{ speaker: "老师", text: dialogue }] } },
+    ] }] });
+    assert.equal(locked.shots.length, 1);
+    assert.equal(locked.shots[0].duration_frames, 288);
+});
+
 test("秒数按帧率量化；段长必须落在 4–15 秒，不足 4 秒的尾段并入前一段", () => {
     const plan = planChapterStoryboard(base);
     assert.deepEqual(plan.shots.map(shot => shot.duration_frames), [48, 60, 72], "2s/2.5s/3s @24fps");
@@ -273,4 +294,26 @@ test("结构化引用改造不破坏 dialogues 回归：台词照旧进 op.shots
     const [op] = toSceneStoryboardOps(plan, new Map([["env-庙", "scene-ref"]]));
     assert.deepEqual(op.shots[0].dialogues, [{ speaker: "陈九", text: "这雨怕是要下一夜。" }]);
     assert.deepEqual(op.shots[0].characters, ["CHAR-CHEN"]);
+});
+
+test("long dialogue fitting preserves the full original action anchor once", () => {
+    const dialogue = "老师提醒大家把这几段连起来读一遍，看看这几个字放在一起是什么意思。".repeat(3);
+    const sourceQuote = `老赵抬起头，老师说道：“${dialogue}”`;
+    const sourceAnchor = { unit: "utf16" as const, start: 8, end: 8 + sourceQuote.length, sourceDigest: "a".repeat(64) };
+    const beat = { title: "讲课", visual: "老师面向学生", speaker: "老师", dialogue, seconds: 3, sourceQuote, sourceAnchor };
+    const plan = planChapterStoryboard({ ...base, segmentMode: "auto", scenes: [{ ...base.scenes[0], beats: [beat] }] });
+    assert.ok(plan.shots.length > 1);
+    assert.equal(plan.shots[0].sourceQuote, sourceQuote);
+    assert.deepEqual(plan.shots[0].sourceAnchor, sourceAnchor);
+    assert.ok(plan.shots.slice(1).every(shot => !shot.sourceQuote && !shot.sourceAnchor));
+    const ops = toSceneStoryboardOps(plan, new Map([["env-temple", "scene-1"]]));
+    assert.equal(ops[0].shots[0].sourceQuote, sourceQuote);
+    assert.deepEqual(ops[0].shots[0].sourceAnchor, sourceAnchor);
+});
+
+test("rejects 23s locked shot and impossible minimum rather than truncating authored timing", ()=>{
+    assert.throws(()=>planChapterStoryboard({...base,minShotSeconds:23}),/CLIP_DURATION_OUT_OF_RANGE/);
+    assert.throws(()=>planChapterStoryboard({...base,scenes:[{...base.scenes[0],beats:[{
+        title:"定时镜", visual:"保持动作", timedSource:{seconds:23,dialogues:[]},
+    }]}]}),/23\.00 秒超过 15 秒/);
 });

@@ -21,6 +21,31 @@ export function resizeShotAnchors(source: Row, shot: Row, previousDuration: numb
     const duration = Number(shot.duration_frames);
     const frame = (value: number, end = false) => Math.min(end ? duration : duration - 1, Math.max(0, Math.round(value * duration / previousDuration)));
     shot.subject_usages = resizeSubjectUsages(shot.subject_usages, previousDuration, duration);
+    // Dialogue windows follow the same proportional timing: Shot.utterance_refs and the
+    // owning utterances.start/end must stay on the exact same local frame. A reference
+    // that reaches the old cut (previousDuration) lands on the new cut (duration), so
+    // cross-shot speech keeps satisfying the continuity check.
+    const utteranceBounds = new Map<string, { start: number; end: number }>();
+    for (const ref of rows(shot.utterance_refs)) {
+        const previousStart = Number(ref.localStartFrame), previousEnd = Number(ref.localEndFrame);
+        if (!Number.isInteger(previousStart) || !Number.isInteger(previousEnd)) continue;
+        const start = Math.min(frame(previousStart), duration - 1);
+        const end = Math.min(duration, Math.max(frame(previousEnd, true), start + 1));
+        ref.localStartFrame = start;
+        ref.localEndFrame = end;
+        const utteranceId = String(ref.utteranceId || "");
+        if (!utteranceId) continue;
+        const current = utteranceBounds.get(utteranceId);
+        utteranceBounds.set(utteranceId, current
+            ? { start: Math.min(current.start, start), end: Math.max(current.end, end) }
+            : { start, end });
+    }
+    if (utteranceBounds.size) for (const utterance of rows(source.utterances)) {
+        const bounds = utteranceBounds.get(String(utterance.id || ""));
+        if (!bounds) continue;
+        if (utterance.start?.shotId === shot.id) utterance.start.localFrame = bounds.start;
+        if (utterance.end?.shotId === shot.id) utterance.end.localFrame = bounds.end;
+    }
     for (const keyframe of rows(shot.keyframes)) if (keyframe.anchor === "at_frame" && Number.isInteger(keyframe.localFrame)) keyframe.localFrame = frame(keyframe.localFrame);
     for (const container of [shot.performance, shot.audio, shot.vfx]) if (container && Array.isArray(container.events)) {
         container.events = rows(container.events).map(event => {

@@ -35,7 +35,9 @@ test("切换剧目、集、工作区不能带出原目标；重复目标和无�
             assert.equal(studioDirectorAsset(changed, dramaId, [episode], production()), null, key + ":" + mode);
         }
     }
-    const next = studioNavigationParams(query);
+    const filterQuery = new URLSearchParams(query);
+    filterQuery.set("studioFilter", "outdated");
+    const next = studioNavigationParams(filterQuery);
     assert.deepEqual(Object.fromEntries(next), { dramaId, episodeId, workspace: "assets" });
     assert.equal(query.get("target"), "asset:" + assetId);
 });

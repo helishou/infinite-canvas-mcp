@@ -13,7 +13,7 @@ import type { FinalPreviewShot } from "./studio-final-preview";
 
 const shot = (key: string, no: number, videoKey = "", segmentIndex = 0): FinalPreviewShot => ({
     key, id: key, no, start: 0, end: 1, sec: 1,
-    segmentIndex, clipKey: "", videoKey, clipLocalStart: 0,
+    segmentIndex, clipKey: "", videoKey, clipLocalStart: 0, clipStart: 0, clipEnd: 0, clipDuration: 0,
     framing: "", movement: "", visual: "", action: "", imagePrompt: "", description: "", dialogue: "", speaker: "",
 });
 

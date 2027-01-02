@@ -1,6 +1,6 @@
-export function CanvasRefreshShell() {
+export function CanvasRefreshShell({ stage }: { stage?: "entry" | "surface" } = {}) {
     return (
-        <main className="relative h-full min-h-0 overflow-hidden bg-background text-foreground">
+        <main data-canvas-entry-state={stage === "entry" ? "loading" : undefined} data-canvas-surface-state={stage === "surface" ? "loading" : undefined} className="relative h-full min-h-0 overflow-hidden bg-background text-foreground">
             <div
                 className="absolute inset-0 opacity-60"
                 style={{

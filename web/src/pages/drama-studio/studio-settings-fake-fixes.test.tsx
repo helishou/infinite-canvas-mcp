@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { MemoryRouter } from "react-router-dom";
 import "@/i18n";
 import { StudioSettingsTab, loadStudioSettings, type StudioProductionSettings } from "./studio-settings-tab";
+import { saveStudioVoiceProfiles } from "./studio-settings-store";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 
 function render(override: Partial<StudioProductionSettings> = {}) {
@@ -121,5 +122,29 @@ test("音色库档案选中后真写 character.voice：cast 面板写回链路�
     assert.match(source, /voice_description: voiceDescription/, "档案描述写入角色声线");
     assert.match(source, /data-studio-cast-voice-select/);
     const settings = readFileSync(new URL("./studio-settings-tab.tsx", import.meta.url), "utf8");
-    assert.match(settings, /选中立即真写进对应角色的 character\.voice/);
+    assert.doesNotMatch(settings, /marker="voice-library"/);
+});
+
+test("音色预设沿用现有设置记录，只更新当前剧目的 voiceProfiles", () => {
+    const key = "drama-studio:settings:voice-test";
+    const original = { assetFolderId: "assets", unknownFutureField: { keep: true }, voiceProfiles: [] };
+    const store = new Map([[key, JSON.stringify(original)], ["drama-studio:settings:other", "untouched"]]);
+    const previous = (globalThis as Record<string, unknown>).localStorage;
+    (globalThis as Record<string, unknown>).localStorage = {
+        getItem: (name: string) => store.get(name) ?? null,
+        setItem: (name: string, value: string) => { store.set(name, value); },
+    };
+    try {
+        const preset = { id: "voice-original", name: "原音色", sampleRef: "audio:sample", description: "" };
+        saveStudioVoiceProfiles("voice-test", (profiles) => [...profiles, preset]);
+        assert.deepEqual(JSON.parse(store.get(key)!), { ...original, voiceProfiles: [preset] });
+        saveStudioVoiceProfiles("voice-test", (profiles) => profiles.map((p) => ({ ...p, name: "改名" })));
+        assert.equal(loadStudioSettings("voice-test").voiceProfiles?.[0]?.id, "voice-original");
+        assert.equal(store.get("drama-studio:settings:other"), "untouched");
+        store.set(key, "{malformed");
+        assert.throws(() => saveStudioVoiceProfiles("voice-test", () => []));
+        assert.equal(store.get(key), "{malformed");
+    } finally {
+        (globalThis as Record<string, unknown>).localStorage = previous;
+    }
 });

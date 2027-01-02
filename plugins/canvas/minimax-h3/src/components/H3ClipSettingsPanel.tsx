@@ -22,24 +22,26 @@ import { resolveAvailableH3StyleTemplates } from "../services/h3-style-templates
 type Props = { ctx: CanvasNodeContext; metadata: Record<string, unknown>; selected?: H3Segment; submitting?: boolean; patchSelected: (patch: Partial<H3Segment>) => void; patchAllSettings: (patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>, mergeSizeFields?: boolean) => void };
 
 function H3RunActionButtons({ ctx, selected, runtimeTaskId, busy, stuck, canCancel, canResetAndRun, locale }: { ctx: CanvasNodeContext; selected?: H3Segment; runtimeTaskId: string; busy: boolean; stuck: boolean; canCancel: boolean; canResetAndRun: boolean; locale: ReturnType<typeof useH3Locale> }) {
-    const [cancelBusy, setCancelBusy] = useState(false);
-    const cancelInFlight = useRef(false);
+    const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set());
+    const cancelInFlight = useRef(new Set<string>());
+    const cancelBusy = pending.has(runtimeTaskId);
     const cancelRun = async () => {
-        if (cancelInFlight.current || !runtimeTaskId) return;
-        cancelInFlight.current = true;
-        setCancelBusy(true);
+        if (cancelInFlight.current.has(runtimeTaskId) || !runtimeTaskId || !selected?.id) return;
+        cancelInFlight.current.add(runtimeTaskId);
+        setPending(new Set(cancelInFlight.current));
         const messageKey = `h3-cancel:${runtimeTaskId}`;
         message.loading({ key: messageKey, content: h3Label(locale, "cancellingGeneration"), duration: 0 });
         try {
             const cancelled = await cancelActiveH3Task(runtimeTaskId,
-                (id) => ctx.ai.getCanvasH3TaskStatus(id), (id) => ctx.ai.cancelCanvasH3Task(id));
-            if (cancelled) message.success({ key: messageKey, content: h3Label(locale, "generationCancelled") });
+                (id) => ctx.ai.getCanvasH3TaskStatus(id), (id) => ctx.ai.cancelCanvasH3Task(id, { nodeId: ctx.node.id, segmentId: selected.id, childTaskId: String(selected.runtimeTaskId || "") }));
+            if (cancelled === "binding_released") message.info({ key: messageKey, content: h3Label(locale, "generationBindingReleased") });
+            else if (cancelled) message.success({ key: messageKey, content: h3Label(locale, "generationCancelled") });
             else message.info({ key: messageKey, content: h3Label(locale, "generationAlreadyFinished") });
         } catch (error) {
             message.error({ key: messageKey, content: error instanceof Error ? error.message : String(error) });
         } finally {
-            cancelInFlight.current = false;
-            setCancelBusy(false);
+            cancelInFlight.current.delete(runtimeTaskId);
+            setPending(new Set(cancelInFlight.current));
         }
     };
     return <>

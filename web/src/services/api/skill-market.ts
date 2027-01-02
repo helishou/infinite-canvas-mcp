@@ -114,3 +114,9 @@ export function readSkillFrontmatter(source: string): { name?: string; descripti
     }
     return result;
 }
+
+
+export async function fetchDirectorPromptMethods(): Promise<Partial<Record<"shots"|"performance"|"continuity"|"assets"|"model"|"effects", string>>> {
+    const response = await request<{ ok: boolean; data?: {modules?: Partial<Record<"shots"|"performance"|"continuity"|"assets"|"model"|"effects", string>>} }>("GET", "/api/skill-market/director-prompt-methods");
+    return response.data?.modules || {};
+}

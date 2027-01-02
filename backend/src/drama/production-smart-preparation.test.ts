@@ -53,6 +53,9 @@ test("a scene asset prepares onto its single production entity node instead of a
  const director=f.service.get("ep").draft.director!;
  assert.equal(director.assets.X.nodeId,entityNode.id,"资产绑定指向实体节点");
  const subject=(director.source as any).subject_registry.find((item:any)=>item.id==="SUB-YARD");
+ assert.equal(subject.pictureBindings.length,1,"保留旧版绑定 ID，不能新增环境图绑定覆盖旧槽位");
+ assert.equal(subject.pictureBindings[0].id,"PB-YARD");
+ assert.deepEqual(subject.pictureBindings[0].provides,["scene"]);
  assert.equal(subject.pictureBindings[0].sourceNode.nodeId,entityNode.id,"主体图片绑定同步到实体节点");
  assert.deepEqual(subject.pictureBindings[0].selection,{mode:"node_selection"});
 });

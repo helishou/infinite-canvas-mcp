@@ -80,7 +80,22 @@ test("Studio status and history keep one live owner scope across queued, archive
     assert.deepEqual(history.segmentJobs, current.segmentJobs);
     assert.equal(current.segmentJobs.length, segments.length);
     assert.ok(current.segmentJobs.every((row: any) => row.episodeId === "live"));
-    assert.match(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, /第 2 段出片/);
+    const scoped = await read("/status?episodeId=live&segmentJobs=0");
+    assert.equal(scoped.segmentJobsSummary.total, segments.length);
+    assert.equal(scoped.jobs.length, 125);
+    assert.equal(scoped.jobCounts.queued, current.jobCounts.queued, "overall counts retain drama scope");
+    const missing = await read("/status?episodeId=foreign");
+    assert.deepEqual(missing.jobs, []);
+    assert.deepEqual(missing.segmentJobs, []);
+    assert.equal(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, "无法核对本段当前制作稿与画布，请刷新后重试", "no formal Clip reader was attached");
+    const video = "show:live:segment_video:2";
+    store.claimById(video);
+    store.markRunning(video, "exact-original");
+    store.setJobRecovery(video, { awaitingObservationForTaskId: "exact-original" });
+    const recent = (await read("/status")).segmentJobs.find((row: any) => row.jobId === video);
+    assert.equal(recent.status, "running", "a cached queued row cannot undo the claim");
+    assert.equal(recent.waitKind, "verification");
+    assert.equal(recent.runtimeTaskId, "exact-original");
     db.setSetting("drama.pipeline.options.show", { acceptingWork: false, sampleMode: true, budgetMicrocredits: 123 });
     db.db.prepare("UPDATE episode_productions SET archived_at=? WHERE episode_id='live'").run(now);
     const archived = await read("/status?segmentJobs=0");
@@ -92,7 +107,7 @@ test("Studio status and history keep one live owner scope across queued, archive
     assert.equal(store.listJobs("show").length, 179, "no historical jobs are deleted by polling");
 });
 
-test("queued Clip review inputs refresh between episodes, including legacy sample approval", async t => {
+test("queued Clip review inputs refresh between episodes, including explicit sample approval", async t => {
     const dir = mkdtempSync(join(tmpdir(), "pipeline-review-"));
     const file = join(dir, "runtime.sqlite");
     const db = new BackendDatabase(file);
@@ -102,8 +117,11 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
     const pipeline = new DramaPipeline({ store, token: "test", segmentQueueReader: {
         listEpisodes: () => episodes,
         readEpisode(id) {
-            if (id === "ep3") store.addApproval("show", "approve", "ep1");
-            return { segments, canvasSegmentIds: new Map() };
+            if (id === "ep3") store.addApproval("show", "approve", "sample");
+            return { segments, canvasSegmentIds: new Map(), readPromptInputs: () => new Map(segments.map(s => [s.id,
+                { projectId: id, clipId: s.id, issue: null, activeWriter: false }])), readVideoDependencies: () => new Map(segments.map((segment, i) =>
+                [segment.id, i === 1 ? { previousSegmentId: segments[3].id, previousCanvasSegmentId: "canvas-3",
+                    previousActive: false, previousReady: false } : null] as const)) };
         },
     } });
     t.after(() => { pipeline.stop(); store.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -113,6 +131,10 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
     store.succeed("sample", {});
     for (const ep of episodes) {
         segments.forEach((segment, i) => {
+            const prompt = `show:${ep.id}:segment_prompt:${i}`;
+            store.enqueue({ id: prompt, dramaId: "show", episodeId: ep.id, kind: "segment_prompt", stage: "segment_prompt",
+                dedupeKey: prompt, payload: { episodeNumber: ep.episodeNumber, segmentIndex: i, segmentId: segment.id } });
+            store.succeed(prompt, {});
             const id = `show:${ep.id}:segment_video:${i}`;
             store.enqueue({ id, dramaId: "show", episodeId: ep.id, kind: "segment_video", stage: "segment_video",
                 dedupeKey: id, payload: { episodeNumber: ep.episodeNumber, segmentIndex: i, segmentId: segment.id } });
@@ -125,7 +147,26 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
     assert.ok(rows.filter(row => row.episodeId === "ep2").every(row => /等待审阅/.test(String(row.waitReason))));
     const next = rows.filter(row => row.episodeId === "ep3");
     assert.equal(next[0].waitReason, null);
-    assert.match(String(next[1].waitReason), /等待第 1 段出片/);
+    assert.match(String(next[1].waitReason), /等待第 4 段视频完成/);
+    assert.equal(next[2].waitReason, null, "independent Clips are not serialized by episode index");
     assert.equal(approvals.mock.callCount(), episodes.length);
     assert.ok(jobs.mock.callCount() <= 1, "the legacy sample may require a scan, not one per Clip");
+});
+
+test("archive review evidence does not invent stale rerun jobs but cannot hide a real attempt", async t => {
+    const dir = mkdtempSync(join(tmpdir(), "pipeline-archive-review-"));
+    const file = join(dir, "runtime.sqlite");
+    const db = new BackendDatabase(file);
+    const store = new PipelineStore(file);
+    const segments = ["unverified", "history_only", "archive_missing", "stale"].map(id => ({ id, state: { videoStatus: id } }));
+    const pipeline = new DramaPipeline({ store, token: "test", segmentQueueReader: {
+        listEpisodes: () => [{ id: "ep", episodeNumber: 1, canvasId: null }],
+        readEpisode: () => ({ segments, canvasSegmentIds: new Map() }),
+    } });
+    t.after(() => { pipeline.stop(); store.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+    store.upsert({ dramaId: "show", status: "running", reviewMode: "auto" });
+    store.enqueue({ id: "real", dramaId: "show", episodeId: "ep", kind: "segment_video", stage: "segment_video", dedupeKey: "real",
+        payload: { episodeNumber: 1, segmentIndex: 1, segmentId: "history_only" } });
+    const rows = (await pipeline.segmentQueue("show")).filter(row => row.kind === "video");
+    assert.deepEqual(rows.map(row => [row.segmentId, row.status]).sort(), [["history_only", "queued"], ["stale", "stale"]]);
 });

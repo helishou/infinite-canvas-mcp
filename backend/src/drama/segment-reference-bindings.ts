@@ -12,7 +12,8 @@
  *
  * 不写任何 DB / HTTP，只做数据派生，便于单测锁定顺序、去重与 id 稳定性。
  */
-import { REFERENCE_ROLES, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
+import { REFERENCE_ROLES, stableReferenceId, mapH3PromptOutsideDialogue, roleForPicturePurposes as sharedRoleForPicturePurposes } from "@basketikun/canvas-agent/reference-contract";
+import { pictureBindingPurposes, resolveSubjectPictureBindingIds } from "@basketikun/canvas-agent/drama/production-contract";
 import { buildReferenceIndex, type ReferenceIndex } from "./hermes-reference-map.js";
 
 type Rec = Record<string, any>;
@@ -25,19 +26,25 @@ export type SegmentReferenceLegendEntry = {
     name: string;
     kind: string;
     role: Role;
+    subjectId?: string;
+    pictureBindingId?: string;
+    picturePurpose?: string[];
 };
 
 export type DerivedSegmentReferenceBindings = {
     bindings: Rec[];
     referenceOrder: string[];
     legend: SegmentReferenceLegendEntry[];
-    /** 超出 H3 9 张上限、缺 storageKey 等可观测告警，由调用方写 pipeline 日志。 */
+    /** 所有引用均保留；超限与缺图可诊断，禁止静默截断。 */
     warnings: string[];
     /** shotId → 该镜在最终 legend 中的参考图编号（1 起），供 segment-writer 使用。 */
     referencesByShot: Record<string, number[]>;
+    requiredImageCount: number;
+    missingImageAssetIds: string[];
 };
 
-type AssetDesc = { assetId: string; name: string; kind: string };
+type PictureIdentity = { subjectId: string; pictureBindingId: string; sourceNodeId: string; picturePurpose?: string[]; declaredIdentity?: boolean };
+type AssetDesc = { assetId: string; name: string; kind: string; picture?: PictureIdentity; pinnedResult?: string };
 
 const MAX_H3_REFERENCE_IMAGES = 9;
 const ROLE_BY_KIND: Record<string, Role> = {
@@ -63,6 +70,24 @@ function roleForKind(kind: string): Role {
     return ROLE_BY_KIND[kind.toLowerCase()] || "other";
 }
 
+/** An explicit Picture purpose takes precedence over the generic entity kind.
+ * Preserve the association with its formal owner separately from its image role. */
+export function roleForPicturePurposes(kind: string, purposes: string[]): Role {
+    return sharedRoleForPicturePurposes(purposes, roleForKind(kind));
+}
+
+const PICTURE_PURPOSE_NAMES: Record<string, string> = {
+    identity: "身份/面容", body: "体型", clothing: "服装", wardrobe: "服装", environment: "环境", scene: "环境",
+    motion: "动作", composition: "构图", prop: "道具", expression: "表情",
+};
+
+export function nameForPicturePurposes(name: string, purposes: string[], kind: string): string {
+    if (!purposes.length || purposes.every(purpose => purpose === "identity" || purpose === "environment" || purpose === "scene" || purpose === "prop")) return name;
+    const labels = [...new Set(purposes.map(purpose => PICTURE_PURPOSE_NAMES[purpose] || purpose))].join("、");
+    if (!purposes.includes("identity") && kind === "character") return `${name}的${labels}参考（仅取${labels}，不取图中人物的身份或面容）`;
+    return `${name}的${labels}参考`;
+}
+
 /**
  * asset_plan 的实体域 → asset 描述。
  * 主键是 entity_id；老数据缺 entity_id 时按 kind 找到对应 registry 的同名条目借 id；
@@ -71,13 +96,16 @@ function roleForKind(kind: string): Role {
 function buildEntityAssetMap(source: Rec) {
     const byEntity = new Map<string, AssetDesc>();
     const byAssetId = new Map<string, AssetDesc>();
-    const byName = new Map<string, AssetDesc>();
+    const ambiguous = new Set<string>();
+    const register = (id: string, desc: AssetDesc) => {
+        if (byEntity.has(id) && byEntity.get(id)?.assetId !== desc.assetId) ambiguous.add(id);
+        else byEntity.set(id, desc);
+    };
     const registries: Record<string, Rec[]> = {
         character: rows(source?.character_registry),
         scene: rows(source?.scene_registry),
         subject: rows(source?.subject_registry),
     };
-    const allRegistry = [...registries.character, ...registries.scene, ...registries.subject];
 
     for (const row of rows(source?.asset_plan)) {
         const assetId = textOf(row.id || row.asset_id);
@@ -86,38 +114,34 @@ function buildEntityAssetMap(source: Rec) {
         const kind = textOf(row.kind || row.asset_kind);
         const desc: AssetDesc = { assetId, name, kind };
         if (!byAssetId.has(assetId)) byAssetId.set(assetId, desc);
-        if (name && !byName.has(name)) byName.set(name, desc);
 
         const entityId = textOf(row.entity_id);
         if (entityId) {
-            if (!byEntity.has(entityId)) byEntity.set(entityId, desc);
+            register(entityId, desc);
         } else {
             const kindRegistry = registries[kind] || [];
-            const reg = (name ? kindRegistry.find((item) => textOf(item.name) === name) : undefined)
-                || (name ? allRegistry.find((item) => textOf(item.name) === name) : undefined);
+            const matches = name ? kindRegistry.filter(item => textOf(item.name) === name) : [];
+            const reg = matches.length === 1 ? matches[0] : undefined;
             const key = textOf(reg?.id) || stableReferenceId("asset", name || assetId, 0);
-            if (key && !byEntity.has(key)) byEntity.set(key, desc);
+            if (key) register(key, desc);
         }
         // 有些镜头直接拿 asset id 当 entity id 用，双向兜底不吃亏。
-        if (!byEntity.has(assetId)) byEntity.set(assetId, desc);
+        register(assetId, desc);
     }
 
     const resolve = (entityId: string): AssetDesc | undefined => {
         const id = textOf(entityId);
         if (!id) return undefined;
+        if (ambiguous.has(id)) return undefined;
         const direct = byEntity.get(id);
         if (direct) return direct;
         // 同一场次多次出现会写成 `entity-scene-x#6`（出现序号后缀），资产登记仍是基础 id；
         // 影策把同一 cast 的多次出现视为同一场景资产，这里剥掉 #N 后缀再解析一次。
         const canonical = id.replace(/#\d+$/, "");
         if (canonical !== id) {
+            if (ambiguous.has(canonical)) return undefined;
             const base = byEntity.get(canonical);
             if (base) return base;
-        }
-        const reg = allRegistry.find((item) => textOf(item.id) === id || textOf(item.id) === canonical);
-        if (reg) {
-            const named = byName.get(textOf(reg.name));
-            if (named) return named;
         }
         return undefined;
     };
@@ -152,40 +176,36 @@ export function deriveSegmentReferenceBindings(
     includeMissing = false,
 ): DerivedSegmentReferenceBindings {
     const { resolve, byAssetId } = buildEntityAssetMap(source);
-    // 资产 → 制作稿主体/图片绑定身份：源稿直投的绑定也带上 subjectId/sourceNodeId/pictureBindingId，
-    // 制作台才能按段换造型（造型候选与 set_segment_subject_look 都靠这些身份），投影也才能建角色组。
-    const entityByAsset = new Map<string, string>();
-    for (const plan of rows(source?.asset_plan)) {
-        const assetId = textOf(plan.id || plan.asset_id), entityId = textOf(plan.entity_id);
-        if (assetId && entityId) entityByAsset.set(assetId, entityId);
-    }
-    const bindingByAsset = new Map<string, { subjectId: string; pictureBindingId: string; sourceNodeId: string }>();
-    const subjectByEntity = new Map<string, Rec>();
-    for (const subject of rows(source?.subject_registry)) {
-        const subjectId = textOf(subject.id), entityId = textOf(recordOf(subject.entityRef).id);
-        if (entityId) subjectByEntity.set(entityId, subject);
-        for (const binding of rows(subject.pictureBindings)) {
-            const assetId = textOf(binding.assetId);
-            if (!assetId || !subjectId) continue;
-            bindingByAsset.set(assetId, { subjectId, pictureBindingId: textOf(binding.id), sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId) });
+    const subjects = rows(source?.subject_registry);
+    const subjectById = new Map(subjects.map(subject => [textOf(subject.id), subject]));
+    const assetIdentities = new Map<string, PictureIdentity[]>();
+    const identityOf = (subject: Rec, binding: Rec): PictureIdentity => ({
+        subjectId: textOf(subject.id),
+        pictureBindingId: textOf(binding.id),
+        sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId),
+        // 角色造型（characterImages 的 selected_result）就是该造型的身份图；旧稿只写了 clothing，这里按实际用途读。
+        picturePurpose: pictureBindingPurposes(binding),
+        declaredIdentity: Array.isArray(binding.provides) && binding.provides.map(String).includes("identity"),
+    });
+    for (const subject of subjects) for (const binding of rows(subject.pictureBindings)) {
+        const id = textOf(binding.assetId);
+        if (!id || !subject.id || !binding.id) continue;
+        const ownAsset = resolve(textOf(recordOf(subject.entityRef).id))?.assetId;
+        const candidates = assetIdentities.get(id) || [];
+        // A legacy asset-row lookup cannot establish ownership of a borrowed picture.
+        if (ownAsset === id || !ownAsset && rows(subject.pictureBindings).length === 1) {
+            candidates.push(identityOf(subject, binding));
+            assetIdentities.set(id, candidates);
         }
     }
-    // subjectId → 可选参考图资产：拆镜时登记的 subject_usages 只带主体 id，
-    // 这里反查它登记过的图（优先 pictureBindings[0]，否则退回 entityRef 的资产计划项）。
-    const assetBySubject = new Map<string, string>();
-    for (const subject of rows(source?.subject_registry)) {
-        const subjectId = textOf(subject.id);
-        if (!subjectId) continue;
-        const assetId = textOf(rows(subject.pictureBindings)[0]?.assetId) || textOf(recordOf(subject.entityRef).id);
-        if (assetId) assetBySubject.set(subjectId, assetId);
-    }
     const identityFor = (assetId: string) => {
-        const direct = bindingByAsset.get(assetId);
-        if (direct) return direct;
-        const subject = subjectByEntity.get(entityByAsset.get(assetId) || "");
-        const binding = subject ? rows(subject.pictureBindings)[0] : undefined;
-        if (!subject || !binding) return undefined;
-        return { subjectId: textOf(subject.id), pictureBindingId: textOf(binding.id), sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId) };
+        const candidates = assetIdentities.get(assetId) || [];
+        if (candidates.length === 1) return candidates[0];
+        // 造型绑定也算身份图，但它只是某一套造型；同资产同时挂着声明了 identity 的默认绑定时，以声明的为准。
+        const declared = candidates.filter(candidate => candidate.declaredIdentity);
+        if (declared.length === 1) return declared[0];
+        const identity = candidates.filter(candidate => candidate.picturePurpose?.includes("identity"));
+        return identity.length === 1 ? identity[0] : undefined;
     };
     const assets = recordOf(director?.assets);
     // director.assets 的键可能比 asset_plan 多/少一段共享前缀（实测第4集陆沉：
@@ -203,8 +223,7 @@ export function deriveSegmentReferenceBindings(
     // 权威源：共享画布资产节点的真图 storageKey（override）；分集 director.assets 只是冗余缓存，
     // 可能与节点真值漂移（重拆/生图失败后尤其），只在 override 缺失时兜底。
     const keyOf = (assetId: string): string => {
-        const authoritative = storageOverride?.get(assetId);
-        if (authoritative) return authoritative;
+        if (storageOverride?.has(assetId)) return storageOverride.get(assetId) || "";
         return cachedKeyOf(assetId);
     };
     const shotInputs = recordOf(director?.shotInputs);
@@ -230,9 +249,9 @@ export function deriveSegmentReferenceBindings(
      * 做最长匹配解析，历史稿与新稿都不依赖上游把 ID 写对；名字不在白名单绝不猜。
      */
     const byText = (shot: Rec, index: Map<string, string>): string[] => {
-        const text = [shot.visual, shot.title, shot.action, shot.imagePrompt,
-            ...(Array.isArray(shot.dialogues) ? shot.dialogues.map((d: Rec) => [d.text, d.speaker].filter(Boolean).join(" ")) : []),
-        ].filter(Boolean).join(" ");
+        // Dialogue text/speaker cannot prove a person or a referenced prop
+        // appears on screen. Only visual/action descriptions are legacy hints.
+        const text = [shot.visual, shot.title, shot.action, shot.imagePrompt].filter(Boolean).join(" ");
         if (!text) return [];
         const out: string[] = [];
         // 长名优先，避免「女子」先命中把「红衣女子」吞掉。
@@ -245,9 +264,13 @@ export function deriveSegmentReferenceBindings(
         return out;
     };
     const warnings: string[] = [];
+    const resolveScene = (id: string): AssetDesc | undefined => {
+        const asset = resolve(id);
+        return asset?.kind.toLowerCase() === "scene" ? asset : undefined;
+    };
 
     // 先按镜头收集三类 asset id，再按类别全局去重 → [sceneA, sceneB, char1, char2, prop]。
-    const grouped: Array<{ shotId: string; byCategory: Record<(typeof CATEGORY_ORDER)[number], AssetDesc[]> }> = [];
+    const grouped: Array<{ shotId: string; formalScene: boolean; byCategory: Record<(typeof CATEGORY_ORDER)[number], AssetDesc[]> }> = [];
     for (const rawShotId of (Array.isArray(shotIds) ? shotIds : []).map(String)) {
         const shot = shotById.get(rawShotId);
         if (!shot) continue;
@@ -255,155 +278,245 @@ export function deriveSegmentReferenceBindings(
 
         // 具体场景优先取 beat 级 sceneAssetId（由 shotInputs 透传）；场次级 scene_id 只能是章节占位时用它纠正。
         const sceneInputId = textOf(recordOf(shotInputs[rawShotId]).sceneAssetId);
-        const sceneIdText = sceneInputId || textOf(shot.scene_id || shot.sceneId);
-        const scene = resolve(sceneIdText)
-            // 名字留痕兜底：ID 缺失时按 Hermes 原始场景名解析（资产晚登记场景）。
-            || resolve(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
-            // 章节标题占位（白名单外）时按镜头文本里的场景资产名解析。
-            || resolve(byText(shot, refIndex.scenes)[0] || "");
-        if (scene) byCategory.scene.push(scene);
+        const explicitAuthority = shot.referenceAuthority === "explicit";
+        const scene = resolveScene(sceneInputId)
+            // A stale or mis-typed override must not hide the shot's valid scene.
+            || (!explicitAuthority || !sceneInputId ? resolveScene(textOf(shot.scene_id) || textOf(shot.sceneId)) : undefined)
+            // Names are legacy fallbacks, not a replacement for a valid ID.
+            || (!explicitAuthority ? resolveScene(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
+                || resolveScene(byText(shot, refIndex.scenes)[0] || "") : undefined);
+        // Formal scene/prop usages own their Picture selection just as a
+        // character usage does. Preserve legacy scene_id/assetIds only for
+        // entities that do not have a formal usage in this Shot.
+        const coveredProps = new Set<string>();
+        let formalScene = false;
+        for (const usage of rows(shot.subject_usages)) {
+            const subject = subjectById.get(textOf(usage.subjectId));
+            const entity = recordOf(subject?.entityRef);
+            const kind = subject?.kind === "scene" || entity.kind === "scene" ? "scene"
+                : subject?.kind === "prop" ? "prop" : undefined;
+            if (!subject || !kind) continue;
+            const pictures = rows(subject.pictureBindings);
+            const explicit = usage.pictureBindingMode === "explicit" || (Array.isArray(usage.pictureBindingIds) && usage.pictureBindingIds.length > 0);
+            // Initial storyboard registration may precede image-node creation.
+            // Such legacy shells still derive the registered asset, unless the
+            // author explicitly chose no Picture or marked the usage offscreen.
+            if (!explicitAuthority && !explicit && !pictures.some(picture => picture.id && Array.isArray(picture.provides) && picture.provides.length)
+                && usage.presentation !== "offscreen_voice" && (kind === "scene" || usage.presentation === "visible")) continue;
+            if (kind === "scene") formalScene = true;
+            else {
+                const ownAsset = resolve(textOf(entity.id))?.assetId;
+                if (ownAsset) coveredProps.add(ownAsset);
+                for (const picture of rows(subject.pictureBindings)) {
+                    const assetId = textOf(picture.assetId);
+                    if (assetId) coveredProps.add(propDesc(assetId, byAssetId)?.assetId || assetId);
+                }
+            }
+            const presentation = textOf(usage.presentation);
+            // Scene state_context can carry the background environment image;
+            // other offscreen subjects must not be resurrected as visible assets.
+            if (presentation === "offscreen_voice" || presentation && presentation !== "visible"
+                && !(presentation === "state_context" && (kind === "scene" || explicit))) continue;
+            const resolved = resolveSubjectPictureBindingIds(subject, {
+                ...usage, presentation: presentation || "visible",
+            });
+            for (const issue of resolved.issues) warnings.push(`镜头 ${rawShotId}: ${issue}`);
+            for (const bindingId of resolved.bindingIds) {
+                const binding = rows(subject.pictureBindings).find(row => textOf(row.id) === bindingId);
+                const assetId = textOf(binding?.assetId);
+                if (!binding || !assetId) continue;
+                const selection = recordOf(binding.selection);
+                const desc = resolve(assetId) || { assetId, name: textOf(recordOf(assets[assetId]).name) || assetId, kind };
+                byCategory[kind].push({ ...desc, kind, picture: identityOf(subject, binding),
+                    ...(selection.mode === "selected_result" ? { pinnedResult: textOf(selection.resultId) } : {}) });
+            }
+        }
+        if (scene && !formalScene) byCategory.scene.push(scene);
 
         const structuredCharacters = Array.isArray(shot.characters) && shot.characters.length
             ? shot.characters.map((value: unknown) => textOf((value as Rec)?.id || (value as Rec)?.character_id || value))
             : [];
-        // characters 缺失时退回拆镜登记的 subject_usages（presentation 非 state_context 即可见主体）：
-        // 实测第 4 集双婢镜头 characters 为空、usages 里却有 EP4-SUBJ-MAID-ENSEMBLE，
-        // 只读 characters 会让整段派生为空并被 ref2va 出片门禁拦死。
-        const usageCharacters = structuredCharacters.length ? [] : rows(shot.subject_usages)
-            .filter((usage) => textOf(usage.presentation).toLowerCase() !== "state_context")
-            .map((usage) => assetBySubject.get(textOf(usage.subjectId)) || "")
-            .filter(Boolean);
-        const characterIds = structuredCharacters.length
-            ? structuredCharacters
-            : (usageCharacters.length
-                ? usageCharacters
-                : (fallbackIds(shot.hermesCharacterNames, refIndex.characters).length
-                    ? fallbackIds(shot.hermesCharacterNames, refIndex.characters)
-                    : byText(shot, refIndex.characters)));
+        // The Shot usage owns the selection; the old characters/name lists can
+        // still fill unrelated legacy actors, but must not resurrect this subject's main image.
+        const coveredCharacters = new Set<string>(Array.isArray(shot.offscreen_character_ids)
+            ? shot.offscreen_character_ids.flatMap((id: unknown) => [textOf(id), resolve(textOf(id))?.assetId || ""]).filter(Boolean) : []);
+        // Shot input assetIds historically mixed actors with props. The actor's
+        // formal usage already owns these assets, including when it chooses no
+        // image. The raw asset alone cannot independently select the lender.
+        const usagePictureAssets = new Set<string>();
+        let hasCharacterUsage = false;
+        for (const usage of rows(shot.subject_usages)) {
+            const subject = subjectById.get(textOf(usage.subjectId));
+            const entity = recordOf(subject?.entityRef);
+            if (!subject || (subject.kind !== "character" && entity.kind !== "character")) continue;
+            hasCharacterUsage = true;
+            const entityId = textOf(entity.id);
+            coveredCharacters.add(entityId);
+            const ownAsset = resolve(entityId)?.assetId;
+            if (ownAsset) {
+                coveredCharacters.add(ownAsset);
+                usagePictureAssets.add(ownAsset);
+            }
+            const pictures = rows(subject.pictureBindings);
+            for (const picture of pictures) {
+                const assetId = textOf(picture.assetId);
+                if (assetId) usagePictureAssets.add(propDesc(assetId, byAssetId)?.assetId || assetId);
+            }
+            const presentation = textOf(usage.presentation);
+            if (presentation && presentation !== "visible") continue;
+            const explicit = usage.pictureBindingMode === "explicit" || (Array.isArray(usage.pictureBindingIds) && usage.pictureBindingIds.length > 0);
+            if (!explicitAuthority && !explicit && !pictures.some(picture => picture.id && Array.isArray(picture.provides) && picture.provides.length)) {
+                // Old imported usages can name a character without a formal picture contract.
+                const legacy = resolve(textOf(pictures[0]?.assetId) || entityId);
+                if (legacy) byCategory.character.push(legacy);
+                continue;
+            }
+            const resolved = resolveSubjectPictureBindingIds(subject, { ...usage, presentation: "visible" });
+            for (const issue of resolved.issues) warnings.push(`镜头 ${rawShotId}: ${issue}`);
+            for (const id of resolved.bindingIds) {
+                const binding = pictures.find(picture => textOf(picture.id) === id);
+                const assetId = textOf(binding?.assetId);
+                if (!binding || !assetId) continue;
+                const selection = recordOf(binding.selection);
+                const desc = resolve(assetId) || { assetId, name: textOf(recordOf(assets[assetId]).name) || assetId, kind: "character" };
+                byCategory.character.push({
+                    ...desc, kind: "character", picture: identityOf(subject, binding),
+                    ...(selection.mode === "selected_result" ? { pinnedResult: textOf(selection.resultId) } : {}),
+                });
+            }
+        }
+        const namedCharacters = fallbackIds(shot.hermesCharacterNames, refIndex.characters);
+        // Known structured IDs and exact late-resolved Hermes labels may
+        // coexist. Formal subject selections still own their image slots.
+        const lateTrace = shot.hermesReferenceTraceMode === "unresolved";
+        const characterIds = explicitAuthority || structuredCharacters.length || hasCharacterUsage
+            ? [...new Set([...structuredCharacters, ...(lateTrace ? namedCharacters : [])])]
+            : namedCharacters.length ? namedCharacters : byText(shot, refIndex.characters);
         for (const entityId of characterIds) {
             const character = resolve(entityId);
-            if (character) byCategory.character.push(character);
+            if (character && !coveredCharacters.has(entityId) && !coveredCharacters.has(character.assetId)) byCategory.character.push(character);
         }
 
         const input = recordOf(shotInputs[rawShotId]);
         const structuredProps = Array.isArray(input.assetIds) && input.assetIds.length
             ? input.assetIds.map((value: unknown) => textOf(value)) : [];
-        const propAssetIds = structuredProps.length
-            ? structuredProps
-            : (fallbackIds(shot.hermesPropNames, refIndex.props).length
-                ? fallbackIds(shot.hermesPropNames, refIndex.props)
-                : byText(shot, refIndex.props));
+        const namedProps = fallbackIds(shot.hermesPropNames, refIndex.props);
+        const propAssetIds = explicitAuthority || structuredProps.length
+            ? [...new Set([...structuredProps, ...(lateTrace ? namedProps : [])])]
+            : namedProps.length ? namedProps : byText(shot, refIndex.props);
         for (const assetId of propAssetIds) {
             if (!assetId) continue;
-            const desc = propDesc(assetId, byAssetId);
-            if (desc) byCategory.prop.push(desc);
+            const resolvedProp = resolve(assetId);
+            const desc = propDesc(assetId, byAssetId) || (resolvedProp?.kind === "prop" ? resolvedProp : undefined);
+            if (desc && !coveredProps.has(desc.assetId) && !(formalScene && desc.kind === "scene") && !(desc.kind === "character" && (usagePictureAssets.has(desc.assetId)
+                || coveredCharacters.has(desc.assetId) || coveredCharacters.has(assetId)))) byCategory.prop.push(desc);
         }
-        grouped.push({ shotId: rawShotId, byCategory });
+        grouped.push({ shotId: rawShotId, formalScene, byCategory });
     }
 
-    // 场景图保底：整章只建一个剧本场次时，所有 shot.scene_id 都是章节标题，
-    // resolve() 解析不到任何具体场景资产 → 全段没有场景图，ref2va 拿不到环境参考。
-    // 此时回退到 asset_plan 中第一个有归档图的场景资产，保证每段至少有一张场景图。
-    // 精准的环境级匹配属于后续优化；"绝不让场景图缺席"是这里必须守住的底线。
-    const anyScene = grouped.some((group) => group.byCategory.scene.length > 0);
-    if (!anyScene) {
-        const sceneAssets = rows(source?.asset_plan).filter((row) =>
-            textOf(row.kind || row.asset_kind).toLowerCase() === "scene"
-            && keyOf(textOf(row.id || row.asset_id)));
-        // 只有一个场景资产时它是唯一真值，沿用保底；多场景时绝不拿第一张图套所有段——
-        // 那会把「整章一个占位 scene_id」变成全片同一张错误环境图。宁可暴露缺绑，等镜头级 sceneAssetId。
-        if (sceneAssets.length === 1) {
-            const row = sceneAssets[0];
-            const assetId = textOf(row.id || row.asset_id);
-            const fallbackScene = { assetId, name: textOf(row.asset_name || row.name) || assetId, kind: "scene" } as AssetDesc;
-            for (const group of grouped) group.byCategory.scene.push(fallbackScene);
-            warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已回退到默认场景图 ${fallbackScene.name}`);
+    // Count registered scenes, not available images. Archive readiness does not
+    // make the only available image the correct scene in a multi-scene project.
+    if (grouped.some(group => !group.formalScene) && !grouped.some(group => group.byCategory.scene.length > 0)) {
+        const sceneAssets = [...byAssetId.values()].filter(asset => asset.kind.toLowerCase() === "scene");
+        const fallbackScene = sceneAssets[0];
+        if (sceneAssets.length === 1 && keyOf(fallbackScene.assetId)) {
+            for (const group of grouped) if (!group.formalScene) group.byCategory.scene.push(fallbackScene);
+            warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已回退到默认场景图 ${fallbackScene.name || fallbackScene.assetId}`);
         } else if (sceneAssets.length > 1) {
             warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已跳过场景参考；需在镜头上指定 sceneAssetId`);
         }
     }
 
-    const ordered: AssetDesc[] = [];
-    const seen = new Set<string>();
-    const seenStorage = new Set<string>();
-    const descriptor = new Map<string, AssetDesc>();
-    // 归档前把「资产本体 id + 后缀哈希」的历史派生 id 归一到资产计划 id：
-    // 画布绑定只认资产计划的稳定身份，否则补绑会不断追加幽灵行、审计同时报缺失与多余。
+    const ordered: Array<{ desc: AssetDesc; storageKey: string; identityKey: string }> = [];
+    const seen = new Map<string, string>();
+    const aliases = new Map<string, string>();
     const canonicalAssetId = (assetId: string): string => {
         if (byAssetId.has(assetId)) return assetId;
         const prefixed = [...byAssetId.keys()].filter(id => assetId.startsWith(`${id}-`));
-        return prefixed.length === 1 && prefixed[0].length < assetId.length ? prefixed[0] : assetId;
+        return prefixed.length === 1 ? prefixed[0] : assetId;
     };
-    for (const category of CATEGORY_ORDER) {
-        for (const group of grouped) {
-            for (const desc of group.byCategory[category]) {
-                const assetId = canonicalAssetId(desc.assetId);
-                if (!assetId || seen.has(assetId)) continue;
-                const normalized = assetId === desc.assetId ? desc : { ...desc, assetId };
-                // 同一张归档图可能被两个不同 asset 引用（典型：场景图保底补的 asset-plan 项 +
-                // 投影阶段的真实场景资产，指向同一 storageKey）。按 storageKey 再去重一次，
-                // 否则 H3 会收到两个编号都指向同一张图（实网 ep1 段1 的 <图1><图1>）。
-                // 先用有 storageKey 的做键；没有 storageKey 的稍后由 withMedia 阶段剔除。
-                const storageKey = keyOf(assetId);
-                if (storageKey && seenStorage.has(storageKey)) continue;
-                seen.add(assetId);
-                if (storageKey) seenStorage.add(storageKey);
-                ordered.push(normalized);
-                descriptor.set(assetId, normalized);
-            }
-        }
+    const stableKeyOf = (desc: AssetDesc): string => desc.picture
+        ? JSON.stringify([desc.picture.subjectId, desc.picture.pictureBindingId])
+        : canonicalAssetId(desc.assetId);
+    const pictureKeyOf = (desc: AssetDesc): string => {
+        const assetKey = keyOf(desc.assetId);
+        if (desc.pinnedResult === undefined) return assetKey;
+        // A pinned outfit must never fall back to a different asset cover.
+        const key = desc.pinnedResult.split(":character-image:").at(-1) || "";
+        return key && (key === assetKey || /^image:[^\s]+$/.test(key)) ? key : "";
+    };
+    for (const category of CATEGORY_ORDER) for (const group of grouped) for (const original of group.byCategory[category]) {
+        const assetId = original.picture ? original.assetId : canonicalAssetId(original.assetId);
+        const desc = assetId === original.assetId ? original : { ...original, assetId };
+        const identityKey = stableKeyOf(desc);
+        if (aliases.has(identityKey)) continue;
+        const storageKey = pictureKeyOf(desc);
+        // Actual image bytes are not identity evidence. Only an already canonical
+        // asset or exact formal Picture identity may share an ordinal.
+        const mediaKey = storageKey ? JSON.stringify([storageKey, desc.assetId, desc.picture?.subjectId, desc.picture?.pictureBindingId]) : "";
+        const prior = mediaKey ? seen.get(mediaKey) : undefined;
+        aliases.set(identityKey, prior ?? identityKey);
+        if (prior) continue;
+        if (mediaKey) seen.set(mediaKey, identityKey);
+        if (!storageKey) warnings.push(`资产 ${desc.assetId} 没有 storageKey，段 ${segmentId} 跳过该参考图`);
+        ordered.push({ desc, storageKey, identityKey });
     }
-
-    // 没有归档图的资产不能提交给 H3：跳过并记告警，绝不抛错打断整条流水线。
-    const withMedia = ordered.filter((desc) => {
-        const storageKey = keyOf(desc.assetId);
-        if (!storageKey) {
-            warnings.push(`资产 ${desc.assetId} 没有 storageKey，段 ${segmentId} 跳过该参考图`);
-            return false;
-        }
-        return true;
-    });
+    const withMedia = ordered.filter(item => item.storageKey);
 
     // includeMissing 只用于读时占位（段卡 chip + 未附图原因），不用于提交：提交仍只带 withMedia。
-    let kept = includeMissing ? ordered : withMedia;
+    const kept = includeMissing ? ordered : withMedia;
     if (kept.length > MAX_H3_REFERENCE_IMAGES) {
-        warnings.push(`段 ${segmentId} 派生参考图 ${kept.length} 张，超过 H3 上限 ${MAX_H3_REFERENCE_IMAGES} 张，已截断`);
-        kept = kept.slice(0, MAX_H3_REFERENCE_IMAGES);
+        warnings.push(`段 ${segmentId} 派生参考图 ${kept.length} 张，超过 H3 上限 ${MAX_H3_REFERENCE_IMAGES} 张，需调整 Clip 边界或显式选择引用，全部保留`);
     }
 
     const bindings: Rec[] = [];
     const legend: SegmentReferenceLegendEntry[] = [];
     for (let index = 0; index < kept.length; index += 1) {
-        const desc = descriptor.get(kept[index].assetId) || kept[index];
-        const bindingId = stableReferenceId("binding", `${segmentId}:${desc.assetId}`, 0);
-        const role = roleForKind(desc.kind);
-        const identity = identityFor(desc.assetId);
+        const { desc, storageKey, identityKey } = kept[index];
+        const bindingId = stableReferenceId("binding", `${segmentId}:${identityKey}`, 0);
+        const identity = desc.picture ?? identityFor(desc.assetId);
+        const purposes = identity?.picturePurpose || [];
+        const role = roleForPicturePurposes(desc.kind, purposes);
+        // The writer consumes the legend's display text, not the binding's
+        // owner ID. Naming the source asset here casts the lender in the shot.
+        const formalSubject = desc.picture ? subjectById.get(desc.picture.subjectId) : undefined;
+        const ownerName = formalSubject ? textOf(formalSubject.name)
+            || resolve(textOf(recordOf(formalSubject.entityRef).id))?.name || textOf(formalSubject.id) : "";
+        const referenceName = ownerName
+            ? nameForPicturePurposes(ownerName, purposes, desc.kind)
+            : desc.name || desc.assetId;
         bindings.push({
             id: bindingId,
             bindingId,
             assetId: desc.assetId,
+            ...(ownerName ? { name: referenceName } : {}),
             label: `<Picture ${index + 1}>`,
             role,
             tags: [],
             enabled: true,
             usage: "reference",
             mediaType: "image",
-            storageKey: keyOf(desc.assetId),
+            storageKey,
+            ...(desc.pinnedResult ? { resultSelectionPolicy: { mode: "selected_result", resultId: desc.pinnedResult } } : {}),
             order: index,
             ...(identity?.subjectId ? { subjectId: identity.subjectId } : {}),
             ...(identity?.pictureBindingId ? { pictureBindingId: identity.pictureBindingId } : {}),
             ...(identity?.sourceNodeId ? { sourceNodeId: identity.sourceNodeId } : {}),
+            ...(identity?.picturePurpose?.length ? { picturePurpose: identity.picturePurpose } : {}),
         });
-        legend.push({ ordinal: index + 1, assetId: desc.assetId, name: desc.name || desc.assetId, kind: desc.kind, role });
+        legend.push({ ordinal: index + 1, assetId: desc.assetId, name: referenceName, kind: desc.kind, role,
+            ...(identity?.subjectId ? { subjectId: identity.subjectId } : {}),
+            ...(identity?.pictureBindingId ? { pictureBindingId: identity.pictureBindingId } : {}),
+            ...(purposes.length ? { picturePurpose: purposes } : {}) });
     }
 
-    const ordinalByAssetId = new Map(legend.map((entry) => [entry.assetId, entry.ordinal]));
+    const ordinalByIdentity = new Map(kept.map((item, index) => [item.identityKey, index + 1]));
     const referencesByShot: Record<string, number[]> = {};
     for (const group of grouped) {
         const ordinals: number[] = [];
         for (const category of CATEGORY_ORDER) {
             for (const desc of group.byCategory[category]) {
-                const ordinal = ordinalByAssetId.get(desc.assetId);
+                const ordinal = ordinalByIdentity.get(aliases.get(stableKeyOf(desc)) || "");
                 if (ordinal !== undefined && !ordinals.includes(ordinal)) ordinals.push(ordinal);
             }
         }
@@ -416,6 +529,8 @@ export function deriveSegmentReferenceBindings(
         legend,
         warnings,
         referencesByShot,
+        requiredImageCount: ordered.length,
+        missingImageAssetIds: [...new Set(ordered.filter(item => !item.storageKey).map(item => item.desc.assetId))],
     };
 }
 
@@ -423,11 +538,11 @@ export function deriveSegmentReferenceBindings(
 export function alignPromptPictures(text: string, bindingCount: number): { text: string; warnings: string[] } {
     const warnings: string[] = [];
     const count = Math.max(0, Number(bindingCount) || 0);
-    const out = String(text || "").replace(/@?参考图\s*(\d+)/g, (_match, digits: string) => {
+    const out = mapH3PromptOutsideDialogue(String(text || ""), part => part.replace(/@?参考图\s*(\d+)/g, (_match, digits: string) => {
         const ordinal = Number(digits);
         if (ordinal >= 1 && ordinal <= count) return `<Picture ${ordinal}>`;
         warnings.push(`提示词引用 参考图${digits} 超出本段 ${count} 张绑定，已剔除`);
         return "";
-    });
+    }));
     return { text: out, warnings };
 }

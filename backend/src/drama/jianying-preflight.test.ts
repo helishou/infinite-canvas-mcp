@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { isVideoMedia, JIANYING_ARCHIVE_MAX_BYTES, mediaReadable, planJianyingDraftPreview,
+import { isVideoMedia, jianyingVideoSuffix, JIANYING_ARCHIVE_MAX_BYTES, mediaReadable, planJianyingDraftPreview,
     type JianyingPreflightSegmentInput } from "./jianying-preflight.js";
 
 const base = (): JianyingPreflightSegmentInput => ({
@@ -24,6 +24,7 @@ test("reason 决策树：每个 hard-stop 都得到影策同名 reason 且 inclu
         [{ ambiguousResult: true }, "视频尚未就绪"],
         [{ media: null }, "视频资源不可用"],
         [{ media: { ...base().media!, mimeType: "image/png" } }, "视频资源不可用"],
+        [{ media: { ...base().media!, storageKey: "video:uuid", filePath: "blob.bin", mimeType: "video/x-unknown" } }, "无法确认视频封装格式，请核对归档素材的文件类型"],
         [{ media: { ...base().media!, bytes: 0 } }, "视频资源不可用"],
         [{ media: { ...base().media!, durationMs: 0 }, estimatedDurationMs: 0 }, "视频时长未知或无效"],
         [{ media: { ...base().media!, durationMs: 25 * 60 * 60 * 1000 } }, "视频时长未知或无效"],
@@ -96,6 +97,15 @@ test("isVideoMedia 不接受图片冒充视频，但允许通用 mime + 视频�
     assert.equal(isVideoMedia({ mimeType: "image/png", storageKey: "x.mp4" }), false);
     assert.equal(isVideoMedia({ mimeType: "application/octet-stream", storageKey: "x.mp4?token=1" }), true);
     assert.equal(isVideoMedia({ mimeType: "", storageKey: "x.txt" }), false);
+});
+
+test("剪映按归档文件及容器类型识别无后缀媒体键；不把图片当视频", () => {
+    const key = { storageKey: "video:opaque" };
+    assert.equal(jianyingVideoSuffix({ ...key, mimeType: "video/webm; codecs=vp9", filePath: "/archive/a.mp4" }), "webm");
+    assert.equal(jianyingVideoSuffix({ ...key, mimeType: "video/quicktime", filePath: "/archive/a.bin" }), "mov");
+    assert.equal(jianyingVideoSuffix({ ...key, mimeType: "video/mp4", filePath: "/archive/a.m4v" }), "m4v");
+    assert.equal(isVideoMedia({ ...key, mimeType: "application/octet-stream", filePath: "/archive/a.mkv" }), true);
+    assert.equal(isVideoMedia({ ...key, mimeType: "image/png", filePath: "/archive/a.mkv" }), false);
 });
 
 test("mediaReadable：stat 大小一致且首字节可读才算可读", t => {

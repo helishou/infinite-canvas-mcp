@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentErrorView, humanizeToolFailure, isHermesPromptTimeout, markTimedOutTurns, mergeAgentMessages, mergeUsage, normalizeHistoryMessages, normalizeToolName, productionResultSummary, scopeChatItem, toolName } from "./agent-event-formatters";
+import { agentErrorView, humanizeToolFailure, isHermesPromptTimeout, markTimedOutTurns, mergeAgentMessages, mergeUsage, normalizeHistoryMessages, normalizeToolName, productionResultSummary, scopeChatItem, toolDetail, toolName, toolPresentation } from "./agent-event-formatters";
 
 const timeout = "Hermes ACP 请求超时：session/prompt";
 
@@ -86,6 +86,15 @@ test("不认识的新工具至少显示裸名，不再带 mcp 服务器前缀", 
     const raw = "mcp__editor_infinite_canvas_deadbeef__brand_new_tool";
     assert.equal(toolName(raw), "调用工具：brand_new_tool");
     assert.equal(toolName(""), "工具操作");
+});
+
+test("director activity keeps the raw tool ID for live events and recovers older fallback titles", () => {
+    const raw = "mcp__studio__drama_set_active_project";
+    const detail = toolDetail({ type: "mcp_tool_call", tool: raw }, "completed");
+    assert.equal(toolName(raw), "切换当前剧目");
+    assert.deepEqual(toolPresentation(toolName(raw), detail), { label: "切换当前剧目", name: raw });
+    assert.deepEqual(toolPresentation("调用工具：drama_set_active_project"), { label: "切换当前剧目", name: "drama_set_active_project" });
+    assert.deepEqual(toolPresentation("编译结果待审核", { toolName: "production_compile" }), { label: "编译结果待审核", name: "production_compile" });
 });
 
 test("制作台回执摘要说清改了什么：版本 / 段数 / 剧情段 / 诊断", () => {

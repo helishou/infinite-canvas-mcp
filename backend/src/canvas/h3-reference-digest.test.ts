@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { archivedMediaDigest } from "./archived-media-digest.js";
+import { archivedMediaDigest, selectedVideoArchiveDigest } from "./archived-media-digest.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
@@ -96,6 +96,33 @@ test("queued sheet-enabled Clips retain their original slots; only new runs can 
     }
 });
 
+test("new frozen plans preserve intentional same-file scene Pictures; old queued plans keep their original numbering", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const referenceBindings = ["east", "west"].map(id => ({
+        id, assetId: id, label: id, mediaType: "image", role: "scene", storageKey: "image:river",
+        subjectId: "river", pictureBindingId: id + "-formal", enabled: true, usage: "reference",
+    }));
+    const segment = { id: "s", taskMode: "ref2va", prompt: "East <Picture 1>; west <Picture 2>.", referenceBindings };
+    stores.projects.create({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [segment] } }], connections: [] });
+    const input = { projectId: "p", nodeId: "n", segmentId: "s" };
+    const planner = new H3RunPlanner(stores);
+    const preview = planner.preview(input);
+    assert.deepEqual(preview.clips[0].referenceMap.map(ref => ref.id), ["east", "west"]);
+    const { runPlan } = planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {});
+    assert.equal(runPlan.plans[0].sceneIdentityVersion, 3);
+    for (const [plan, expected] of [[runPlan.plans[0], ["east", "west"]], [
+        { ...runPlan.plans[0], sceneIdentityVersion: undefined }, ["east"],
+    ]] as const) {
+        const clip = planner.clips.read({ ...input, runPlan }, plan);
+        const submitted = projectH3Submission(clip, { taskMode: "ref2va" }, {});
+        assert.deepEqual(submitted.selected.imageRefs.map(ref => ref.id), expected);
+        assert.deepEqual(submitted.editableReferences.map(ref => ref.id), ["east", "west"]);
+        assert.equal(submitted.promptFor(0), expected.length === 2 ? segment.prompt : "East <Picture 1>; west <Picture 1>.");
+    }
+});
+
 test("all 120 authored orders preserve each Picture across sheet composition and scene deduplication", () => {
     function* orders(ids: string[]): Generator<string[]> {
         if (!ids.length) { yield []; return; }
@@ -121,4 +148,74 @@ test("all 120 authored orders preserve each Picture across sheet composition and
             `[Shot 1] <Picture 1>\n[Shot 2] <Picture 1>\nRiver ${river} ${river}, layout <Picture ${ordinal("other")}>`,
         ), order.join(", "));
     }
+});
+
+test("a derived sheet prompt cannot clear an unresolved outfit citation in the actual authored text", () => {
+    const prompt = "  [Shot 1] <Picture 1>\n[Shot 2] <Picture 2>\n";
+    const input = { prompt, storyboardCompositeEnabled: true,
+        productionClipProjection: { outfitPromptConflict: createHash("sha256").update(prompt).digest("hex") },
+        referenceBindings: ["a","b"].map(id => ({id, assetId:id, label:id, storageKey:"image:"+id,
+            role:"storyboard", mediaType:"image", enabled:true, usage:"reference", tags:[]})),
+    };
+    const { compilation, composite } = compileH3Submission({}, input, "ref2va");
+    assert.deepEqual(composite?.sourceBindingIds, ["a","b"]);
+    assert.ok(compilation.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_prompt_stale"));
+});
+
+test("stable authored Picture IDs select composite panels after canonical reference ordering", () => {
+    const references = [
+        { id: "river", role: "scene", label: "澜河河底", subjectId: "scene-river" },
+        { id: "b", role: "storyboard", label: "镜头二" },
+        { id: "a", role: "storyboard", label: "镜头一" },
+    ].map(ref => ({ ...ref, assetId: ref.id, mediaType: "image", storageKey: "image:" + ref.id, enabled: true, usage: "reference", tags: [] }));
+    const prompt = "subject_definitions:\n{{subject:scene-river}} is 澜河河底 in {{picture:river}}.\nsummary:\nThe river.\ndetailed_description:\n[Shot 1] {{picture:a}} over the river.\n[Shot 2] {{picture:b}} by the bank.";
+    const { compilation, composite } = compileH3Submission({}, {
+        id: "clip", prompt, productionClipProjection: { targetId: "formal-clip" },
+        storyboardCompositeEnabled: true, referenceBindings: references,
+        storyboardShots: [{ referenceBindingId: "a" }, { referenceBindingId: "b" }],
+    }, "ref2va");
+    assert.deepEqual(composite?.sourceBindingIds, ["a", "b"]);
+    assert.deepEqual(compilation.references.map(ref => [ref.id, ref.token]), [["a", "<Picture 1>"], ["river", "<Picture 2>"]]);
+    assert.deepEqual(compilation.subjectMap.map(ref => [ref.id, ref.ordinal, ref.pictures]), [["scene-river", 1, [2]]]);
+    assert.match(compilation.compiledPrompt, /\[Shot 1\] <Picture 1> over the river\.\n\[Shot 2\] <Picture 1> by the bank\./);
+    assert.equal(compilation.issues.filter(issue => issue.severity === "error").length, 0);
+});
+
+test("selected video review validates actual bytes even with a retained catalog hash",t=>{
+    const dir=fs.mkdtempSync(path.join(os.tmpdir(),"selected-review-digest-"));t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+    const filePath=path.join(dir,"video.mp4");
+    const original=Buffer.from("video A");
+    fs.writeFileSync(filePath,original);
+    const sha256=createHash("sha256").update(original).digest("hex");
+    assert.equal(selectedVideoArchiveDigest({filePath,sha256}),sha256);
+    fs.writeFileSync(filePath,Buffer.from("video B"));
+    assert.equal(selectedVideoArchiveDigest({filePath,sha256}),null);
+    assert.equal(archivedMediaDigest({filePath,sha256}),sha256,"planning uses its frozen catalog, not review trust");
+});
+
+test("new runs coalesce a full scene/cast mirror, while an accepted v2 plan retains its original character slots", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const first = ["room", "actor", "dragon"].map((id, index) => ({
+        id, assetId: id, subjectId: id, label: id, storageKey: "image:" + id,
+        mediaType: "image", role: index ? "character_identity" : "scene", enabled: true, usage: "reference",
+    }));
+    const referenceBindings = [...first, ...first.map(row => ({ ...row, id: row.id + "-copy" }))];
+    const segment = { id: "s", taskMode: "ref2va", prompt: "Use <Picture 4> <Picture 5> <Picture 6>.",
+        referenceBindings, referenceOrder: referenceBindings.map(row => row.id) };
+    stores.projects.create({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [segment] } }], connections: [] });
+    const input = { projectId: "p", nodeId: "n", segmentId: "s" };
+    const planner = new H3RunPlanner(stores);
+    const preview = planner.preview(input);
+    assert.deepEqual(preview.clips[0].referenceMap.map(ref => ref.id), ["room", "actor", "dragon"]);
+    const { runPlan } = planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {});
+    const current = projectH3Submission(planner.clips.read({ ...input, runPlan }, runPlan.plans[0]), { taskMode: "ref2va" }, {});
+    assert.deepEqual(current.selected.imageRefs.map(ref => ref.id), ["room", "actor", "dragon"]);
+    assert.equal(current.promptFor(0), "Use <Picture 1> <Picture 2> <Picture 3>.");
+    assert.equal(current.editableReferences.length, 6);
+    const historical = projectH3Submission(planner.clips.read({ ...input, runPlan },
+        { ...runPlan.plans[0], sceneIdentityVersion: 2 }), { taskMode: "ref2va" }, {});
+    assert.deepEqual(historical.selected.imageRefs.map(ref => ref.id), ["room", "actor", "dragon", "actor-copy", "dragon-copy"]);
+    assert.equal(historical.promptFor(0), "Use <Picture 1> <Picture 4> <Picture 5>.");
 });

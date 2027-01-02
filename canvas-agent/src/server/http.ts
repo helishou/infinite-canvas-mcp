@@ -1,5 +1,5 @@
 import { executeDirectorSubagentTool } from "../agent/delegation.js";
-import { isProductionTool, executeProductionTool } from "../drama/production-tools.js";
+import { isProductionTool, executeProductionTool, ProductionReadRestartError } from "../drama/production-tools.js";
 export { CanvasSession } from "../canvas/session.js";
 import { ZodError } from "zod";
 import { toolInputSchemas } from "../canvas/schemas.js";
@@ -771,6 +771,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       }
       if (name === "drama_list_episodes") {
         const requestedId = String(input.dramaId || "").trim();
+        const keyword = String(input.keyword || "").trim();
+        if (keyword) return void res.json({
+          ok: true,
+          result: await backend.searchDramaEpisodes(keyword, Number(input.page || 1), Number(input.pageSize || 20), requestedId || undefined),
+        });
         const active = requestedId ? undefined : await resolveActiveDramaId();
         const dramaId = requestedId || active?.dramaId || "";
         if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");
@@ -811,12 +816,6 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
             String(input.episodeId || ""),
           ),
         });
-      if (name === "production_diagnose_clips") {
-        const params = new URLSearchParams({ offset: String(input.offset ?? 0), pageSize: String(input.pageSize ?? 200) });
-        if (input.nodeId) params.set("nodeId", String(input.nodeId));
-        if (Array.isArray(input.nodeIds) && input.nodeIds.length) params.set("nodeIds", JSON.stringify(input.nodeIds));
-        return void res.json({ ok: true, result: await backend.get(`/canvas/projects/${encodeURIComponent(String(input.projectId))}/h3-diagnose?${params}`) });
-      }
       if (name === "production_get_contract") {
         const query = new URLSearchParams();
         if (input.runtimeId) query.set("runtimeId", String(input.runtimeId));
@@ -827,13 +826,9 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
         if (input.includeSourceContract) query.set("includeSourceContract", "true");
         return void res.json({ ok: true, result: await backend.get(`/production/contract?${query}`) });
       }
-      if (["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"].includes(name)) {
-        const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(String(input.id))}/production` : `/drama/episodes/${encodeURIComponent(String(input.id))}/production`;
-        const params = new URLSearchParams({ view: String(input.view || "status"), offset: String(input.offset || 0), ...(input.pageSize ? { pageSize: String(input.pageSize) } : {}) });
-        const result = name === "production_get_compilation" ? await backend.get(`${base}/compilations/${encodeURIComponent(String(input.operationId))}?${params}`)
-          : name === "production_diagnose_bindings" ? await backend.get(`${base}/bindings`)
-          : name === "production_apply_compilation" ? await backend.post(`${base}/apply-compilation`, { preparedId: input.preparedId })
-          : await backend.post(`${base}/compile`, { operationId: input.operationId, expectedRevision: input.expectedRevision, director: input.director, scope: input.scope, ...(input.apply ? { apply: true } : {}) });
+      if (name === "production_diagnose_bindings") {
+        const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(String(input.id))}/production` : `/drama/${input.kind === "drama" ? "projects" : input.kind === "scene" ? "scenes" : "episodes"}/${encodeURIComponent(String(input.id))}/production`;
+        const result = await backend.get(`${base}/bindings?${new URLSearchParams({ pageSize: String(input.pageSize ?? 20), ...(typeof input.segmentId === "string" ? { segmentId: input.segmentId } : {}), ...(typeof input.cursor === "string" ? { cursor: input.cursor } : {}) })}`);
         return void res.json({ ok: true, result });
       }
       return void res.json({
@@ -1764,6 +1759,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       return void res
         .status(error.statusCode)
         .json({ ok: false, error: error.message });
+    if (error instanceof ProductionReadRestartError) return void res.status(409).json({ ok: false, code: error.code, error: error.message, details: error.details, nextActions: error.nextActions });
     if (error instanceof ZodError) return void res.status(400).json({ ok: false, code: "INVALID_SCHEMA", diagnostics: error.issues.map(issue => ({ code: "INVALID_SCHEMA", path: issue.path.join("."), message: issue.message, severity: "error" })), nextAction: "按字段路径修正请求；无需读取完整 Schema" });
     res.status(500).json({ ok: false, error: error.message });
   });

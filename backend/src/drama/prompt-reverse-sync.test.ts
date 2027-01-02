@@ -16,6 +16,7 @@ test("one exact manual edit maps back to its source field", () => {
     const edited = baseline.replace("watches quietly", "watches from outside");
     assert.deepEqual(reverseSyncPromptEdit(baseline, edited, sourceMap(baseline)), {
         changed: true, sourceKind: "shot", sourceId: "SHOT_1", field: "visual", value: "A child watches from outside.",
+        sourceText: "A child watches quietly.",
     });
 });
 

@@ -1,4 +1,4 @@
-import { decodeChannelModel, modelOptionName } from "./model-workflow.js";
+import { modelOptionName, resolveConfiguredModelIdentity } from "./model-workflow.js";
 import { resolveCanvasExecutor } from "./executor-registry.js";
 
 /**
@@ -57,25 +57,33 @@ function channelsOf(aiConfig: unknown): RawChannel[] {
     return Array.isArray(config.channels) ? (config.channels as RawChannel[]) : [];
 }
 
-function modelNames(channel: RawChannel): string[] {
-    return Array.isArray(channel.models)
-        ? (channel.models as Array<Record<string, unknown>>).map((model) => String(model?.name ?? "")).filter(Boolean)
-        : [];
+function configuredOwner(aiConfig: unknown, model: string): RawChannel | undefined {
+    const identity = resolveConfiguredModelIdentity(aiConfig, model);
+    return identity.status === "resolved" || identity.status === "legacy-unlisted" ? identity.channel : undefined;
+}
+
+/**
+ * engineModel：引擎侧模型名覆盖。条目名保持不变（下拉显示、节点引用、生产稿引用不受影响），
+ * 派发时改用该字段的值作为引擎请求的模型名——典型用途是把老工作流模型路由到
+ * Tela 预设（tela-h3-preset-…）这类引擎侧改名后的模型。缺省、空白或非字符串时回退条目名。
+ */
+function engineModelOf(channel: RawChannel | undefined, model: string): string {
+    if (!channel || !Array.isArray(channel.models)) return model;
+    const entry = (channel.models as Array<Record<string, unknown>>)
+        .find((item) => String(item?.name ?? "").trim() === model);
+    const override = entry && typeof entry.engineModel === "string" ? entry.engineModel.trim() : "";
+    return override || model;
 }
 
 /** 选中的模型是不是引擎渠道的模型；是则给出该渠道的 baseUrl / token。 */
 export function findEngineChannel(aiConfig: unknown, selectedModel: string): EngineChannelTarget | null {
     const raw = String(selectedModel || "").trim();
     if (!raw) return null;
-    const decoded = decodeChannelModel(raw)?.channelId;
     const model = modelOptionName(raw).trim();
     // 已声明为直连/本地执行器的模型（gpt-image-* 等）不属于引擎，无论它挂在哪个渠道下。
     // 必须在按渠道定位之前拦截：OpenAI 兼容的第三方生图渠道本身满足下面的引擎判据。
     if (hasDedicatedNonEngineExecutor(model)) return null;
-    const channels = channelsOf(aiConfig);
-    const channel = decoded
-        ? channels.find((item) => String(item.id ?? "") === decoded)
-        : channels.find((item) => modelNames(item).includes(model));
+    const channel = configuredOwner(aiConfig, raw);
     // 引擎不是独立的渠道类型：它就是本地（或远端）OpenAI 兼容服务，
     // 判定依据是「非 comfyui/codex/hermes + apiFormat=openai」。
     const kind = String(channel?.kind ?? "").trim();
@@ -84,7 +92,7 @@ export function findEngineChannel(aiConfig: unknown, selectedModel: string): Eng
     const baseUrl = String(channel.baseUrl ?? "").trim().replace(/\/+$/, "");
     if (!baseUrl) return null;
     const token = String(channel.apiKey ?? "").trim();
-    return { channelId: String(channel.id ?? ""), baseUrl, model, ...(token ? { token } : {}) };
+    return { channelId: String(channel.id ?? ""), baseUrl, model: engineModelOf(channel, model), ...(token ? { token } : {}) };
 }
 
 /**
@@ -97,12 +105,9 @@ export function findEngineChannel(aiConfig: unknown, selectedModel: string): Eng
 export function findComfyuiEngineTarget(aiConfig: unknown, selectedModel: string): EngineChannelTarget | null {
     const raw = String(selectedModel || "").trim();
     if (!raw) return null;
-    const decoded = decodeChannelModel(raw)?.channelId;
     const model = modelOptionName(raw).trim();
     const channels = channelsOf(aiConfig);
-    const owner = decoded
-        ? channels.find((item) => String(item.id ?? "") === decoded)
-        : channels.find((item) => modelNames(item).includes(model));
+    const owner = configuredOwner(aiConfig, raw);
     if (!owner || String(owner.kind ?? "").trim() !== "comfyui") return null;
 
     const env = process.env;
@@ -118,12 +123,15 @@ export function findComfyuiEngineTarget(aiConfig: unknown, selectedModel: string
     const named = (item: RawChannel) => `${String(item.id ?? "")} ${String((item as { name?: unknown }).name ?? "")}`.toLowerCase().includes("engine");
     const engineChannel = engineCandidates.find(named) ?? engineCandidates.find((item) => trimSlash(String(item.baseUrl ?? "")) === "http://127.0.0.1:8300");
     const engineBaseUrl = envUrl || String(engineChannel?.baseUrl ?? "").trim() || "http://127.0.0.1:8300";
-    const engineToken = String(engineChannel?.apiKey ?? "").trim();
+    // A configured token belongs to that exact gateway URL, not to an
+    // unrelated environment override or a different named engine.
+    const tokenOwner = envUrl ? engineCandidates.find(item => trimSlash(String(item.baseUrl ?? "").trim()) === trimSlash(envUrl)) : engineChannel;
+    const engineToken = String(tokenOwner?.apiKey ?? "").trim();
     const token = env.COMFYUI2API_TOKEN ?? env.MEDIA_ENGINE_TOKEN ?? engineToken;
     return {
         channelId: String(owner.id ?? ""),
         baseUrl: trimSlash(engineBaseUrl),
-        model,
+        model: engineModelOf(owner, model),
         ...(token ? { token } : {}),
     };
 }
@@ -137,12 +145,7 @@ export function isEngineModel(aiConfig: unknown, selectedModel: string): boolean
 export function findChannelConfig(aiConfig: unknown, selectedModel: string): { channelId: string; kind: string; apiFormat: string; baseUrl: string; apiKey: string; extraBody?: Record<string, unknown> } | null {
     const raw = String(selectedModel || "").trim();
     if (!raw) return null;
-    const decoded = decodeChannelModel(raw)?.channelId;
-    const model = modelOptionName(raw).trim();
-    const channels = channelsOf(aiConfig);
-    const channel = decoded
-        ? channels.find((item) => String(item.id ?? "") === decoded)
-        : channels.find((item) => modelNames(item).includes(model));
+    const channel = configuredOwner(aiConfig, raw);
     if (!channel) return null;
     return {
         channelId: String(channel.id ?? ""),

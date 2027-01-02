@@ -73,3 +73,13 @@ test("输入判定：视频/音频不冒充图片；只有 storageKey 前缀时�
     assert.equal(inputs[0].isImage, false);
     assert.equal(inputs[0].ambiguous, true);
 });
+
+test("only failed receipt errors are shown as current and exact old log does not get replaced by latest",()=>{
+    assert.equal(queueDetailCurrentError({status:"queued",error:"last failure"}),"");
+    assert.equal(queueDetailCurrentError({status:"running",exactLogError:"previous error"}),"");
+    assert.equal(queueDetailCurrentError({status:"failed",error:"",exactLogError:"full engine error"}),"full engine error");
+    const logs=[{id:"new",runtimeTaskId:"t2",status:"failed"},{id:"old",runtimeTaskId:"t1",status:"failed"}];
+    assert.equal(pickQueueDetailLog(logs,{logId:"old",jobStatus:"failed"})?.id,"old");
+    assert.equal(pickQueueDetailLog(logs,{logId:"missing",runtimeTaskId:"t2",jobStatus:"failed"}),undefined);
+    assert.equal(pickQueueDetailLog(logs,{logId:"old",jobStatus:"succeeded"}),undefined);
+});

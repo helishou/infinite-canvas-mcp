@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { studioProgressCounts } from "./studio-genesis-model";
+import { studioQueueMatches } from "./studio-queue-projection";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -24,24 +26,20 @@ test("改编专用轮询把每次状态同步到队列共用的 pipeline state",
 test("队列 active 过滤覆盖 script job 的真实状态，改编中不会被过滤掉", () => {
     // 后端 script job 真实状态为 queued / running / succeeded / canceled；
     // 改编中（queued/running）必须落在 active 过滤集合内。
-    assert.match(
-        index,
-        /return \["running", "checking", "compiling", "applying", "queued"\]\.includes\(j\.status\)/,
-        "队列 active 过滤必须包含 queued 与 running（改编脚本作业的实际状态）",
-    );
+    for (const status of ["queued", "running"]) assert.equal(studioQueueMatches({ status }, "active"), true);
     // 队列行确实来自 pipeline.jobs（script job 就在其中），不是只有段级记录。
-    const queue = index.slice(index.indexOf("const filteredQueue ="), index.indexOf("const rows = queueJobs"));
+    const queue = index.slice(index.indexOf("const queueBaseRows ="), index.indexOf("return studioQueueProjection(queueJobs)"));
     assert.match(queue, /\.\.\.\(pipeline\?\.jobs \|\| \[\]\)\s*(?:\/\/[^\n]*\s*)*\.filter\(/, "队列必须使用完整的 pipeline.jobs");
     assert.doesNotMatch(index, /fetchDramaPipelineHistory|historyJobs/, "不能跨轮次重复拉取或合并旧的历史子集");
 });
 
 test("状态栏统计与队列同源，改编 job 计入运行中", () => {
-    // Check the actual values passed to the footer, not the wording of a source comment.
-    assert.match(index, /const jc = \(pipeline as any\)\?\.jobCounts\b/);
-    const input = index.match(/const bottom = deriveStudioBottomCounts\(\{([\s\S]+?)\}\);/)?.[1] || "";
-    assert.match(input, /pipelineRunning: jc \? Number\(jc\.running \|\| 0\)/);
-    assert.match(input, /pipelineQueued: jc \? Number\(jc\.queued \|\| 0\)/);
-    assert.match(index, /const running = bottom\.running;\s*const queued = bottom\.queued;/);
+    const jobs = [{ stage: "script", status: "running" }, { stage: "script", status: "queued" }];
+    assert.deepEqual(studioProgressCounts({ ok: true, jobs }), { running: 1, queued: 1, succeeded: 0 });
+    assert.deepEqual(studioProgressCounts({ ok: true, jobs, jobCounts: { running: 2, queued: 3, succeeded: 4, failed: 1 } }),
+        { running: 2, queued: 3, succeeded: 4 }, "有正式计数时优先使用后端同口径统计");
+    assert.match(index, /const bottom = useMemo\(\(\) => studioProgressCounts\(queuePipeline, clipTaskIndex, pipeline\)/);
+    // Actual footer and active-tab agreement is exercised in studio-status-summary.mjs (CI real route).
 });
 
 test("段级队列进轮询签名与忙判据：直写段状态变化不被旧快照盖住", () => {
@@ -56,13 +54,11 @@ test("段级队列进轮询签名与忙判据：直写段状态变化不被旧�
     );
 });
 
-test("底部待重试与失败页签单一真值：只认作业行失败，不再日志派生双计", () => {
-    // generation_logs 派生的历史失败（无段归属预设下线日志）只留待处理页，不进队列失败页签/待重试：
-    // errorInbox 必须按 jobId 过滤（job_failed 天然带 jobId，段级失败由后端 inbox segment_failed 带 jobId）。
-    assert.match(index, /item\.kind === "job_failed"\) return true/, "job_failed 必须入队列失败页签");
-    assert.match(index, /Boolean\(\(item as \{ jobId\?: string \}\)\.jobId\)/, "段级失败必须带 jobId 才入页签");
-    // 待重试数直接取去重后的 errorInbox.length，不再 jobCounts.failed + errorInbox 双计。
-    assert.doesNotMatch(index, /jobCounts[^\n]*failed[^\n]*\+ errorInbox\.length/, "待重试不得再与 jobCounts.failed 双计");
-    assert.match(index, /作业失败 <b[^>]*>\{retryCount\}<\/b>/, "失败数必须与失败页签行数逐行对应");
-    assert.match(index, /errorInbox\.length \+ best\.size/, "段级失败须按段去重补计入待重试");
+// Failure selection and count invariants are independently exercised with real job/receipt
+// identities in studio-queue-projection.test.ts and actual footer/failed-tab DOM in
+// studio-status-summary.mjs. Keep the source wiring assertion limited to the shared selector.
+test("状态栏和失败页签使用同一行投影及失败分类", () => {
+    assert.match(index, /queueBaseRows\.filter\(row => studioQueueMatches\(row, "failed"\)\)/);
+    assert.match(index, /queueRows\.filter\(j => studioQueueMatches\(j, queueFilter\)\)/);
+    assert.doesNotMatch(index, /jobCounts[^\n]*failed[^\n]*\+ errorInbox\.length/);
 });

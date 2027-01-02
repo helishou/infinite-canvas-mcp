@@ -1,3 +1,6 @@
+import { CanvasBrowserScriptDispatcher } from "../canvas/browser-script-dispatcher.js";
+import { CanvasTextDispatcher } from "../canvas/text-dispatcher.js";
+import { BackendEventBus } from "../events.js";
 import assert from "node:assert/strict";
 import express from "express";
 import fs from "node:fs";
@@ -124,10 +127,22 @@ test("readSegmentStateRuntime 从画布与生成日志派生 custom/videoReproce
     assert.equal(bare?.reprocessableSegments, undefined);
 });
 
+test("selected video exposes actual archived resolution only when available", (t) => {
+    const { service, db, media2 } = fixture(t);
+    const read = () => readSegmentStateRuntime(service, "ep")?.clipStates?.["E01-SEG02"]?.selectedVideo;
+    assert.equal(read()?.storageKey, media2.storageKey);
+    assert.equal(read()?.dimensions, undefined);
+    db.upsertMediaFile({ ...media2, width: 1600, height: 896 });
+    assert.deepEqual(read()?.dimensions, { width: 1600, height: 896 });
+    db.upsertMediaFile({ ...media2, width: 1600, height: null });
+    assert.equal(read()?.dimensions, undefined);
+});
+
 test("readSegmentStateRuntime 采集画布段 clipStates 真值（status/errorDetails/绑定 storageKey/label/ordinal）", (t) => {
     const { service } = fixture(t);
     const runtime = readSegmentStateRuntime(service, "ep") as any;
     assert.deepEqual(runtime.clipStates["E01-SEG01"], {
+        selectedVideo: { canvasRevision: 1, nodeId: "h3", segmentId: "clip-1", storageKey: "", state: "none" },
         status: "error",
         errorDetails: { code: "H3_CLIP_OCCUPIED", message: "被占用" },
         inputOutdated: true,
@@ -210,9 +225,20 @@ test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集
     db.upsertCanvasFolder({ id: "drama", name: "Drama", isDrama: true, createdAt: now });
     db.createCanvasProject({ id: "canvas", nodes: [], connections: [] });
     const shared = ensureProductionCanvas(db, "shared-assets", "drama").project;
+    const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-shared-image-"));
+    t.after(() => fs.rmSync(archiveDir, { recursive: true, force: true }));
+    const imageFile = path.join(archiveDir, "shared.png");
+    const bytes = Buffer.from("archived test image");
+    fs.writeFileSync(imageFile, bytes);
+    db.upsertMediaFile({storageKey: "image:shared-canonical", filePath: imageFile, mimeType:"image/png",
+        bytes: bytes.length, width:8, height:8, durationMs:null, createdAt:now});
     db.applyCanvasProjectOperations(shared.id, undefined, [{ type: "add_node", id: "shared-char", nodeType: "character", title: "崇良",
         position: { x: 0, y: 0 }, metadata: { productionAssetId: "AC-CHAR", storageKey: "image:shared-canonical" } }], { runtimeWrite: true });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "E", synopsis: "", canvasId: "canvas", createdAt: now, updatedAt: now });
+    // The synchronizer creates a registered canonical ID; a productionAssetId
+    // label alone does not prove identity. Keep the episode's different local ID.
+    const canonical = db.listSharedAssetRecordsForProject(shared.id).find(row => row.metadata?.sharedAssetSource?.sourceNodeId === "shared-char")!;
+    assert.ok(canonical);
     const draft = { ...emptyEpisodeProduction(), director: {
         schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
         sourceHash: "f".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
@@ -223,7 +249,7 @@ test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集
         } }],
         shots: [{ id: "s1", characters: [{ id: "char-a" }], scene_id: "" }],
         asset_plan: [{ id: "AC-CHAR", entity_id: "char-a", kind: "character", asset_name: "崇良",
-            sharedSource: { dramaId: "drama", assetId: "AC-CHAR", sourceProjectId: shared.id, sourceNodeId: "shared-char" } }] },
+            sharedSource: { dramaId: "drama", assetId: canonical.id, sourceProjectId: shared.id, sourceNodeId: "shared-char" } }] },
         assets: { "AC-CHAR": { version: "v1", status: "generated", storageKey: "image:stale-cache" } }, artifacts: [] } } as Record<string, any>;
     db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,updated_at) VALUES (?,?,?,NULL,?)")
         .run("ep", 1, JSON.stringify(draft), now);
@@ -272,8 +298,22 @@ test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集
     const unrelated = service.getForRead("ep");
     (unrelated.draft.director!.source.asset_plan as any[])[0].sharedSource.sourceNodeId = "different-node";
     const unmatched = readSegmentStateRuntime(service, "ep", unrelated, { project });
-    assert.equal(unmatched?.bindingsBySegment?.SEG?.[0].storageKey, "image:stale-cache", "来源身份不符时不能按素材 ID 猜图");
+    assert.equal(unmatched?.bindingsBySegment?.SEG?.[0].storageKey, undefined, "来源身份不符时不能猜图或复活缓存");
+    assert.deepEqual(unmatched?.bindingsBySegment?.SEG?.slice(1).map(row => row.storageKey),
+        ["image:outfit", "image:manual", "image:pinned"], "错误共享身份不覆盖独立选择");
+    const unregistered = service.getForRead("ep");
+    (unregistered.draft.director!.source.asset_plan as any[])[0].sharedSource.assetId = "AC-CHAR";
+    const noProof = readSegmentStateRuntime(service, "ep", unregistered, { project });
+    assert.equal(noProof?.bindingsBySegment?.SEG?.[0].storageKey, undefined, "未登记的 productionAssetId 不是共享身份凭证");
     assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before, "只读展示不能重写源稿、画布和历史");
+    // Missing archive must block the automatic shared slot despite an old
+    // valid-looking storageKey, while explicit independent snapshots survive.
+    fs.unlinkSync(imageFile);
+    const vanished = readSegmentStateRuntime(service, "ep", service.getForRead("ep"), { project });
+    assert.equal(vanished?.bindingsBySegment?.SEG?.[0].storageKey, undefined);
+    assert.deepEqual(vanished?.bindingsBySegment?.SEG?.slice(1).map(row => row.storageKey),
+        ["image:outfit", "image:manual", "image:pinned"]);
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before);
 });
 
 test("空 Clip 的拆镜占位也要遵守本段删图、手选和禁用，不复活已删的参考图", t => {
@@ -513,7 +553,7 @@ test("production detail and its in-process queue share one live execution; publi
             studioSegmentQueueReader(service).readEpisode("ep").segments.map(segment => execution(segment.state)));
         assert.equal(segments[1].state.waitReason, undefined);
         assert.equal(segments[1].state.videoTaskId, undefined);
-        assert.equal(segments[1].state.videoStatus, undefined, "foreign task ID cannot keep a ghost active projection");
+        assert.equal(segments[1].state.videoStatus, "history_only", "foreign task ID cannot keep a ghost active projection or promote its archive");
         const published = production.published.director.source.segments[0].state;
         assert.equal(published.videoTaskId, undefined);
         assert.equal(published.waitReason, undefined);
@@ -564,7 +604,8 @@ test("detail, queue and live Clip summary resolve one active carrier, never a co
     const queue = studioSegmentQueueReader(service).readEpisode("ep");
     for (const segments of [detail.production.draft.director.source.segments, queue.segments]) {
         const [contested, live] = segments.map((segment: any) => segment.state);
-        assert.equal(live.videoStatus, "ready");
+        assert.equal(live.videoStatus, "unverified");
+        assert.equal(live.selectedVideo.storageKey, media2.storageKey);
         assert.equal(live.videoError, undefined);
         assert.equal(live.custom, false);
         assert.deepEqual(live.references, []);
@@ -575,6 +616,7 @@ test("detail, queue and live Clip summary resolve one active carrier, never a co
     assert.deepEqual([...queue.canvasSegmentIds], [["E01-SEG02", "clip-2"]]);
     const summary = await (await fetch(url + "/clip-videos/current")).json() as any;
     assert.equal(summary.promptReady, 1);
+    assert.equal(summary.clipVideos[0].outputState, "unverified");
     assert.deepEqual(summary.clipVideos.map((row: any) => [row.clipId, row.storageKey]), [["E01-SEG02", media2.storageKey]]);
     assert.equal(changes(), before, "no write to archived nodes, draft or historical snapshot");
     draft.director.source.segments = [];
@@ -670,4 +712,211 @@ test("直写模型成功不等于正文已写入；空/残稿不推进，重试�
     }
     assert.equal(clipOf(db, "clip-1").prompt, validPrompt("手动保存"));
     assert.equal(promptRow(s2).prompt_status, "failed");
+});
+
+test("浏览器渠道认领完成后直接写入制作台对应的 H3 Clip", t => {
+    const { db, stores } = fixture(t);
+    const events = new BackendEventBus();
+    const text = new CanvasTextDispatcher({ url: "http://unused.local" } as never, stores, async () => {
+        throw new Error("fixture must not contact a provider");
+    });
+    const dispatcher = new CanvasBrowserScriptDispatcher(stores, events, text);
+    const { taskId } = dispatcher.start({
+        mode: "text", model: "fixture", projectId: "canvas", segmentId: "E01-SEG01",
+        prompt: "fixture", params: { studioPromptTarget: { nodeId: "h3", clipId: "clip-1", sourceHash: "" } },
+    }, "return 'fixture'");
+    const { claimToken } = dispatcher.claim(taskId, "fixture-worker");
+    const prompt = validPrompt("浏览器渠道正文");
+    const done = dispatcher.complete(taskId, "fixture-worker", { texts: [prompt] }, claimToken);
+    assert.equal((done.result?.studioPromptWriteback as { ok: boolean }).ok, true);
+    assert.equal(clipOf(db, "clip-1").prompt, prompt);
+    assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+});
+
+test("制作台文本任务在后端写回正式 H3 段，浏览器不必再提交保存", t => {
+    const { db } = fixture(t);
+    const target = { nodeId: "h3", clipId: "clip-1", sourceHash: "" };
+    const submit = (id: string, kind = "canvas-text", studioPromptTarget = target) => db.createTask(id, kind, {
+        mode: "text", projectId: "canvas", segmentId: "E01-SEG01", params: { studioPromptTarget },
+    }, {});
+    const done = (id: string, text: string) => db.updateTask(id, { status: "succeeded", result: { texts: [{ content: text }] } });
+    const state = () => db.db.prepare("SELECT prompt_status, prompt_error, task_id FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id='E01-SEG01'").get()!;
+
+    assert.throws(() => submit("wrong-target", "canvas-text", { ...target, clipId: "clip-2" }), { code: "PROMPT_WRITE_STALE" });
+    assert.equal(db.getTask("wrong-target"), null, "定位失败应在创建任务、调用模型之前发生");
+    assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+
+    for (const kind of ["canvas-text", "canvas-browser-script"]) {
+        const id = submit(kind, kind).id;
+        db.updateTask(id, { status: "running" });
+        const before = db.getCanvasProject("canvas")!.revision;
+        const prompt = validPrompt(kind);
+        const completed = done(id, prompt);
+        assert.equal(completed.status, "succeeded");
+        assert.deepEqual(completed.result?.studioPromptWriteback, {
+            ok: true, operationId: `studio-segment-prompt:${id}`, revision: Number(before) + 1,
+        });
+        assert.equal(clipOf(db, "clip-1").prompt, prompt);
+        assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+        assert.equal(state().prompt_status, "ready");
+        assert.equal(state().task_id, id);
+        db.updateTask(id, { status: "succeeded" });
+        assert.equal(db.getCanvasProject("canvas")!.revision, Number(before) + 1, "重复终态不会写第二次");
+    }
+
+    const previous = clipOf(db, "clip-1").prompt;
+    submit("partial-studio");
+    const partial = done("partial-studio", "subject_definitions:\n演员甲");
+    assert.equal((partial.result?.studioPromptWriteback as { ok: boolean }).ok, false);
+    assert.match(String(state().prompt_error), /PROMPT_INCOMPLETE_H3_SIX_SECTION/);
+    assert.equal(clipOf(db, "clip-1").prompt, previous);
+
+    submit("superseded");
+    submit("new-attempt");
+    const stale = done("superseded", validPrompt("迟到结果"));
+    assert.equal((stale.result?.studioPromptWriteback as { ok: boolean }).ok, false);
+    assert.equal(state().task_id, "new-attempt");
+    assert.equal(state().prompt_status, "queued");
+    assert.equal(clipOf(db, "clip-1").prompt, previous);
+
+    const manual = validPrompt("人工稿");
+    db.applyCanvasProjectOperations("canvas", undefined, [{
+        type: "update_h3_segment", nodeId: "h3", segmentId: target.clipId, patch: { prompt: manual, promptCustom: true },
+    }]);
+    const late = done("new-attempt", validPrompt("不要覆盖人工稿"));
+    assert.equal((late.result?.studioPromptWriteback as { ok: boolean }).ok, false);
+    assert.equal(clipOf(db, "clip-1").prompt, manual);
+    assert.equal(state().prompt_status, "ready");
+});
+
+test("Studio scene aliases are paired with the submission compiler's current keys, not stale snapshots", t => {
+    const { db, service } = fixture(t);
+    const left = "image:left", right = "image:right", sha256 = "a".repeat(64);
+    const scene = (id: string, storageKey: string) => ({
+        id, assetId: id, label: id, role: "scene", mediaType: "image", usage: "reference", enabled: true, storageKey,
+    });
+    const bindings = [scene("river", "image:old-left"), scene("river-copy", "image:old-right")];
+    db.applyCanvasProjectOperations("canvas", undefined, [{
+        type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { prompt: "河道 <Picture 1> <Picture 2>", referenceBindings: bindings },
+    }], { runtimeWrite: true });
+    const project = db.getCanvasProject.bind(db);
+    t.mock.method(db, "getCanvasProject", (id: string) => ({
+        ...project(id),
+        referenceCatalog: [scene("river", left), scene("river-copy", right)],
+    }));
+    t.mock.method(db, "getMediaFile", (key: string) => key === left || key === right ? { sha256 } : undefined);
+
+    const runtime = readSegmentStateRuntime(service, "ep");
+    const state = runtime?.clipStates?.["E01-SEG01"];
+    assert.deepEqual({ ...state?.sceneSubmission?.aliases }, { "river-copy": "river" });
+    assert.deepEqual(state?.sceneSubmission?.ordinals, { river: 1 });
+    assert.match(state?.sceneSubmission?.inputHash || "", /^[a-f0-9]{64}$/);
+    assert.deepEqual(runtime?.bindingsBySegment?.["E01-SEG01"].map(binding => binding.storageKey), [left, right]);
+    assert.deepEqual(clipOf(db, "clip-1").referenceBindings.map((binding: { storageKey: string }) => binding.storageKey), ["image:old-left", "image:old-right"]);
+});
+
+test("Studio settles model text with frame-owned headers while retaining the original provider receipt", t => {
+    const { db } = fixture(t);
+    const source = { fps_num: 24000, fps_den: 1001, shots: [{ id: "a", duration_frames: 72 }, { id: "b", duration_frames: 48 }],
+        segments: [{ id: "E01-SEG01", shot_ids: ["b", "a"] }] };
+    const hash = "b".repeat(64);
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,updated_at) VALUES ('ep',1,?,'2026-01-01')")
+        .run(JSON.stringify({ director: { source, sourceHash: hash } }));
+    const target = { nodeId: "h3", clipId: "clip-1", sourceHash: hash };
+    const settle = (id: string, raw: string) => {
+        db.createTask(id, "canvas-text", { mode: "text", projectId: "canvas", segmentId: "E01-SEG01", params: { studioPromptTarget: target } }, {});
+        db.updateTask(id, { status: "running" });
+        return db.updateTask(id, { status: "succeeded", result: { texts: [{ content: raw }] } });
+    };
+    const raw = validPrompt("window").replace("演员甲隔门等候。", "[Shot 1] Rain falls.\n[Shot 2] The gate opens.");
+    const saved = settle("in-shot-author", raw);
+    assert.equal((saved.result?.studioPromptWriteback as { ok: boolean }).ok, true);
+    assert.deepEqual(saved.result?.texts, [{ content: raw }], "keep paid raw output separate");
+    const canonical = clipOf(db, "clip-1").prompt;
+    assert.equal(canonical, raw.replace("[Shot 1]", "[Shot 1] 0–2.002s —").replace("[Shot 2]", "[Shot 2] 2.002–5.005s —"));
+    const invalid = settle("wrong-cut", raw.replace("[Shot 2]", "[Shot 2] 1–5s"));
+    assert.match(String((invalid.result?.studioPromptWriteback as { error: string }).error), /CLIP_SHOT_SCHEDULE_MISMATCH/);
+    assert.equal(clipOf(db, "clip-1").prompt, canonical);
+    assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+});
+
+test("current H3 batch only marks pending members waiting and never revives completed siblings", t => {
+    const {db,service}=fixture(t);
+    const plans=[{nodeId:"h3",segmentId:"clip-1"},{nodeId:"h3",segmentId:"clip-2"}];
+    db.createTask("batch-current","canvas-h3-run",{projectId:"canvas",runPlan:{plans}},{});
+    db.updateTask("batch-current",{status:"running",result:{plans}});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_node",id:"h3",metadata:{runtimeTaskId:"batch-current"}}],{runtimeWrite:true});
+    const view=()=>readSegmentStateRuntime(service,"ep")!.clipStates!;
+    assert.equal(view()["E01-SEG01"].execution?.status,"queued");
+    assert.equal(view()["E01-SEG02"].execution?.status,"queued");
+    db.createTask("child-current","canvas-video",{projectId:"canvas",nodeId:"h3",segmentId:"clip-1"},{parentTaskId:"batch-current"});
+    db.updateTask("child-current",{status:"running"});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"clip-1",patch:{runtimeTaskId:"child-current",parentTaskId:"batch-current",status:"loading"}}],{runtimeWrite:true});
+    assert.equal(view()["E01-SEG01"].execution?.status,"running");
+    assert.equal(view()["E01-SEG02"].execution?.status,"queued");
+    db.addTaskEvent("batch-current","clip_completed",{nodeId:"h3",segmentId:"clip-1",childTaskId:"child-current"});
+    db.updateTask("batch-current",{result:{plans,confirmation:{cursor:1}}});
+    db.updateTask("child-current",{status:"succeeded"});
+    db.applyCanvasProjectOperations("canvas",undefined,[{type:"update_h3_segment",nodeId:"h3",segmentId:"clip-1",patch:{runtimeTaskId:"",parentTaskId:"",status:"success"}}],{runtimeWrite:true});
+    assert.equal(view()["E01-SEG01"].execution,undefined);
+    assert.equal(view()["E01-SEG02"].execution?.status,"queued");
+    db.updateTask("batch-current",{status:"cancelled"});
+    assert.equal(view()["E01-SEG02"].execution,undefined);
+});
+
+test("execution-only 执行读取对漂移的手写正文一次回章；编译正文保持过期", async (t) => {
+    const { db } = fixture(t);
+    const draft = { ...emptyEpisodeProduction(), director: {
+        schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
+        sourceHash: "e".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
+        source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 }, shots: [],
+            segments: [{ id: "E01-SEG01", shot_ids: ["s1"], mode: "T2VA" }, { id: "E01-SEG02", shot_ids: ["s2"], mode: "T2VA" }] },
+        assets: {}, artifacts: [] } };
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,updated_at) VALUES ('ep',1,?,'2026-01-01')")
+        .run(JSON.stringify(draft));
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1", patch: { promptSourceHash: "d".repeat(64), referenceBindings: [] } },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-2", patch: { promptSourceHash: "d".repeat(64), referenceBindings: [] } },
+    ], { runtimeWrite: true });
+    // 状态行路径：输入变更把两段都落成 stale（有正文无归属任务），与哈希漂移并存。
+    for (const segmentId of ["E01-SEG01", "E01-SEG02"]) {
+        db.db.prepare("INSERT INTO episode_segment_prompt_states (episode_id,segment_id,prompt_status,prompt_error,prompt_revision,input_hash,task_id,updated_at) VALUES (?,?,'stale',NULL,1,'',NULL,'2026-01-01')")
+            .run("ep", segmentId);
+    }
+    const { service } = await serveProduction(t, db);
+    const reader = studioSegmentQueueReader(service);
+    const passive = reader.readPromptInputs("ep");
+    assert.equal(passive.get("E01-SEG01")?.promptStatus, "stale", "被动读取仍显示漂移");
+    const executed = reader.readPromptInputs("ep", undefined, true);
+    assert.equal(executed.get("E01-SEG01")?.promptStatus, "ready", "手写正文：提交即确认（状态行 ready 优先于派生 stale）");
+    assert.equal(typeof executed.get("E01-SEG01")?.executionFingerprint, "string", "回章后执行指纹可用");
+    assert.equal(executed.get("E01-SEG02")?.promptStatus, "stale", "编译正文不自动确认");
+    assert.equal(clipOf(db, "clip-1").promptSourceHash, "e".repeat(64), "回章写到当前源哈希");
+    assert.equal(clipOf(db, "clip-2").promptSourceHash, "d".repeat(64), "编译段哈希不动");
+    assert.equal(clipOf(db, "clip-1").prompt, "手写提示词", "正文一字不改");
+    const stateOf = (segmentId: string) => db.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id=?").get(segmentId)!;
+    assert.equal(stateOf("E01-SEG01").prompt_status, "ready", "状态行补记授权终态");
+    assert.equal(stateOf("E01-SEG02").prompt_status, "stale", "编译正文状态行不动");
+    const again = reader.readPromptInputs("ep", undefined, true);
+    assert.equal(again.get("E01-SEG01")?.promptStatus, "ready", "回章态稳定，不反复写");
+});
+
+test("Studio model completion with invented speech keeps old prompt and records writeback failure", t => {
+    const {db} = fixture(t);
+    const source = {version:2,prompt_assembly:{version:2},ledger:{contract_version:2},fps_num:24,fps_den:1,
+        shots:[{id:"a",duration_frames:72,dialogues:[]}],segments:[{id:"E01-SEG01",shot_ids:["a"]}]};
+    const hash = "c".repeat(64);
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,updated_at) VALUES ('ep',1,?,'2026-01-01')")
+        .run(JSON.stringify({director:{source,sourceHash:hash}}));
+    const previous = clipOf(db,"clip-1").prompt;
+    const raw = validPrompt("silent").replace("演员甲隔门等候。","[Shot 1] Hold. <d>[Chinese] 固定</d>");
+    db.createTask("invented-speech","canvas-text",{mode:"text",projectId:"canvas",segmentId:"E01-SEG01",
+        params:{studioPromptTarget:{nodeId:"h3",clipId:"clip-1",sourceHash:hash}}},{});
+    db.updateTask("invented-speech",{status:"running"});
+    const result = db.updateTask("invented-speech",{status:"succeeded",result:{texts:[{content:raw}]}});
+    assert.equal(result.result?.studioPromptWriteback?.ok,false);
+    assert.match(String(result.result?.studioPromptWriteback?.error),/CLIP_DIALOGUE_MISMATCH/);
+    assert.equal(clipOf(db,"clip-1").prompt,previous);
+    assert.deepEqual(result.result?.texts,[{content:raw}]);
 });

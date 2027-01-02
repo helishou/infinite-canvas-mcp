@@ -4,14 +4,26 @@ import assert from "node:assert/strict";
 // and mutation payloads real; route all service traffic into the test fixture.
 export async function checkStudioSettings(page, origin, theme, episodes) {
     const writes = [];
+    let rules = {}, rulesVersion = 1;
+    const formalWrites = [];
     const rows = Object.fromEntries(episodes.map(({ id }) => [id, {
-        revision: 7, episodeId: id, draft: { director: { source: {
+        revision: 7, episodeId: id, draft: { settings: {}, director: { source: {
             shots: [], segments: [],
             asset_cards: ["character", "scene", "prop", "unsupported"].map(kind => ({ id: id + "-" + kind, asset_kind: kind })),
         } } },
     }]));
     await page.route("**/drama/**", async route => {
         const request = route.request(), url = new URL(request.url());
+        if (url.pathname === "/drama/demo/planning") {
+            if(request.method()==="PATCH"){
+                const payload=request.postDataJSON();
+                assert.equal(payload.expectedUpdatedAt,"rule-"+rulesVersion);
+                formalWrites.push(payload.directingRules);
+                rules=payload.directingRules;rulesVersion++;
+            }
+            return route.fulfill({json:{ok:true,directingRules:rules,updatedAt:"rule-"+rulesVersion}});
+        }
+        if (url.pathname === "/drama/projects/demo") return route.fulfill({json:{ok:true,drama:{id:"demo",name:"Studio Demo",isDrama:true,createdAt:"2026-01-01"}}});
         if (url.pathname === "/drama/projects/demo/episodes") return route.fulfill({ json: { ok: true, episodes } });
         if (url.pathname === "/drama/demo/pipeline/status") return route.fulfill({ json: {
             ok: true, pipelineState: "running", pipeline: { status: "running" },
@@ -36,7 +48,7 @@ export async function checkStudioSettings(page, origin, theme, episodes) {
     await queue.click();
     await page.getByRole("tablist", { name: "队列筛选" }).getByRole("tab", { name: "进行中" }).click();
     await page.locator('[data-studio-queue-row="pipeline:script-1"]').waitFor();
-    assert.match(await page.locator("[data-studio-queue-bar]").innerText(), /运行中\s*1\s*排队\s*2\s*已完成\s*8/);
+    assert.match(await page.locator("[data-studio-queue-bar]").innerText(), /运行中\s*1\s*等待中\s*2\s*已完成\s*8/);
     await queue.click();
     const settings = page.getByRole("navigation", { name: "制作台视图" }).getByRole("button", { name: "设置" });
     await settings.click();
@@ -72,12 +84,12 @@ export async function checkStudioSettings(page, origin, theme, episodes) {
     }
     assert.deepEqual(writes, [], "manually locating an asset never creates work");
     console.log(theme, "Studio: queue, automatic and explicit layouts, manual reference targets");
-    await checkTouchSettings(page, theme);
+    await checkTouchSettings(page, theme, formalWrites);
 }
 
 // Keep the desktop interactions above. Exercise the same settings in a short
 // touch viewport, including the actual shell, fixed queue and portal dialog.
-async function checkTouchSettings(page, theme) {
+async function checkTouchSettings(page, theme, formalWrites) {
     const pane = page.locator("[data-studio-settings]");
     const save = pane.locator("[data-studio-settings-save]");
     const updates = [];
@@ -117,9 +129,20 @@ async function checkTouchSettings(page, theme) {
         await pane.waitFor();
         await page.evaluate(() => document.fonts.ready);
         assert.deepEqual(await checkWidth(), [], tag);
-        await pane.getByRole("button", { name: "范围", exact: true }).tap();
-        await pane.locator('[data-studio-segment-seconds="max"]').waitFor();
-        await pane.locator('[data-studio-tick-slider="performance"]').getByText("克制", { exact: true }).tap();
+        // M10.11 replaces the old local-only segment buttons and intensity
+        // slider with versioned project/episode formal rules. Exercise the real
+        // current controls and verify the separate persisted receipt.
+        const formal=pane.locator("[data-studio-directing-rules]");
+        const mode=formal.getByLabel("剧情段时长模式",{exact:true});
+        await mode.selectOption("range");
+        const range=formal.getByLabel("单独设置段时长范围（秒）");
+        await range.setChecked(true);
+        await formal.getByLabel("最短段时长").fill("6");
+        await formal.getByLabel("最长段时长").fill(String(width===320?12:14));
+        await formal.getByLabel("表演强度",{exact:true}).fill("2");
+        await formal.getByRole("button",{name:"保存正式规则",exact:true}).tap();
+        await formal.getByText(/正式规则已保存/).waitFor();
+        assert.deepEqual(formalWrites.splice(0),[{segmentMode:"range",segmentRange:{min:6,max:width===320?12:14},performanceIntensity:2}],tag+" formal rule save");
         await pane.locator('[data-studio-skill="storyboard"]').getByRole("button", { name: /选择技能|更换/ }).tap();
         const modal = page.locator("[data-studio-skill-modal]");
         await modal.getByText("分镜测试", { exact: true }).tap();
@@ -131,9 +154,8 @@ async function checkTouchSettings(page, theme) {
         assert.ok(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
         await modal.locator("[data-studio-skill-use]").tap();
         await modal.waitFor({ state: "hidden" });
-        await pane.getByRole("button", { name: "添加音色" }).tap();
-        const voice = pane.getByPlaceholder("音色描述").last();
-        assert.ok((await voice.boundingBox()).width > width / 2, tag + " voice");
+        assert.equal(await pane.locator('[data-studio-settings-section="voice-library"]').count(), 0, tag + " voice library moved out of settings");
+        assert.equal(await pane.getByRole("button", { name: "添加音色", exact: true }).count(), 0);
         await pane.locator("[data-studio-redo-toggle]").tap();
         assert.deepEqual(await checkWidth(), [], tag + " expanded");
         const hook = pane.getByPlaceholder("前3秒如何抓住观众");
@@ -149,6 +171,22 @@ async function checkTouchSettings(page, theme) {
         await page.keyboard.press("ControlOrMeta+a");
         await page.keyboard.insertText(tag);
         assert.equal(await hook.inputValue(), tag);
+        if (width === 320) {
+            // Deliberately open the short queue with the keyboard-sized viewport still active.
+            const queue = page.locator("[data-studio-queue-toggle]");
+            await queue.tap();
+            assert.equal(await queue.getAttribute("aria-expanded"), "true", tag + " queue expands");
+            const panel = page.locator("[data-studio-queue-panel]");
+            await panel.locator('[data-studio-queue-row="pipeline:script-1"]').waitFor();
+            assert.deepEqual(await panel.evaluate(el => {
+                const { x, width } = el.getBoundingClientRect();
+                return [x, width];
+            }), [0, width], tag + " full-width queue");
+            assert.ok(await save.evaluate(el => {
+                const r = el.getBoundingClientRect();
+                return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+            }), tag + " queue must leave the sticky Save reachable");
+        }
         const box = await save.boundingBox();
         const sent = page.waitForResponse("**/drama/demo/pipeline/options?*");
         await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
@@ -156,13 +194,17 @@ async function checkTouchSettings(page, theme) {
         await pane.locator("[data-studio-settings-save]:disabled").waitFor();
         assert.equal(updates.length, 1, tag + " saved once");
         const options = updates.pop();
-        assert.equal(options.storyboardRules.segmentMode, "range");
         assert.equal(options.textSkills.storyboard.name, "test-shot");
         await page.setViewportSize({ width, height });
         await page.reload();
         await page.getByRole("navigation", { name: "制作台视图" }).getByRole("button", { name: "设置" }).tap();
         assert.equal(await hook.inputValue(), tag);
-        assert.equal(await pane.locator('[data-studio-tick-slider="performance"] [data-studio-tick-active]').innerText(), "克制");
+        const readback=pane.locator("[data-studio-directing-rules]");
+        await readback.getByLabel("剧情段时长模式",{exact:true}).waitFor();
+        assert.equal(await readback.getByLabel("剧情段时长模式",{exact:true}).inputValue(),"range");
+        assert.equal(await readback.getByLabel("最短段时长").inputValue(),"6");
+        assert.equal(await readback.getByLabel("最长段时长").inputValue(),String(width===320?12:14));
+        assert.equal(await readback.getByLabel("表演强度",{exact:true}).inputValue(),"2");
         console.log(tag, "Studio settings: touch controls, skill preview, edit and save at", short, "px, reload");
     }
 }

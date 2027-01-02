@@ -83,11 +83,14 @@ export const useProductionFollowStore = create<ProductionFollowStore>((set, get)
     setPresentation: (presentation) => set({ presentation }),
     setPendingPresentation: (pendingPresentation) => set({ pendingPresentation }),
     setGuardReason: (key, reason) => {
-        const guardReasons = { ...get().guardReasons };
+        const prior = get();
+        if ((prior.guardReasons[key] || "") === reason) return;
+        const guardReasons = { ...prior.guardReasons };
         if (reason) guardReasons[key] = reason; else delete guardReasons[key];
         const guardReason = Object.values(guardReasons).join(" · ");
         set({ guardReasons, guardReason });
-        if (!guardReason && get().pendingPresentation && typeof window !== "undefined") window.dispatchEvent(new Event("production-follow-resume"));
+        // The controller reacts to guard transitions. Do not synchronously
+        // supersede the read that just cleared its own transient backend guard.
     },
     pause: (reason) => {
         if (!get().target || !get().following) return;

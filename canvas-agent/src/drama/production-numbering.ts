@@ -1,9 +1,14 @@
 type Row = Record<string, any>;
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value : [];
 
+/** The authored order is stable across projections; callers must not reorder the source itself. */
+export function productionShotsInOrder<T extends Row>(shots: readonly T[]): T[] {
+    return [...shots].sort((left, right) => Number(left.story_order ?? 0) - Number(right.story_order ?? 0));
+}
+
 /** Display ordinals belong to the current authored order, never to an ID suffix. */
 export function productionNumbering(source: Row) {
-    const sourceShots = [...rows(source.shots)].sort((left, right) => Number(left.story_order ?? 0) - Number(right.story_order ?? 0));
+    const sourceShots = productionShotsInOrder(rows(source.shots));
     const shotById = new Map(sourceShots.map((shot, index) => [String(shot.id), { shot, shotNumber: index + 1 }]));
     const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1);
     const clips = rows(source.segments).map((segment, index) => {

@@ -290,11 +290,44 @@ export function compileProductionLayout({ canvasId, owner, production, project, 
     }
 
     for (const [index, entity] of entities.entries()) {
-        const explicit = nodes.filter(node => node.type === entity.kind && node.metadata?.productionEntity?.ownerId === owner.id && node.metadata.productionEntity.kind === entity.kind && node.metadata.productionEntity.entityId === entity.entityId);
-        if (explicit.length > 1) throw new Error("制作实体重复绑定到多个节点");
-        const nodeId = explicit[0]?.id || entityNodeId(owner, entity.kind, entity.entityId);
+        const targets = entityAssetIds.get(`${entity.kind}:${entity.entityId}`) || [];
+        const matches = new Set<string>();
+        const add = (id: unknown) => {
+            let node = nodeById.get(String(id || ""));
+            if (!node || node.type !== entity.kind || node.metadata?.characterLookOf || node.metadata?.lookOf) return;
+            // getCanvasProject attaches this marker only from the durable shared-identity
+            // registry. Historical physical addresses are retained for pinned receipts,
+            // but they are never a second live layout member.
+            const alias = node.metadata?.sharedAssetHistoricalAlias;
+            if (alias) {
+                const canonical = owner.kind === "canvas" && owner.id === canvasId && alias.sourceProjectId === canvasId
+                    ? nodeById.get(String(alias.sourceNodeId || "")) : undefined;
+                if (!canonical || canonical.type !== entity.kind || canonical.metadata?.sharedAssetHistoricalAlias
+                    || canonical.metadata?.characterLookOf || canonical.metadata?.lookOf)
+                    throw new Error(`SHARED_SOURCE_CONFLICT: ${entity.kind}:${entity.entityId} 历史来源 ${node.id} 缺少当前权威节点`);
+                node = canonical;
+            }
+            const binding = node.metadata?.productionEntity;
+            if (binding && (binding.ownerKind !== owner.kind || binding.ownerId !== owner.id || binding.entityId !== entity.entityId || binding.kind !== entity.kind)) throw new Error("制作实体来源已绑定其他正式实体");
+            matches.add(String(node.id));
+        };
+        for (const n of nodes) if (n.metadata?.productionEntity?.ownerKind === owner.kind && n.metadata.productionEntity.ownerId === owner.id && n.metadata.productionEntity.kind === entity.kind && n.metadata.productionEntity.entityId === entity.entityId) add(n.id);
+        for (const id of targets) {
+            const item=explicitAssets.find(a=>a.id===id)?.item, source=item?.sharedSource;
+            if (source?.sourceProjectId === canvasId) add(source.sourceNodeId);
+            const physical=director?.assets[id]?.nodeId;
+            if (physical) add(physical);
+            if (owner.kind==="canvas" && owner.id===canvasId) for(const n of nodes)
+                if(n.metadata?.sharedLibraryAssetId===id && !n.metadata?.sharedAssetReference && !n.metadata?.sharedAssetOrigin) add(n.id);
+        }
+        // Only the durable alias resolution above may collapse a historical
+        // projection. A metadata/layout marker alone cannot prove that it has
+        // no independent edit, media, history, dependencies or another owner.
+        if (matches.size > 1) throw Object.assign(new Error(`制作实体存在冲突的正式来源，请选择共享来源；未改动原节点（${entity.kind}:${entity.entityId}；资产 ${targets.join(", ")}；节点 ${[...matches].join(", ")}）`),
+            { code: "SHARED_SOURCE_CONFLICT", details: { canvasId, kind: entity.kind, entityId: entity.entityId, assetIds: targets, nodeIds: [...matches] } });
+        const nodeId = [...matches][0] || entityNodeId(owner, entity.kind, entity.entityId);
         const position = { x: -1260, y: 280 + index * 580 };
-        const linkedAssetIds = entityAssetIds.get(`${entity.kind}:${entity.entityId}`) || [];
+        const linkedAssetIds = targets;
         createUnit(`entity:${entity.kind}:${entity.entityId}`, "asset", [`entity:${entity.kind}:${entity.entityId}`,
             ...linkedAssetIds.map(assetId => `asset:${assetId}`)], undefined, position, { width: 460, height: 480 }, [{ role: "asset", nodeId, nodeType: entity.kind, position, size: { width: 460, height: 480 } }]);
     }

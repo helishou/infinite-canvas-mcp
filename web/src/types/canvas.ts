@@ -95,7 +95,11 @@ export type CanvasNodeModeResult = {
 };
 
 export type CanvasNodeMetadata = {
+    /** Runtime-only projection marker used by the file-project canvas adapter. */
+    folderProjectNode?: boolean;
     sharedAssetReference?: SharedAssetReference;
+    /** Server-projected historical node; it is not an independent editable asset. */
+    sharedAssetHistoricalAlias?: true | {sourceProjectId:string;sourceNodeId:string};
     sharedLibraryAssetId?: string;
     productionImageInput?: ProductionImageInput;
     /** Backend-maintained snapshot of the current incoming reference connections. */
@@ -105,6 +109,7 @@ export type CanvasNodeMetadata = {
     productionSceneId?: string;
     productionOwnerKind?: "episode" | "canvas";
     productionOwnerId?: string;
+    productionArchiveLabel?: string;
     /** Formal screenplay block and scene identities projected by Backend. */
     productionScriptId?: string;
     productionScriptSceneId?: string;

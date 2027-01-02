@@ -86,6 +86,19 @@ test("repeated full checks preserve content while reducing total UTF-8 response 
     assert.equal(receipt.production.sourceHash, production.draft.director.sourceHash);
 });
 
+test("write receipts echo the authoritative target episode identity so wrong-episode edits are visible on the spot", () => {
+    const production = record();
+    const targetIdentity = { episodeId: "e", revision: 3, dramaId: "d", dramaName: "万妖姬录传", episodeNumber: 4, episodeTitle: "第 4 集" };
+    const receipt: any = productionWriteReceipt(
+        { ok: true, production, targetIdentity },
+        { tool: "production_edit", input: { kind: "episode", id: "e", operationId: "saved" } },
+    );
+    assert.deepEqual(receipt.targetIdentity, targetIdentity);
+    assert.equal(receipt.production.episodeId, "e");
+    const without: any = productionWriteReceipt({ ok: true, production }, { tool: "production_edit", input: { kind: "episode", id: "e" } });
+    assert.equal(without.targetIdentity, undefined);
+});
+
 test("workspace write receipts retain layout, identity and conflicts without repeating source or prompt data", () => {
     const production = record();
     const result: any = productionWriteReceipt({ ok: true, production: { ...production, referenceSync: [{ targetId: "seg2", status: "blocked", diagnostics: [{ code: "CLIP_EDIT_CONFLICT", message: "Keep the authored prompt" }] }] }, layoutReceipt: { planHash: "layout", created: [{ nodeIds: ["node"] }] }, mediaSubmitted: false });
@@ -113,14 +126,14 @@ test("production edit receipts verify submitted shared utterance delivery agains
     assert.equal(mismatch.writeVerification.status, "mismatch");
 });
 
-test("multi-Clip edit receipts give one summary and one aggregate status read", () => {
+test("multi-Clip edit receipts keep one summary without pointing at the retired refresh query", () => {
     const production = record();
     const result: any = productionWriteReceipt({ ok: true, production: { ...production, clipRefreshes: [
         { operationId: "edit:clip:A", status: "queued", segmentId: "A", selectedTargets: ["A"], savedRevision: 4, compilationOperationId: "compile:A" },
         { operationId: "edit:clip:B", status: "queued", segmentId: "B", selectedTargets: ["B"], savedRevision: 4, compilationOperationId: "compile:B" },
     ] } }, { tool: "production_edit", input: { kind: "episode", id: "e", operationId: "edit" } });
     assert.deepEqual(result.clipRefreshSummary, { sourceSaved: true, targetCount: 2, targetIds: ["A", "B"], ready: 0, running: 2, blocked: 0, failed: 0, mediaSubmitted: false });
-    assert.deepEqual(result.nextAction, { tool: "production_get_compilation", input: { kind: "episode", id: "e", operationId: "edit" } });
+    assert.equal(result.nextAction, undefined, "旧刷新查询工具已下线，回执不再给出已摘除工具的调用指引");
 });
 
 test("write receipts include ready Clip conflicts but omit healthy targets and extra diagnostics", () => {
@@ -217,4 +230,36 @@ test("multi-section source reads collapse several sections into one round trip",
     // 多段查询序列化与「不允许整份源稿」的读取边界。
     assert.match(productionReadQuery({ view: "source", sourceSections: ["segments", "settings"] }), /sourceSections=segments%2Csettings/);
     assert.throws(() => productionReadQuery({ view: "source" }), /SOURCE_SECTION_REQUIRED/);
+});
+
+
+test("live compact production read distinguishes physical canvas identity and revision from source owner", () => {
+    const production = { ...record(), canvasId: "bound-canvas", canvasRevision: 2598 };
+    for (const view of ["summary", "numbering"] as const) {
+        const read: any = projectProductionRead(production, { view });
+        assert.equal(read.episodeId, "e");
+        assert.equal(read.canvasId, "bound-canvas");
+        assert.equal(read.canvasRevision, 2598);
+        assert.equal(read.revision, 3);
+        const refreshed: any = projectProductionRead({ ...production, canvasId: "new-canvas", canvasRevision: 0 }, { view, ifRevision: 3 });
+        assert.equal(refreshed.unchanged, true);
+        assert.equal(refreshed.canvasId, "new-canvas");
+        assert.equal(refreshed.canvasRevision, 0);
+    }
+    const unbound: any = projectProductionRead({ ...production, canvasId: null, canvasRevision: null }, { view: "summary" });
+    assert.equal(unbound.canvasId, null);
+    assert.equal(unbound.canvasRevision, null);
+});
+
+test("scene batch receipt is compact and preserves the distinct projection and author-review results",()=>{
+    const receipt:any=productionWriteReceipt({ok:true,mediaSubmitted:false,mediaAuthorized:false,production:{...record(),sceneBatchReceipt:{
+        sourceSaved:true,projectionVerified:true,mediaSubmitted:false,matched:1,changed:1,revalidated:0,needsAuthorReview:1,
+        clips:[{targetId:"seg1",shotIds:["shot1"],assetId:"scene",pictureBindingId:"pic",storageKey:"image:scene",sha256:"a".repeat(64),
+            promptReviewRequired:true,promptValidation:"needs_author_review",selectedMediaRetained:true,secret:"not in receipt"}],
+        internal:"not in receipt"}}});
+    assert.equal(receipt.sceneBatchReceipt.needsAuthorReview,1);
+    assert.equal(receipt.sceneBatchReceipt.clips[0].selectedMediaRetained,true);
+    assert.equal(receipt.projectionVerified,true);
+    assert.equal(receipt.sceneBatchReceipt.clips[0].secret,undefined);
+    assert.equal(receipt.sceneBatchReceipt.internal,undefined);
 });

@@ -6,6 +6,10 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { KNOWN_FIRST_PARTY } from "@basketikun/canvas-agent/plugin-mcp";
 import { BackendDatabase } from "./db.js";
+import { createStores } from "./stores/index.js";
+import { BackendEventBus } from "./events.js";
+import { CanvasH3Runner } from "./canvas/h3-runner.js";
+import { H3_EXECUTION_PREVIEW_PATH } from "@basketikun/canvas-agent/generation-api";
 import { registerBackendMcpHttpRoutes } from "./mcp.js";
 import { registerMcpCommandTestRoutes } from "./mcp-command-test-routes.js";
 
@@ -23,6 +27,8 @@ async function fixture(t: TestContext) {
     const api = express();
     api.use(express.json());
     registerMcpCommandTestRoutes(api, db);
+    const runner = new CanvasH3Runner(createStores(db), new BackendEventBus());
+    api.post(H3_EXECUTION_PREVIEW_PATH, (req, res) => res.json({ ok: true, ...runner.preview(req.body) }));
     api.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [{ id: "minimax-h3", enabled: true, version: KNOWN_FIRST_PARTY["minimax-h3"].version, tools: [] }] }));
     api.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
     api.get("/canvas/projects/:id", (req, res) => res.json({ ok: true, project: db.getCanvasProject(req.params.id) }));
@@ -136,5 +142,28 @@ test("late backend authority rejection rolls back earlier updates and revisions"
     assert.equal(result.isError, true);
     assert.equal(f.writeBodies.length, 1);
     assert.equal(f.commits.length, 0);
+    assert.deepEqual(f.db.getCanvasProject("batch-http"), before);
+});
+
+
+test("HTTP MCP batch preview reports partial as not ready and is read-only", async (t) => {
+    const f = await fixture(t);
+    f.db.applyCanvasProjectOperations("batch-http", 0, [{
+        type: "update_node", id: "h3", metadata: { segments: f.segments().map((segment: any, i: number) =>
+            i === 0 ? { ...segment, productionClipProjection: { targetId: "missing" } } : segment) },
+    }], { runtimeWrite: true });
+    const before = f.db.getCanvasProject("batch-http");
+    const tools = (await f.client.listTools()).tools;
+    const tool = tools.find(item => item.name === "h3_preview_run");
+    assert.ok(tool);
+    assert.ok(JSON.stringify(tool.inputSchema).includes("diagnostics"));
+    const args = { projectId: "batch-http", nodeId: "h3", runFromCurrent: true, skipCompleted: false };
+    const result = await f.client.callTool({ name: "h3_preview_run", arguments: args });
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    const data = payload(result);
+    assert.equal(data.ready, false);
+    assert.deepEqual(data.batch, { status: "partial", readyCount: 5, blockedCount: 1, targetCount: 6 });
+    const blockers = await f.client.callTool({ name: data.diagnosticsRead.tool, arguments: data.diagnosticsRead.input });
+    assert.ok(payload(blockers).blockedTargets.some((issue: any) => issue.segmentId === "s1"));
     assert.deepEqual(f.db.getCanvasProject("batch-http"), before);
 });

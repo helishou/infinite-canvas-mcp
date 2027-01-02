@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Alert, App, Button, Empty, Form, Input, Modal, Popconfirm, Segmented, Select, Space, Switch, Table, Tag, Tooltip, Typography } from "antd";
 
 import { PageHeader } from "@/components/layout/page-header";
@@ -31,6 +31,8 @@ export default function RulesPage() {
     const { message } = App.useApp();
     const endpoint = useAgentStore((state) => state.url).trim().replace(/\/$/, "");
     const token = useAgentStore((state) => state.token);
+    const revision = useAgentStore((state) => state.learnedRulesRevision);
+    const requestId = useRef(0);
     const [rules, setRules] = useState<LearnedRule[]>([]);
     const [autoLearn, setAutoLearn] = useState(true);
     const [loading, setLoading] = useState(false);
@@ -42,7 +44,9 @@ export default function RulesPage() {
     const [form] = Form.useForm();
 
     const load = useCallback(async () => {
+        const id = ++requestId.current;
         if (!endpoint || !token) {
+            setRules([]);
             setError("尚未配置 Agent 连接。请先在导演面板的连接设置中填写地址与令牌。");
             setLoading(false);
             return;
@@ -51,16 +55,20 @@ export default function RulesPage() {
         setError("");
         try {
             const response = await fetchLearnedRules(endpoint, token);
+            if (id !== requestId.current) return;
             setRules(response.data?.rules || []);
             setAutoLearn(response.data?.autoLearn !== false);
         } catch (caught) {
-            setError(caught instanceof Error ? caught.message : "读取规则失败");
+            if (id === requestId.current) setError(caught instanceof Error ? caught.message : "读取规则失败");
         } finally {
-            setLoading(false);
+            if (id === requestId.current) setLoading(false);
         }
     }, [endpoint, token]);
 
-    useEffect(() => { void load(); }, [load]);
+    useEffect(() => {
+        void load();
+        return () => { requestId.current++; };
+    }, [load, revision]);
 
     const run = async (id: string, action: () => Promise<unknown>, success: string) => {
         setBusy(id);

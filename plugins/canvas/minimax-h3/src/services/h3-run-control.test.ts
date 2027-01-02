@@ -73,3 +73,22 @@ test("独立取消只取消指定父任务，成功时不回读", async () => {
     }), true);
     assert.deepEqual(calls, ["cancel:selected-parent"]);
 });
+
+test("legacy 200 with a running receipt never starts another generation", async () => {
+    let reads = 0;
+    await assert.rejects(resetAndRunH3Task("a", async () => { reads++; return { status: "running" }; },
+        async () => ({ id: "a", status: "running" }), () => assert.fail("duplicate run")), /尚未停止/);
+    assert.equal(reads, 1);
+});
+
+test("scope changes and foreign receipts cannot unlock a retry", async () => {
+    const changed = Object.assign(new Error("changed"), { details: { code: "TASK_BINDING_CHANGED" } });
+    for (const cancel of [async () => { throw changed; }, async () => ({ id: "another", status: "cancelled" })]) {
+        await assert.rejects(resetAndRunH3Task("a", async () => assert.fail("wrong task"), cancel, () => assert.fail("duplicate run")));
+    }
+});
+
+test("Backend receipt for a released orphan is distinct from a cancelled task", async () => {
+    assert.equal(await cancelActiveH3Task("gone", async () => assert.fail("unnecessary read"),
+        async () => ({ id: "gone", status: "binding_released" })), "binding_released");
+});

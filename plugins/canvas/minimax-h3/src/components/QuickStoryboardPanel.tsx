@@ -55,15 +55,15 @@ async function captureFrames(ctx: CanvasNodeContext, url: string, count: number,
           video.currentTime = sourceTime;
         });
       }
-      const scale = Math.min(1, 720 / video.videoWidth);
+      // 原分辨率 + 无损 PNG：不做长边缩放或 JPEG 压缩，与手动“截取到分镜板”/画布视频截帧一致，保留可留存的高清参考资产。
       const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      canvas.width = Math.max(1, video.videoWidth);
+      canvas.height = Math.max(1, video.videoHeight);
       const context = canvas.getContext("2d");
       if (!context) throw new Error("无法创建分镜帧画布");
       context.drawImage(video, 0, 0, canvas.width, canvas.height);
       const label = `${name} · 分镜 ${index + 1}`;
-      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.82));
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
       if (!blob) throw new Error(`第 ${index + 1} 帧导出失败`);
       const fingerprint = await fingerprintBlob(blob);
       if (existingFingerprints.has(fingerprint) || inFlightFingerprints.has(fingerprint)) continue;
@@ -330,7 +330,7 @@ export function QuickStoryboardPanel({ ctx, selected, patchSelected }: { ctx: Ca
     try {
       if (isFormalClip) {
         if (!ctx.production?.replaceStoryboardTrack) throw new Error("当前制作台未接收分镜修改；轨道与关键帧均未写入。");
-        const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: baseSegment.id, segment: updatedSegment as Record<string, unknown>, preserveShotDurations, readBackSegment: false });
+        const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: baseSegment.id, segment: updatedSegment, baselineSegment: selected?.id === baseSegment.id ? selected : baseSegment, preserveShotDurations, readBackSegment: false });
         if (!result.sourceSaved) throw new Error("制作台未保存分镜 Shot 和关键帧；轨道未更新。");
       } else patchSelected(updatedSegment);
       draftsRef.current = nextDrafts;

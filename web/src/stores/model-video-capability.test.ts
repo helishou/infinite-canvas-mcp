@@ -18,7 +18,7 @@ afterAll(() => {
     else Reflect.deleteProperty(globalThis, "localStorage");
 });
 
-const { modelVideoCapabilitiesOf, normalizeChannelModels, normalizeModelVideoCapabilities, setModelPromptMaxChars } = await import("./use-config-store");
+const { modelVideoCapabilitiesOf, normalizeChannelModels, normalizeModelVideoCapabilities, setModelPromptMaxChars, setModelMaxVideoSeconds } = await import("./use-config-store");
 
 function configWith(models: Array<Record<string, unknown>>): AiConfig {
     return {
@@ -99,4 +99,16 @@ test("设置页显式登记字数上限：写进渠道模型并可读回；清�
     assert.equal(Object.hasOwn(cleared.channels[0].models[0], "promptMaxChars"), false);
     assert.deepEqual(setModelPromptMaxChars(config, "engine-local::H3", -1), config);
     assert.deepEqual(setModelPromptMaxChars(config, "engine-local::不存在", 8000), config);
+});
+
+test("historical channel capability display fallback never authorizes changing another channel", () => {
+    const config = configWith([{ name: "H3", capability: "video", promptMaxChars: 4000, maxVideoSeconds: 10 }]);
+    assert.equal(modelVideoCapabilitiesOf(config, "retired::H3").promptMaxChars, 4000);
+    assert.equal(setModelPromptMaxChars(config, "retired::H3", 9000), config);
+    assert.equal(setModelMaxVideoSeconds(config, "retired::H3", 20), config);
+    assert.equal(setModelMaxVideoSeconds(config, "engine-local::H3", 20).channels[0].models[0].maxVideoSeconds, 20);
+    const ambiguous = { ...config, channels: [...config.channels, { ...config.channels[0], id: "another" }] };
+    assert.equal(setModelPromptMaxChars(ambiguous, "H3", 9000), ambiguous);
+    assert.equal(setModelMaxVideoSeconds(ambiguous, "H3", 20), ambiguous);
+    assert.equal(setModelMaxVideoSeconds(ambiguous, "another::H3", 20).channels[1].models[0].maxVideoSeconds, 20);
 });

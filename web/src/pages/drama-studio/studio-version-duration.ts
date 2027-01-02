@@ -1,3 +1,4 @@
+import { authorDurationSeconds } from "@basketikun/canvas-agent/drama/author-timing";
 /**
  * 段视频版本的时长真值派生（只读、纯函数）。
  *
@@ -37,18 +38,15 @@ const num = (value: unknown): number => {
 export function shotsDurationSecOf(source: unknown, shotIds: string[]): number | null {
     const src = record(source);
     if (!src) return null;
-    const fpsNum = num(src.fps_num);
-    const fpsDen = num(src.fps_den);
-    const fps = (fpsNum > 0 ? fpsNum : 24) / (fpsDen > 0 ? fpsDen : 1);
     const selected = new Set(shotIds.map(String).filter(Boolean));
-    if (!selected.size || !(fps > 0)) return null;
-    let frames = 0;
+    if (!selected.size) return null;
+    let seconds = 0;
     let found = false;
     for (const shot of rows(src.shots)) {
         const item = record(shot);
         if (!item || !selected.has(String(item.id))) continue;
-        const value = num(item.duration_frames);
-        if (value > 0) { frames += value; found = true; }
+        const value = authorDurationSeconds(item,src);
+        if (value > 0) { seconds += value; found = true; }
     }
-    return found ? frames / fps : null;
+    return found ? seconds : null;
 }

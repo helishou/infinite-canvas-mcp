@@ -5,10 +5,10 @@ import { useTranslation } from "react-i18next";
 import { formatSeconds } from "./director-display";
 import { boundaryCounts, clipBoundaryAutoScrollDelta, clipBoundaryPositions, clipDurationSeconds, createClipBoundaryPointerHandlers, nearestBoundaryCount, type ClipRow } from "./clip-boundary";
 
-export function ClipBoundaryGrip({ pairIndex, leftIds, rightIds, chips, track, shots, fps, disabled, vertical = false, onCommit }: {
+export function ClipBoundaryGrip({ pairIndex, leftIds, rightIds, chips, track, shots, fps, disabled, vertical = false, compact = false, onCommit }: {
     pairIndex: number; leftIds: string[]; rightIds: string[]; shots: ClipRow[]; fps: number;
     chips: { current: Map<string, HTMLElement> }; track: { current: HTMLDivElement | null };
-    disabled: boolean; vertical?: boolean; onCommit: (count: number) => unknown;
+    disabled: boolean; vertical?: boolean; compact?: boolean; onCommit: (count: number) => unknown;
 }) {
     const { t } = useTranslation();
     // 拖动状态全部留在本组件：move 期间不触发父级重渲染（被移动镜头的高亮直接操作芯片 DOM）。
@@ -152,7 +152,7 @@ export function ClipBoundaryGrip({ pairIndex, leftIds, rightIds, chips, track, s
             title={t(inactive ? allIds.length < 3 ? "director.atomic.clipBoundaryMinOne" : "director.atomic.clipBoundaryBusy" : "director.atomic.boundaryDrag")}
             data-clip-boundary-grip {...pointerHandlers} onKeyDown={keyboardMove}
             className={vertical ? `storyboard-boundary-grip ${drag ? "is-dragging" : ""} ${inactive ? "is-disabled" : ""}`
-                : "flex min-h-11 w-11 shrink-0 cursor-col-resize touch-none select-none items-center justify-center rounded text-muted-foreground hover:bg-accent focus-visible:outline-primary aria-disabled:cursor-default aria-disabled:opacity-40"}>
+                : `flex w-11 shrink-0 cursor-col-resize touch-none select-none items-center justify-center rounded text-muted-foreground hover:bg-accent focus-visible:outline-primary aria-disabled:cursor-default aria-disabled:opacity-40 ${compact ? "h-8" : "min-h-11"}`}>
             {vertical ? <span className="storyboard-boundary-grip-icon"><GripHorizontal className="size-4" /></span> : <GripVertical className="size-5" />}
         </div>
     </>;

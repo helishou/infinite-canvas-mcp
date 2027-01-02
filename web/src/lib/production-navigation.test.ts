@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { consumeProductionEntryMark, markProductionEntry, productionPresentationPath } from "./production-navigation";
+import { productionPresentationPath } from "./production-navigation";
 
 test("canvas production presentations open the Production workspace at the exact target", () => {
     const path = productionPresentationPath({
@@ -78,26 +78,4 @@ test("studio navigation targets the episode workbench instead of the director pa
     assert.throws(() => productionPresentationPath(presentation, undefined, { view: "studio", dramaId: "" }), /所属剧目/);
     assert.throws(() => productionPresentationPath({ ...presentation, owner: { kind: "canvas", id: "canvas-1" } }, undefined, { view: "studio", dramaId: "drama / 2" }), /只支持分集/);
     assert.match(productionPresentationPath(presentation, { id: "canvas-1", path: "/canvas/canvas-1?edit=1" }, { view: "director" }), /^\/canvas\/canvas-1\?/);
-});
-
-test("in-app navigation marks are consumed exactly once so unreachable destinations return to the caller", () => {
-    const store = new Map<string, string>();
-    const previousStorage = (globalThis as Record<string, unknown>).sessionStorage;
-    Object.defineProperty(globalThis, "sessionStorage", {
-        configurable: true,
-        value: {
-            getItem: (key: string) => store.has(key) ? store.get(key)! : null,
-            setItem: (key: string, value: string) => void store.set(key, String(value)),
-            removeItem: (key: string) => void store.delete(key),
-        },
-    });
-    try {
-        assert.equal(consumeProductionEntryMark(), false, "no mark after a fresh module load");
-        markProductionEntry();
-        assert.equal(consumeProductionEntryMark(), true, "a click mark lets the destination go back");
-        assert.equal(consumeProductionEntryMark(), false, "the mark is single-use and never repeats the bounce");
-    } finally {
-        if (previousStorage === undefined) delete (globalThis as Record<string, unknown>).sessionStorage;
-        else Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: previousStorage });
-    }
 });

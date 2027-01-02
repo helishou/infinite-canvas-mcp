@@ -72,7 +72,14 @@ export function budgetReached(spentMicrocredits: number, limitMicrocredits: numb
 }
 
 type CostKind = keyof typeof DEFAULT_STEP_COST_MICROCREDITS;
-export type BudgetState = { spent: number; held: number; exceeded: boolean };
+export type BudgetState = { spent: number; held: number; externalSpent?: number; externalHeld?: number; exceeded: boolean };
+
+export function budgetTotals(state?: BudgetState) {
+    return {
+        spent: Math.round(((state?.spent ?? 0) + (state?.externalSpent ?? 0)) * 1000) / 1000,
+        held: Math.round(((state?.held ?? 0) + (state?.externalHeld ?? 0)) * 1000) / 1000,
+    };
+}
 export type BudgetHold = { dramaId: string; kind: CostKind; release(): void };
 
 /**
@@ -85,7 +92,8 @@ export class BudgetReservations {
 
     reserve(dramaId: string, state: BudgetState, kind: CostKind, limit: number): BudgetHold | false {
         const estimate = DEFAULT_STEP_COST_MICROCREDITS[kind];
-        if (state.spent + state.held + estimate > limit) return false;
+        const { spent, held } = budgetTotals(state);
+        if (spent + held + estimate > limit) return false;
         state.held += estimate;
         let released = false;
         return {

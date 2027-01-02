@@ -28,7 +28,7 @@ function applyCorsHeaders(req, res) {
 }
 
 /** Keep the public development Backend endpoint bound while its watched child restarts. */
-export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAULT_READY_WAIT_MS, listenHost = '127.0.0.1', backendHost = '127.0.0.1', log = console }) {
+export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAULT_READY_WAIT_MS, listenHost = '127.0.0.1', backendHost = '127.0.0.1', log = console, folderLocalProof }) {
     let backendReady = false;
     let closed = false;
     let currentListenHost = listenHost;
@@ -85,7 +85,7 @@ export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAU
             settled = true;
             clearTimeout(timer);
             waiting.delete(dispatch);
-            forward(req, res, targetPort, backendHost);
+            forward(req, res, targetPort, backendHost, folderLocalProof);
         };
         dispatch.reject = () => {
             if (settled || res.destroyed) return;
@@ -221,8 +221,21 @@ export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAU
     };
 }
 
-function forward(req, res, targetPort, backendHost) {
+function forward(req, res, targetPort, backendHost, folderLocalProof) {
     const headers = { ...req.headers, host: `${backendHost}:${targetPort}`, 'x-forwarded-for': req.socket.remoteAddress || '' };
+    // Never accept an attestation provided by a caller. Only the actual
+    // immediate loopback peer, without incoming forwarding metadata, is
+    // eligible. Preserve the original Host so the Backend checks it and Origin.
+    delete headers['x-ic-folder-local-proof'];
+    const incomingProxyHeaders = Object.keys(req.headers).some(name => name === 'forwarded' || name.startsWith('x-forwarded-') || name === 'via' || name === 'x-ic-folder-local-proof');
+    if (folderLocalProof && req.headers.host && !incomingProxyHeaders &&
+        ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress || '')) {
+        const pathname = new URL(req.url || '/', 'http://local').pathname;
+        if (pathname === '/folder-projects' || pathname.startsWith('/folder-projects/')) {
+            headers.host = req.headers.host;
+            headers['x-ic-folder-local-proof'] = folderLocalProof;
+        }
+    }
     delete headers.connection;
     delete headers['proxy-connection'];
     const upstream = http.request({ host: backendHost, port: targetPort, method: req.method, path: req.url, headers }, response => {

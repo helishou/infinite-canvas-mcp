@@ -9,6 +9,7 @@ import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
 import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 import { CanvasH3Runner } from "./h3-runner.js";
+import { CanvasGenerationService } from "./generation-service.js";
 
 
 type RunInput = Parameters<CanvasH3Runner["start"]>[0];
@@ -193,4 +194,26 @@ test("fresh confirmation submissions still require the original confirmation int
     assert.throws(() => f.runner().start({ ...request, params: { confirmSecondPass: true } }, "new-confirmation-key"), /确认接口/);
     assert.deepEqual(f.snapshot(), before);
     assert.equal(f.submitted.length, 0);
+});
+
+
+test("selected batch replays the immutable receipt after deletion and rejects another pair without dispatch", async t => {
+    const f = fixture(t);
+    const service = () => new CanvasGenerationService({} as never, f.stores, new BackendEventBus(), undefined, undefined, f.runner());
+    const command = { mode:"video" as const, operation:"h3-run" as const, projectId:"p", nodeIds:["n"], segmentIds:["clip-a"], idempotencyKey:"batch-exact" };
+    const options = { h3BatchTargets:[{nodeId:"n",segmentId:"clip-a"}] };
+    const original = await service().start(command, options);
+    assert.equal(original.taskId,"batch-exact");
+    await waitFor(() => f.submitted.length === 1, "execution boundary not reached");
+    await f.settle();
+    f.stores.projects.delete("p");
+    f.reopen();
+    const before = f.snapshot();
+    const receipt = await service().start(command, options);
+    assert.equal(receipt.executor,"h3");
+    assert.equal(receipt.taskId,original.taskId);
+    assert.deepEqual(receipt.task,f.stores.tasks.get(original.taskId));
+    await assert.rejects(service().start(command,{h3BatchTargets:[{nodeId:"other",segmentId:"clip-a"}]}),/幂等键/);
+    assert.deepEqual(f.snapshot(),before);
+    assert.equal(f.submitted.length,1);
 });

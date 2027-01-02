@@ -9,13 +9,13 @@ import importlib.util
 # Standalone validator spawns (post-compile source contract check) run this overlay file
 # directly with cwd at the managed runtime package, while sys.path[0] is this overlay
 # directory. Runtime helper modules (audit_storyboard_quality etc.) must resolve from there.
-# 两处来源都要试：托管运行时包的 scripts/，以及本仓库 .agents/skills/acheng-director/scripts/。
+# 两处来源都要试：托管运行时包的 scripts/，以及本仓库 .agents/runtime/acheng-director/scripts/。
 # 只认 cwd/scripts 会让从仓库根或 backend 目录发起的编译直接 ModuleNotFoundError。
 _script_dir = Path(__file__).resolve().parent
 _runtime_candidates = [
     Path.cwd() / "scripts",
     _script_dir,
-    _script_dir.parents[1] / ".agents/skills/acheng-director/scripts",
+    _script_dir.parents[1] / ".agents/runtime/acheng-director/scripts",
 ]
 for _candidate in _runtime_candidates:
     if (_candidate / "audit_storyboard_quality.py").is_file() and str(_candidate) not in sys.path:
@@ -27,7 +27,7 @@ if continuity_module is None:
     continuity_path = Path(__file__).with_name("continuity_v2.py")
     if not continuity_path.is_file():
         repository = Path(__file__).resolve().parents[2]
-        continuity_path = repository / ".agents/skills/acheng-director/scripts/continuity_v2.py"
+        continuity_path = repository / ".agents/runtime/acheng-director/scripts/continuity_v2.py"
     continuity_spec = importlib.util.spec_from_file_location("continuity_v2", continuity_path)
     continuity_module = importlib.util.module_from_spec(continuity_spec)
     sys.modules["continuity_v2"] = continuity_module
@@ -353,11 +353,12 @@ def validate_subject_prompt_v2(source, stage="edit", validation_scope=None):
 
 
 def validate(source, stage="edit"):
-    from audit_storyboard_quality import substantive
     validation_scope = source.get("_canvas_source_validation_scope") if isinstance(source, dict) and isinstance(source.get("_canvas_source_validation_scope"), dict) else None
     selected_shot_ids = set(map(str, validation_scope.get("shotIds", []))) if validation_scope else set()
     if isinstance(source, dict) and source.get("prompt_assembly", {}).get("version") == 2:
         return validate_subject_prompt_v2(source, stage, validation_scope)
+    # Only legacy validation requires the optional creative/compile package.
+    from audit_storyboard_quality import substantive
     issues = []
     def issue(path, message, target=None, missing=False):
         issues.append({"code": "SOURCE_INCOMPLETE" if missing else "INVALID_SOURCE", "path": "director.source." + path, "message": message, "severity": "warning" if missing and stage == "edit" else "error", **({"targetId": target} if target else {})})
@@ -484,7 +485,7 @@ def validate_prompt_source_maps(artifacts):
             if start < last_end:
                 fail("SourceMap output spans overlap.")
             last_end = end
-            if entry.get("sourceKind") not in ("shot", "utterance") or entry.get("field") not in ("visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "text"):
+            if entry.get("sourceKind") not in ("shot", "utterance") or entry.get("field") not in ("visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "dialogues", "text"):
                 fail("SourceMap entry points to an unsupported source kind or field.")
     return issues
 

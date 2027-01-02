@@ -59,3 +59,58 @@ test("缺环境 ID 时立刻报错，不产出半成品 op", () => {
         /CHAPTER_STORYBOARD_ENVIRONMENT/,
     );
 });
+
+test("duration trials preserve full-plan results for existing IDs, fitted and impossible Clip counts", () => {
+    const options = { chapterId: "fit-1", scene: {
+        ...scene,
+        beats: Array.from({ length: 19 }, (_, i) => ({ ...scene.beats[i % 2],
+            title: `镜头 ${i + 1}`, seconds: [2.7, 3.9, 5.2, 7.4, 2.6][i % 5] })),
+    } };
+    // Reproduce the former full-plan search as a reference for the public result,
+    // including diagnostics, Clip IDs, wording and the no-exact-fit behavior.
+    for (const fps of [6, 24, 30]) {
+        const input = { ...options, fps };
+        const candidateCounts = new Map<number, number>();
+        for (let t = 4; t <= 15; t += 0.05) {
+            const seconds = Number(t.toFixed(2));
+            candidateCounts.set(seconds, planStoryboardWriteOps({ ...input, clipSeconds: seconds }).preview.segments);
+        }
+        for (const [clipSeconds, fitClipCount] of [[undefined, 7], [9.03, 11], [12, 1], [8, 30]] as const) {
+            const baseline = planStoryboardWriteOps({ ...input, clipSeconds });
+            let best = clipSeconds, difference = Math.abs(baseline.preview.segments - fitClipCount);
+            if (difference) for (const [seconds, count] of candidateCounts) {
+                const diff = Math.abs(count - fitClipCount);
+                if (diff < difference) { best = seconds; difference = diff; }
+                if (!difference) break;
+            }
+            const actual = planStoryboardWriteOps({ ...input, clipSeconds, fitClipCount });
+            assert.deepEqual(actual, planStoryboardWriteOps({ ...input, clipSeconds: best }));
+            if (!difference) {
+                const clipIds = actual.ops[0].segments.map((_, i) => `existing-${i}`);
+                assert.deepEqual(planStoryboardWriteOps({ ...input, clipSeconds, fitClipCount, clipIds }),
+                    planStoryboardWriteOps({ ...input, clipSeconds: best, clipIds }));
+            }
+        }
+    }
+});
+
+test("requested Clip IDs never shorten the planned Shot durations to fit a count",()=>{
+    const input={chapterId:"duration-preservation",pacing:"slow" as const,clipSeconds:10,scene:{...scene,
+        beats:Array.from({length:3},(_,i)=>({title:"镜"+i,action:"保持动作",seconds:8}))}};
+    const natural=planStoryboardWriteOps(input);
+    assert.equal(natural.preview.totalSeconds,24);
+    assert.throws(()=>planStoryboardWriteOps({...input,clipIds:["one"]}),/STORYBOARD_WRITE_CLIP_IDS_MISMATCH/);
+    assert.throws(()=>planStoryboardWriteOps({...input,clipIds:["one","two"]}),/STORYBOARD_WRITE_CLIP_IDS_MISMATCH/);
+    const exact=planStoryboardWriteOps({...input,clipIds:["one","two","three"]});
+    assert.deepEqual(exact.ops[0].shots.map(s=>s.duration_frames),natural.ops[0].shots.map(s=>s.duration_frames));
+});
+
+test("fixed count reboxes contiguous Shots without changing frames or dialogue",()=>{
+    const input={chapterId:"duration-rebox",pacing:"slow" as const,clipSeconds:5,scene:{...scene,
+        beats:Array.from({length:4},(_,i)=>({title:"镜"+i,action:"保持动作",seconds:5,speaker:"甲",dialogue:"好。"}))}};
+    const natural=planStoryboardWriteOps(input);
+    const exact=planStoryboardWriteOps({...input,clipIds:["one","two"]});
+    assert.deepEqual(exact.ops[0].shots,natural.ops[0].shots);
+    assert.equal(exact.preview.totalSeconds,natural.preview.totalSeconds);
+    assert.deepEqual(exact.ops[0].segments.map(s=>s.shot_ids.length),[2,2]);
+});

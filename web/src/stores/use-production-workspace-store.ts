@@ -21,9 +21,6 @@ type WorkspaceState = {
     setCommandBusy: (ownerId: string, busy: boolean) => void;
     setSelectedObject: (object: ProductionObject | null) => void;
     setRecoveryPending: (ownerId: string, pending: boolean) => void;
-    /** 制作页注册的命令执行器；没有它时（画布页）目录里的操作会直接打后端。 */
-    commandRunner: ((command: ProductionCommand) => Promise<void>) | null;
-    setCommandRunner: (runner: ((command: ProductionCommand) => Promise<void>) | null) => void;
 };
 export const useProductionWorkspaceStore = create<WorkspaceState>((set, get) => ({
     context: null, production: null, readiness: null, panelTab: "director", commandBusy: false, selectedObject: null, recoveryPending: false,
@@ -40,6 +37,4 @@ export const useProductionWorkspaceStore = create<WorkspaceState>((set, get) => 
     setCommandBusy: (ownerId, commandBusy) => { if (get().context?.owner?.id === ownerId) set({ commandBusy }); },
     setSelectedObject: selectedObject => set({ selectedObject }),
     setRecoveryPending: (ownerId, recoveryPending) => { if (get().context?.owner?.id === ownerId) set({ recoveryPending }); },
-    commandRunner: null,
-    setCommandRunner: runner => set({ commandRunner: runner }),
 }));

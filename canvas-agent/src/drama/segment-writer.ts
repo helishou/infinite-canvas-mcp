@@ -7,6 +7,12 @@
  * 模型回包由调用方写回画布 H3 clip.prompt（视频生成真正读取的字段）。
  */
 
+import { mapH3PromptOutsideDialogue, noDialogue } from "../canvas/h3-subject-map.js";
+import { readH3PromptSection } from "../plugins/minimax-h3/prompt-sections.js";
+import { writerDialogueCues, projectWriterDialogue, type WriterDialogue } from "./writer-dialogue.js";
+export { projectWriterDialogue, writerDialogueWarnings } from "./writer-dialogue.js";
+export { formalClipScheduleIssue, renderWriterClipSchedule, resyncClipPromptSchedule } from "./formal-clip-schedule.js";
+
 export type SegmentWriterShot = {
     /** 镜头内序号对应的起止秒（素材稿时间码以此为准）。 */
     startSec: number;
@@ -28,7 +34,11 @@ export type SegmentWriterShot = {
     /** 说话人。单条兼容字段。 */
     speaker?: string;
     /** 本镜全部台词（逐字保留，按镜内先后顺序）。一个镜头 2–3 句时全部写入，优先于 dialogue/speaker。 */
-    dialogues?: Array<{ text: string; speaker?: string }>;
+    dialogues?: WriterDialogue[];
+    /** A line from an earlier shot is still audible here; do not repeat the words. */
+    continuesDialogue?: boolean;
+    /** Formal shot features, used only to select relevant director methods. */
+    features?: Record<string, unknown>;
     /** 本镜头参考图编号（1 起），用于「参考图N」。 */
     references?: number[];
 };
@@ -48,11 +58,21 @@ export type SegmentWriterInput = {
     previousEnding?: string;
     /** 首帧来自上一段尾帧（尾帧接续能力本地已有）。 */
     firstFrame?: boolean;
+    /** Previous take is a soft motion reference, never a forced pixel-identical first frame. */
+    tailFrameReference?: boolean;
+    /**
+     * 显式选择的视觉风格模板英文正文。撰写期写进可见正文，运行时不再注入。
+     * undefined=源稿未声明；空串=显式无风格模板。
+     */
+    styleText?: string;
+    /** 画布场景色卡说明（场景名、色卡提示词与 HEX 色号）。撰写期写进可见正文，运行时不再追加。 */
+    sceneColorNotes?: string[];
     /** 并行独立出片（不依赖上一段画面）。 */
     independent?: boolean;
     skillName?: string;
     skillPath?: string;
     skillContent?: string;
+    directorMethods?: Partial<Record<"shots" | "performance" | "continuity" | "assets" | "model" | "effects", string>>;
     /** 本段参考图数量，用于勾选/校验引用编号。 */
     referenceCount?: number;
     /** 本段参考图清单（「参考图N：名称（类型）」），由后端从 asset_plan 派生。 */
@@ -66,6 +86,106 @@ export type SegmentWriterInput = {
     outputFormat?: "material" | "h3-six-section";
 };
 
+/** Pure writer legend from the current, already-numbered Picture slots. No
+ * vision inference: use formal identity/role names and declare each image's job. */
+export function writerPictureLegend(
+    bindings: ReadonlyArray<Record<string, unknown>>,
+    names: Readonly<Record<string, string>> = {},
+    subjects: ReadonlyArray<Record<string, unknown>> = [],
+): string[] {
+    const subjectRows = new Map(subjects.map(row => [String(row.id || ""), row]));
+    return bindings.flatMap(binding => {
+        const ordinal = Number(binding.ordinal);
+        if (binding.enabled === false || !Number.isInteger(ordinal) || ordinal < 1) return [];
+        const role = String(binding.role || "other");
+        const label = String(binding.label || "").replace(/<Picture\s+\d+>/giu, "").trim();
+        const subject = subjectRows.get(String(binding.subjectId || ""));
+        const name = String(subject?.name || subject?.display_name || "") || names[String(binding.id || "")] || String(binding.name || label || binding.assetId || binding.id || "");
+        const supplied = Array.isArray(binding.picturePurpose) ? binding.picturePurpose.map(String) : [];
+        const purposes = [...new Set(supplied.map(item => item === "wardrobe" ? "clothing" : item))];
+        const fallback = binding.usage === "continuity_reference" ? "motion" : role === "character_identity" ? "identity" : role === "character_turnaround" ? "body"
+            : role === "scene" ? "environment" : role === "prop" ? "prop" : role === "storyboard" || role === "keyframe" ? "composition"
+            : "reference";
+        const use = purposes.length ? purposes : [fallback];
+        const isCharacter = role.startsWith("character_") || use.includes("identity") || subject?.kind === "character";
+        const meaning = isCharacter && !use.includes("identity")
+            ? "; only the listed purpose; never copy the pictured person's facial identity or cast an extra subject"
+            : use.includes("identity") ? "; preserve this person's identity without inventing physical traits" : "";
+        return [`<Picture ${ordinal}>：${name} (${role}; purpose=${use.join(", ")}${subject ? "; formal owner=" + String(subject.id) : ""}${meaning})`];
+    });
+}
+
+/** Explicit v2 source dialogue is authoritative even for a silent Clip.
+ * Older source drafts can lack speech structure, so don't invent certainty. */
+export function writerSpeechIssue(prompt: string, shots: ReadonlyArray<Pick<SegmentWriterShot, "dialogues" | "dialogue">>): string | undefined {
+    const spoken = (value: string) => [...value.matchAll(/<d(?:\s[^>]*)?>[\s\S]*?<\/d>/giu)].map(m => m[0]);
+    const all = spoken(prompt);
+    const detailed = readH3PromptSection(prompt, "detailed_description") || readH3PromptSection(prompt, "integrated_multimodal_description");
+    const inside = spoken(detailed);
+    const message = "CLIP_DIALOGUE_MISMATCH: 正文仅允许镜内 <d> 原文对白，禁止附加人声、旁白或朗读动作说明";
+    if (all.length !== inside.length) return message;
+    const opened = prompt.match(/<d(?:\s[^>]*)?>/giu) || [];
+    const closed = prompt.match(/<\/d>/giu) || [];
+    if (opened.length !== all.length || closed.length !== all.length || all.some(tag => /<d(?:\s[^>]*)?>/iu.test(tag.slice(tag.indexOf(">") + 1)))) return message;
+    const expected = shots.flatMap(shot => (shot.dialogues?.length ? shot.dialogues.map(line => line.text) : shot.dialogue ? [shot.dialogue] : []).filter(line => line.trim()));
+    const actual = inside.map(tag => tag.replace(/^<d(?:\s[^>]*)?>\s*(?:\[[^\]\r\n]+\]\s*)?/iu, "").replace(/<\/d>$/iu, "").trim());
+    // Keep deliberate sentence segmentation, but never add or replace spoken words.
+    if (actual.some(line => !line || /<[^>]*>/u.test(line)) || actual.join("") !== expected.map(line => line.trim()).join("")) return message;
+    return undefined;
+}
+
+/**
+ * 写作模型常把台词自带的成对弯引号当包装剥掉（词面逐字一致、只差引号），
+ * 整段被 CLIP_DIALOGUE_MISMATCH 拒收。只在条数一致、且每行词面与源稿相同
+ * （差一层成对 “ ”）时按源稿逐字恢复引号包装；不改任何 spoken words，
+ * 任一行词面不同就整段原样交回校验拒收。
+ */
+export function restoreQuotedDialogueLines(prompt: string, shots: ReadonlyArray<Pick<SegmentWriterShot, "dialogues" | "dialogue">>): string {
+    const expected = shots.flatMap(shot => (shot.dialogues?.length ? shot.dialogues.map(line => line.text) : shot.dialogue ? [shot.dialogue] : []))
+        .filter(line => line.trim()).map(line => line.trim());
+    const tagRe = /<d(\s[^>]*)?>([\s\S]*?)<\/d>/giu;
+    const all = [...prompt.matchAll(tagRe)];
+    if (!expected.length || all.length !== expected.length) return prompt;
+    const detailed = readH3PromptSection(prompt, "detailed_description") || readH3PromptSection(prompt, "integrated_multimodal_description");
+    if (!detailed || [...detailed.matchAll(tagRe)].length !== all.length) return prompt;
+    if (all.some(tag => /<[^>]*>/u.test(tag[2]))) return prompt;
+    const stripLang = (content: string) => content.replace(/^\s*\[[^\]\r\n]+\]\s*/u, "");
+    const peel = (line: string) => (/^“[\s\S]*”$/.test(line) ? line.slice(1, -1).trim() : line);
+    const edits: Array<{ start: number; end: number; text: string }> = [];
+    for (const [index, tag] of all.entries()) {
+        const bare = stripLang(tag[2]).trim();
+        const want = expected[index];
+        if (bare === want) continue;
+        const wrapped = peel(want) === want ? `“${want}”` : want;
+        if (bare !== peel(want) && bare !== wrapped) return prompt;
+        const langMatch = tag[2].match(/^\s*(\[[^\]\r\n]+\]\s*)/u);
+        const prefix = langMatch ? langMatch[1] : "[Chinese] ";
+        edits.push({ start: tag.index!, end: tag.index! + tag[0].length, text: `<d${tag[1] || ""}>${prefix}${want}</d>` });
+    }
+    if (!edits.length) return prompt;
+    let out = prompt;
+    for (const edit of edits.reverse()) out = out.slice(0, edit.start) + edit.text + out.slice(edit.end);
+    return out;
+}
+
+/** Read-only pre-submit check. Old or manually supplied drafts with no explicit
+ * dialogue inventory cannot prove silence. Historical media is never changed. */
+export function formalClipSpeechIssue(source: Record<string, unknown> | undefined, segmentId: string, prompt: string) {
+    if (!source || source.version !== 2 || (source.prompt_assembly as Record<string,unknown> | undefined)?.version !== 2
+        || (source.ledger as Record<string,unknown> | undefined)?.contract_version !== 2
+        || !validateH3SixSectionPrompt(prompt).ok) return;
+    const rows = (value: unknown) => Array.isArray(value) ? value.filter(item => item && typeof item === "object") as Record<string,unknown>[] : [];
+    const clip = rows(source.segments).find(item => item.id === segmentId);
+    const ids = Array.isArray(clip?.shot_ids) ? clip.shot_ids : [];
+    const byId = new Map(rows(source.shots).map(shot => [shot.id, shot]));
+    const ordered = ids.map(id => byId.get(id));
+    if (!ids.length || ordered.some(shot => !shot)) return;
+    const shots = ordered as Record<string,unknown>[];
+    if (!shots.every(shot => Array.isArray(shot.dialogues)) && !rows(source.utterances).length) return;
+    const issue = writerSpeechIssue(prompt, projectWriterDialogue(source, shots, Number(source.fps_num || 24) / Number(source.fps_den || 1)));
+    if (issue) return {code:"CLIP_DIALOGUE_MISMATCH" as const,message:issue};
+}
+
 export const SEGMENT_WRITER_SYSTEM =
     "你是 AI 短剧的分镜导演兼表演指导，专门为多镜头视频生成模型撰写整段视频提示词。" +
     "你写的提示词会被原样发送给视频模型，所以必须具体到站位、朝向、表情与表演、台词的语气、手部与道具归属、运镜和每个时间片的动作，" +
@@ -76,31 +196,34 @@ export const H3_SIX_SECTION_SYSTEM =
     "You are a cinematographer writing a MiniMax H3 reference-to-video (r2v) prompt for one multi-shot segment. " +
     "Output ONLY the six-section plain-text prompt, English body, with the exact English section names and no explanation, code block or markdown. " +
     "Write shootable, concrete description: framing, subject placement, micro-actions, lighting, props, camera motion and per-beat timing. " +
+    "The supplied character identity/selected look pictures govern visual appearance; source prose or prior takes cannot redesign them. Never invent hair color, facial features, age, body proportions, clothing colors or accessories. Only authorized look changes may alter a locked appearance. A motion, pose, clothing-only or environment reference cannot replace a facial identity. " +
     "Write every spoken line with the official H3 dialogue protocol: `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Keep the Chinese line verbatim inside <d>; never paraphrase, drop or translate it.";
 
 export const SEGMENT_CONDENSE_SYSTEM =
     "你是 AI 短剧的视频提示词编辑。你只做精简：在不改变镜头结构、台词与表演的前提下删去重复和冗余描述，" +
     "让提示词符合视频模型的字数上限。只输出精简后的提示词正文，不要任何解释、标题前缀或代码块。";
 
-const secText = (sec: number) => `${Number(sec || 0).toFixed(1)}`;
+// Keep frame-derived boundaries to milliseconds without changing whole-second legacy labels.
+const secText = (sec: number) => Number(sec || 0).toFixed(3).replace(/(\.\d)0{2}$|([0-9])0$/, "$1$2");
 const nonEmpty = (v: string | undefined, fallback: string) => (v && v.trim() ? v.trim() : fallback);
 const MAX_SKILL_RUNES = 16000;
 const truncate = (s: string, n: number) => Array.from(s).length <= n ? s : Array.from(s).slice(0, n).join("");
 
 /** 参考图编号归一：@参考图1 / 参考图 1 → 参考图1。 */
 export function normalizeReferenceTokens(text: string): string {
-    return text.replace(/@?参考图\s*([0-9]+)/g, "参考图$1");
+    return mapH3PromptOutsideDialogue(text, part => part.replace(/@?参考图\s*([0-9]+)/g, "参考图$1"));
 }
 
 /** 返回超出 1..count 的非法参考图引用（去重，按出现顺序）。 */
 export function unknownReferenceTokens(text: string, count: number): string[] {
     const out: string[] = [];
     const seen = new Set<string>();
-    const re = /@?参考图\s*([0-9]+)/g;
+    const re = /(?:@?参考图\s*([0-9]+)|<Picture\s+(\d+)>)/giu;
     let m: RegExpExecArray | null;
-    while ((m = re.exec(text))) {
-        const n = Number(m[1]);
-        const label = `参考图${m[1]}`;
+    const directions = noDialogue(text);
+    while ((m = re.exec(directions))) {
+        const n = Number(m[1] || m[2]);
+        const label = `参考图${m[1] || m[2]}`;
         if ((Number.isFinite(n) && n >= 1 && n <= count) || seen.has(label)) continue;
         seen.add(label);
         out.push(label);
@@ -164,6 +287,19 @@ export function validateH3SixSectionPrompt(text: string): H3SixSectionValidation
     return { ok: true };
 }
 
+/** The optional H3 shortening pass promises to keep each authored Picture occurrence.
+ * Compare actual direction in each section, never the number of attached images.
+ * Dialogue is literal text; a number spoken by a character cannot replace a visual citation. */
+export function validH3Condensation(original: string, candidate: string): boolean {
+    if (!validateH3SixSectionPrompt(candidate).ok) return false;
+    const spoken = (value: string) => [...value.matchAll(/<d(?:\s[^>]*)?>[\s\S]*?<\/d>/giu)].map(m => m[0]);
+    if (JSON.stringify(spoken(original)) !== JSON.stringify(spoken(candidate))) return false;
+    const before = noDialogue(original), after = noDialogue(candidate);
+    const citations = (body: string) => [...body.matchAll(/<Picture\s+(\d+)>/giu)].map(m => m[1]).sort().join(",");
+    return H3_SIX_SECTION_NAMES.every(section =>
+        citations(readH3PromptSection(before, section)) === citations(readH3PromptSection(after, section)));
+}
+
 /** 去掉模型偶尔包裹的代码块、前后空白与「第一行：」前缀，并归一参考图引用。 */
 export function cleanWrittenPrompt(text: string): string {
     let t = String(text || "").trim();
@@ -200,8 +336,13 @@ function dropRepeatedEnvPrefix(text: string, seenPrefixes: string[]): string {
 
 export function buildSegmentDraft(shots: SegmentWriterShot[], noReferenceBindings = false): string {
     // 一句台词一行：台词：speaker：“text”。多句来自 dialogues；单条 dialogue/speaker 路径保留兼容。
-    const dialogueLine = (text: string, speaker: string) =>
-        `台词：${speaker ? `${speaker}：` : ""}“${text}”`;
+    // 台词自带首尾弯引号时不再包第二层：双重引号会让写作模型把引号当包装剥掉，
+    // <d> 内容与逐字对白（含引号）不等，整段被 CLIP_DIALOGUE_MISMATCH 拒收。
+    const dialogueLine = (text: string, speaker: string) => {
+        const value = text;
+        const quoted = /^“[\s\S]*”$/.test(value.trim());
+        return `台词：${speaker ? `${speaker}：` : ""}${quoted ? value : `“${value}”`}`;
+    };
     // 段内环境前缀记忆：首镜的完整环境句记为前缀，后续同前缀镜头只保留差异。
     const seenEnvPrefixes: string[] = [];
     return shots.map((s) => {
@@ -232,16 +373,12 @@ export function buildSegmentDraft(shots: SegmentWriterShot[], noReferenceBinding
             s.sourceQuote && `原文依据：${s.sourceQuote.trim()}`,
         ].filter(Boolean) as string[];
         if (refs.length) parts.push(`参考：${refs.join("、")}`);
-        const many = (Array.isArray(s.dialogues) ? s.dialogues : [])
-            .map(d => ({ text: String(d?.text || "").trim(), speaker: String(d?.speaker || "").trim() }))
-            .filter(d => d.text);
-        // 无台词才写「绝对无台词」；多句时每句独立一行，绝不做长度截断或只取第一句。
-        const lines = many.length
-            ? many.map(d => dialogueLine(d.text, d.speaker))
-            : (() => {
-                const text = String(s.dialogue || "").trim();
-                return [text ? dialogueLine(text, String(s.speaker || "").trim()) : "台词：绝对无台词"];
-            })();
+        const many = (s.dialogues || []).filter(d => typeof d?.text === "string" && d.text.trim());
+        const spoken: WriterDialogue[] = many.length ? many : s.dialogue?.trim() ? [{ text: s.dialogue, speaker: s.speaker }] : [];
+        const cues = writerDialogueCues(spoken, s);
+        const lines = spoken.flatMap((d, i) => [dialogueLine(d.text, (d.speaker || "").trim()), cues[i]]);
+        if (s.continuesDialogue) lines.unshift("Continuation: the previously cued line carries across this cut; do not repeat it.");
+        if (!lines.length) lines.push("台词：绝对无台词");
         return `${head}｜${parts.join("；")}\n${lines.join("\n")}`;
     }).join("\n");
 }
@@ -255,6 +392,7 @@ export function segmentPromptBudget(maxChars: number | undefined, referenceCount
 
 function firstFrameRule(input: SegmentWriterInput, noRefs = false): string {
     const look = noRefs ? "以已设定的角色形象为准" : "以参考图为准";
+    if (input.tailFrameReference) return "沿用上一段末尾的人物位置、姿态、道具接触与动作进度；如需改变，先写清转变过程。尾帧是参考图，不是锁定首帧。";
     if (input.firstFrame) {
         return `请求会附带第${input.index}段视频的最后一帧作为本段首帧图（尾帧接续）。先写一句“首帧即第${input.index}段视频最后一帧”，再依据上一段结尾写清这一帧里每个人物的位置、朝向、姿态与道具接触，后续动作从这一帧自然延续；然后写渲染质感与画风、本段前中后段的视觉变化、明确禁止项（无额外滤镜噪点、无游戏 UI、无字幕水印、无全屏闪白等）`;
     }
@@ -268,13 +406,76 @@ function firstFrameRule(input: SegmentWriterInput, noRefs = false): string {
  * H3 六段式 user prompt：把素材稿/参考清单交给 LLM，要求按 MiniMax H3 原生 r2v 六段结构输出英文。
  * 与 ep2 已验证格式对齐，保证台词逐字、参考图编号、时间码不丢。
  */
+/** One authoring request, with bounded relevant professional guidance. The
+ * selected guide text is advisory; immutable local output/asset contracts win. */
+export function directorMethodContext(input: SegmentWriterInput): string {
+    const selected: Array<keyof NonNullable<SegmentWriterInput["directorMethods"]>> = ["shots", "performance", "model"];
+    if (input.shots.length > 1 || input.tailFrameReference || input.previousEnding) selected.push("continuity");
+    if (input.referenceLegend?.length) selected.push("assets");
+    if (input.shots.some(shot => shot.features?.vfx === true || shot.features?.effects === true || shot.features?.combat === true || shot.features?.colossal === true)) selected.push("effects");
+    return selected.map(module => {
+        const body = input.directorMethods?.[module]?.trim();
+        return body ? `<method name="${module}">\n${truncate(body, 1700)}\n</method>` : "";
+    }).filter(Boolean).join("\n");
+}
+
+export function writerQualityWarnings(prompt: string, pictureCount: number): string[] {
+    const warnings: string[] = [];
+    const directions = noDialogue(prompt);
+    const body = readH3PromptSection(directions, "detailed_description");
+    const subjects = readH3PromptSection(directions, "subject_definitions");
+    const declared = new Set([...subjects.matchAll(/<Subject\s+(\d+)>/giu)].map(m => Number(m[1])));
+    const pictures = new Set([...subjects.matchAll(/<Picture\s+(\d+)>/giu)].map(m => Number(m[1])));
+    const missing = Array.from({length: Math.max(0, pictureCount)}, (_,i)=>i+1).filter(n=>!pictures.has(n));
+    if (missing.length) warnings.push(`主体定义未覆盖参考图 ${missing.join("、")}`);
+    if (pictureCount > 0 && !declared.size) warnings.push("未标记明确 Subject 主体");
+    const unresolved = [...new Set([...directions.matchAll(/<Subject\s+(\d+)>/giu)].map(m=>Number(m[1])).filter(n=>!declared.has(n)))];
+    if (unresolved.length) warnings.push(`未定义 Subject ${unresolved.join("、")}`);
+    const invalid = unknownReferenceTokens(prompt, pictureCount);
+    if (invalid.length) warnings.push(`正文引用不存在的图片：${invalid.join("、")}`);
+    if (/\p{Script=Han}/u.test(body)) warnings.push("镜头正文含对白标签外中文：核对是否为画面文字或姓名，动作/摄影指令应用英文");
+    if (/(?:^|[：:；;。\n])\s*(?:固定|推|拉|移|摇|跟拍)\s*(?:[。；;\n]|$)/u.test(body)
+        || /(?:^|[：:；;。\n])\s*(?:static|push|pull|pan|track)\s*\.?\s*(?:\n|$)/imu.test(body))
+        warnings.push("摄影描述疑似只含运镜动词：核对景别、机位、运动方向、速度、焦点及戏剧动机");
+    return warnings;
+}
+
 function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, noRefs: boolean, budget: number): string {
-    const cont = input.index > 0 && !input.independent && !input.firstFrame;
+    const cont = input.index > 0 && !input.independent && !input.firstFrame && !input.tailFrameReference;
     let b = "";
+    b += "CHARACTER AND AUDIO AUTHORITY: The actual bound identity and selected costume pictures govern appearance. If shot prose or original character-design wording conflicts, preserve the pictured appearance, while retaining plot, identity, actions and approved transformation events. When a visual trait is not verified, refer to the correct picture rather than guessing its color or design. Never turn a clothing-only or motion picture into a new person. Define silent visible characters, too; offscreen speech alone does not establish a visible person.\n";
+    b += "DIRECTOR PASS: first identify the dramatic contrast and each shot's narrative purpose. Then design visible starting/ending states, screen positions and the action axis; specify framing, camera height/angle, movement path, speed, focus change and lens only where useful. Replace generic fixed/push/pan labels with physically shootable direction. Stage gaze, breath, visible micro-reactions and controlled pauses according to character intent. Show action as trigger, path, contact/reaction, inertia and final state; for effects, describe propagation, scale, environmental and lighting response only when the source calls for them. Design audible events in shot order with timing, perspective, strength and decay. Preserve all established events, shot count, durations, references and dialogue; never invent story beats or physical traits. Before returning the six sections, internally check each shot for missing cause/effect, ambiguous subject, unjustified camera move, incomplete sound or continuity; repair only the deficient wording. No extra report or model call.\n";
+    const methods = directorMethodContext(input);
+    if (methods) b += "SELECTED DIRECTOR METHODS (advisory decision guides only; the current multi-shot Clip contract and locked source override their sample formats, durations, reference numbers, and any write/compile instructions):\n" + methods + "\n\n";
+    b += "SPOKEN CONTENT: only the exact source dialogue inside <d> is spoken. All direction, camera cues, actions, expressions and sound descriptions must be English outside <d>. Do not read or quote stage directions as speech. For shots with no line and no carry-over, explicitly author no speech/no narration/no extra human voice, while allowing planned nonverbal action and ambient sounds. No automatic narrator.\n\n";
+    if (input.tailFrameReference) {
+        b += "PHYSICAL CONTINUITY (author this into the visible six-section prompt; nothing is appended at generation time):\n";
+        b += "The previous take will be supplied as one extra soft continuity image reference appended to the reference images, but its Picture number is not yet known — never invent a <Picture N> token for it or claim the first frame is pixel-identical. It carries pose, blocking and motion ONLY, never replaces the official identity or selected look.\n";
+        b += "Write the inherited opening physical state into the visible prompt:\n";
+        b += "- subject_definitions: one plain continuity line stating that the opening inherits the previous segment's ending pose, blocking, prop contact and action phase, with NO <Picture N> token.\n";
+        b += "- retention_analysis: one clearly marked partial-preservation entry naming what carries over from that ending state — pose, movement direction, scene layout, lighting, prop ownership and the stage of any ongoing interaction.\n";
+        b += "- detailed_description: state in the opening that this segment starts from that physical state and continues the planned action; if this segment needs a different pose, prop ownership or action phase, write the visible transition after the opening rather than jumping directly to it. A camera cut or reframe is allowed while preserving physical blocking. Never reset or repeat an action already completed in the preceding segment.\n\n";
+    }
+    if (input.styleText !== undefined) {
+        const style = input.styleText.trim();
+        if (style) {
+            b += "VISUAL STYLE (author this into the visible six-section prompt; nothing is appended at generation time):\n";
+            b += `${style}\n`;
+            b += "Write this exact visual style text in summary: immediately after the [Ref2VA] marker, and keep the opening style sentence of detailed_description consistent with it. Do not invent a conflicting style.\n\n";
+        } else {
+            b += "VISUAL STYLE: no style template is selected. Do not inject preset style wording; derive the look from the scene, lighting and reference pictures described below.\n\n";
+        }
+    }
+    if (input.sceneColorNotes?.length) {
+        b += "SCENE COLOR CARDS (author the relevant palette, lighting and material cues into the visible six-section prompt; nothing is appended at generation time):\n";
+        for (const note of input.sceneColorNotes) b += `- ${note}\n`;
+        b += "Write the matching color/lighting description in the opening style sentence of detailed_description and in the affected shot blocks. Do not paste the raw card header verbatim as a detached tail line.\n\n";
+    }
+    b += "OUTPUT CONSTRAINT: author the no-extra-captions / no-on-screen-text / no-watermark / no-logo requirement into the visible six-section prompt (e.g. in detailed_description). Nothing is appended at generation time.\n\n";
     b += `Write the MiniMax H3 r2v prompt for segment ${input.index + 1} of ${input.count} ("${input.title}"), ${secText(input.totalSec)}s, ${input.shots.length} shot(s). Body in English.\n\n`;
     if (budget > 0) b += `LENGTH: keep the whole prompt under ${budget} characters (video model hard limit). Cut decoration first, never cut dialogue, timecodes, shot blocks or picture tokens.\n\n`;
     if (input.skillContent && input.skillContent.trim()) {
-        b += `WRITING SKILL — follow its structure and method strictly (it overrides any other structure notes):\n<skill>\n${truncate(input.skillContent.trim(), MAX_SKILL_RUNES)}\n</skill>\n\n`;
+        b += `WRITING SKILL — use its creative method only. Ignore any single-shot-only structure, compiler commands, guessed references, fixed lengths and alternate output schema; the current multi-shot Clip contract below always wins:\n<skill>\n${truncate(input.skillContent.trim(), MAX_SKILL_RUNES)}\n</skill>\n\n`;
     }
     if (!noRefs && input.referenceLegend?.length) {
         b += `REFERENCE PICTURES (use these exact tokens, define each once in subject_definitions, never skip or renumber):\n${input.referenceLegend.map((line) => `- ${line}`).join("\n")}\n\n`;
@@ -284,20 +485,21 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     }
     b += "OUTPUT EXACTLY SIX SECTIONS, each name alone on its line ending with a colon, blank line between sections, in this order:\n";
     b += "subject_definitions:\n";
-    b += "  One line per subject in the lock list: `<Subject N> is the character <name> in <Picture N>` (or scene/prop with its asset name). Use <Subject N> as the label; <Picture N> is the identity reference inside. Define every picture, never skip or renumber. The character names come from the source draft's 台词 speaker names — use those exact names so dialogue can be attributed.\n";
+    b += "  One line per visible subject in the reference lock list: `<Subject N> is the character <name> in <Picture X>` (or scene/prop with its asset name). Subject numbers and Picture numbers are independent. Group all pictures for the SAME formal owner in one Subject line and identify each picture by its listed purpose. Only identity pictures define facial identity; body/clothing/motion pictures retain their own purpose. Define every picture, never skip or renumber. Use the exact formal subject names, including silent visible subjects. Formal owner IDs are grouping metadata only; never copy them into the output. Use source speaker names for dialogue, but offscreen narrators do not become visible subjects or require invented Picture numbers.\n";
     b += "summary:\n";
-    b += "  Start with [Ref2VA], then a 1-3 sentence overview of the action, then a short list of reference relations (<Picture N> = ...).\n";
+    b += "  Start with [Ref2VA], then" + (input.styleText?.trim() ? " the exact VISUAL STYLE text, then" : "") + " a 1-3 sentence overview of the action, then a short list of reference relations (<Picture N> = ...).\n";
     b += "retention_analysis:\n";
-    b += "  One entry per reference picture: `<Picture N> (shots):` then fully_preserved | partially_preserved and one line saying what stays fixed vs what follows the action.\n";
+    b += "  One entry per reference picture: `<Picture N> (shots):` then fully_preserved | partially_preserved and one line saying what stays fixed vs what follows the action" + (input.tailFrameReference ? ", plus the authored physical-state continuity entry described above" : "") + ".\n";
     b += "detailed_description:\n";
-    b += "  Style sentence first, then one block per shot: `[Shot K] START–ENDs —` framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Keep the shot count, order, timecodes and dialogue from the source draft unchanged.\n";
+    b += "  Style sentence first" + (input.styleText?.trim() ? " (consistent with VISUAL STYLE)" : "") + (input.tailFrameReference ? ", then the authored opening physical-state continuity sentence" : "") + ". Use these exact line-start content slots in order: " + input.shots.map((_, i) => `[Shot ${i + 1}]`).join(", ") + ". After each label supply only in-shot framing, placement, lighting, micro-actions, camera motion, and every spoken line in official H3 form `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. The application inserts shot windows from the formal storyboard. Do not supply a second shot range or cut instruction. Preserve the dialogue from the source draft.\n";
     b += "overall_soundscape:\n";
-    b += "  Ambient and action sounds, concrete and audible.\n";
+    b += "  Ambient and action sounds, concrete and audible, in English. No additional spoken words or narration; do not repeat dialogue in this section.\n";
     b += "non_diegetic_music:\n";
     b += "  Music cue or N/A.\n\n";
     b += "HARD RULES:\n";
-    b += "1. Dialogue: copy every Chinese line verbatim from the source draft's 台词 lines, in order, wrapped as <d>[Chinese] exact line</d> and attributed to a locked subject as `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Never rewrite, add, drop or translate the spoken words.\n";
-    b += "2. Keep each shot's start/end seconds and shot order identical to the source draft; do not add or remove shots.\n";
+    b += "1. Dialogue: copy every Chinese line verbatim from the source draft's 台词 lines, in order, wrapped as <d>[Chinese] exact line</d> and attributed to a locked subject as `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Never rewrite, add, drop or translate the spoken words. Any quotation marks carried by the source line are part of the line and stay inside <d>.\n";
+    b += "Speech cues use the Clip clock. Carry authored onset/end and full delivery into detailed_description. For unmarked timing, begin early and reserve the indicated release before the next line or cut. Trim lead-in silence, gasps and trailing action first; never shorten words to fit. Put timing and delivery outside <d>. Preserve a cross-cut line once, without restarting at the cut.\n";
+    b += "2. Write within each source window; never add, remove, split, merge or reorder its content slots.\n";
     b += "3. Reference tokens: use only the picture numbers listed above; write <Picture N>, never 参考图N.\n";
     b += noRefs
         ? "4. No reference pictures are bound: do NOT write <Picture N> or any picture token; describe looks from the established character design.\n"
@@ -366,8 +568,9 @@ export function buildH3SixSectionCondensePrompt(text: string, maxChars: number):
     return `This MiniMax H3 six-section prompt has ${Array.from(text).length} characters and exceeds the video model limit of ${maxChars}. Condense to about ${target} characters, never exceed ${maxChars}.\n\n` +
         "KEEP EXACTLY:\n1. The six section names (subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music) each on its own line with colon.\n" +
         "2. Every shot block [Shot K] with its start-end timecodes; do not add/remove/merge shots.\n" +
-        "3. Every dialogue line verbatim inside its <d>[Chinese] ...</d> wrapper with the <Subject N> (S1) attribution.\n" +
-        "4. Every <Picture N> token unchanged.\n\n" +
+        "3. Every dialogue line verbatim inside its <d>[Chinese] ...</d> wrapper with the <Subject N> (S1) attribution; keep its speech onset, end, delivery and release cue.\n" +
+        "4. Every <Picture N> token unchanged.\n" +
+        "5. Authored visual style wording in summary:, authored scene color/lighting wording in detailed_description, authored no-extra-caption/no-watermark/no-logo constraint, and any authored physical-state continuity wording in subject_definitions / retention_analysis / detailed_description; none of them are re-injected at generation time.\n\n" +
         "CUT FIRST: repeated style/lighting phrases, redundant adjectives, description overlapping between sections. Do not change the plot or add content.\n\n<prompt>\n" + text.trim() + "\n</prompt>\n";
 }
 

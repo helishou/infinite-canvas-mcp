@@ -66,10 +66,13 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   NODE_NOT_FOUND: "input",
   TASK_NOT_FOUND: "input",
   SEGMENT_NOT_FOUND: "input",
+  AMBIGUOUS_SEGMENT_ID: "input",
   EPISODE_NOT_FOUND: "input",
   SCENE_NOT_FOUND: "input",
   ARTIFACT_NOT_FOUND: "input",
   ASSET_NOT_FOUND: "input",
+  ASSET_RECEIPT_NOT_FOUND: "input",
+  ASSET_RECEIPT_TARGET_MISSING: "input",
   MODEL_REQUIRED: "input",
   OUTPUT_TOO_LARGE: "input",
   OPERATION_ID_REUSED: "input",
@@ -79,13 +82,31 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   PRODUCTION_RUN_NOT_FOUND: "input",
   DRAMA_NOT_FOUND: "input",
   TASK_HISTORY_PRUNED: "input",
+  TASK_BINDING_CHANGED: "input",
+  H3_BATCH_SCOPE_MISMATCH: "input",
+  TASK_CANCEL_NOT_APPLIED: "input",
   INVALID_CURSOR: "input",
   READ_CURSOR_EXPIRED: "input",
   BASE_HISTORY_UNAVAILABLE: "input",
   UNSUPPORTED_PRODUCTION_FORMAT: "input",
   MEDIA_MODE_PROMPT_ONLY: "input",
   // 冲突：目标正被占用或版本已变。定向回读后重算，不换 ID。
+  PIPELINE_RETRY_STALE: "conflict",
+  PIPELINE_STOP_STALE: "conflict",
+  REVIEW_VERSION_REQUIRED: "input",
+  REVIEW_OWNER_MISMATCH: "input",
+  EPISODE_DRAMA_MISMATCH: "input",
+  REVIEW_CONTENT_NOT_READY: "conflict",
+  REVIEW_CONTENT_CHANGED: "conflict",
+  REVIEW_OPERATION_CONFLICT: "input",
+  SCRIPT_REVIEW_STALE: "conflict",
+  SCRIPT_REVIEW_RECEIPT_INVALID: "conflict",
+  SCRIPT_REVIEW_RESOLVED: "conflict",
+  SCRIPT_REVIEW_NOT_FOUND: "input",
+  SCRIPT_REVIEW_NOT_SAVED: "transient",
   REVISION_CONFLICT: "conflict",
+  CLIP_PROMPT_BASIS_CHANGED: "conflict",
+  CLIP_CANVAS_REVISION_CHANGED: "conflict",
   TARGET_BUSY: "conflict",
   TARGET_OCCUPIED: "conflict",
   TARGET_AWAITING_REVIEW: "conflict",
@@ -99,6 +120,8 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   PRODUCTION_RUN_ALREADY_ENDED: "conflict",
   PRODUCTION_RUN_NOT_RESUMABLE: "conflict",
   // 瞬时：进程、网络、超时、回执未就绪。沿原幂等身份恢复。
+  ENGINE_VIDEO_STATUS_UNVERIFIED: "transient",
+  ENGINE_VIDEO_RECEIPT_ARCHIVED: "conflict",
   BACKEND_TIMEOUT: "transient",
   BACKEND_NETWORK_ERROR: "transient",
   BACKEND_INVALID_RESPONSE: "transient",
@@ -142,6 +165,8 @@ const MODEL_FILE_PATTERN = /\.(safetensors|ckpt|pt|pth|bin|gguf|onnx)\b/i;
 export function detectCodeFromMessage(message: string): string | undefined {
   const text = String(message || "");
   if (!text) return undefined;
+  if (text.startsWith("ENGINE_VIDEO_RECEIPT_ARCHIVED:")) return "ENGINE_VIDEO_RECEIPT_ARCHIVED";
+  if (text.includes("ENGINE_VIDEO_STATUS_UNVERIFIED")) return "ENGINE_VIDEO_STATUS_UNVERIFIED";
   if (MEDIA_TOOL_PATTERN.test(text) && MISSING_BINARY_PATTERN.test(text)) return "MEDIA_TOOL_MISSING";
   if (MODEL_FILE_PATTERN.test(text) && MISSING_FILE_PATTERN.test(text)) return "MODEL_FILE_MISSING";
   if (/out of memory|OOM|显存不足|CUDA error/i.test(text)) return "DEVICE_OUT_OF_MEMORY";
@@ -157,6 +182,10 @@ export function detectCodeFromMessage(message: string): string | undefined {
 
 function fixForCode(code: string, message: string, tool?: string): ErrorFix | undefined {
   switch (code) {
+    case "ENGINE_VIDEO_STATUS_UNVERIFIED":
+      return { summary: "原任务正在等回执；查看该任务的自动核对进度，不重复提交", tool: "canvas_task_status" };
+    case "ENGINE_VIDEO_RECEIPT_ARCHIVED":
+      return { summary: "原回执已归档，该段已释放。原请求是否执行仍未知；只有明确要求另生成一次时才新开任务。" };
     case "MEDIA_TOOL_MISSING": {
       const binary = /ffprobe/i.test(message) ? "ffprobe" : "ffmpeg";
       const envKey = binary === "ffmpeg" ? "FFMPEG_PATH" : "FFPROBE_PATH";
@@ -184,6 +213,16 @@ function fixForCode(code: string, message: string, tool?: string): ErrorFix | un
       return { summary: "先在 Infinite Canvas 网页建立连接；Backend 原生 MCP 工具不依赖网页" };
     case "STALE_H3_PREVIEW":
       return { tool: "h3_preview_run", summary: "重新预检拿到新 planHash 后，用原 idempotencyKey 提交" };
+    case "REVIEW_VERSION_REQUIRED":
+    case "REVIEW_CONTENT_NOT_READY":
+    case "REVIEW_CONTENT_CHANGED":
+      return { summary: "读取当前分集审阅状态并明确核对后再确认，禁止自动批准新内容", tool: "drama_pipeline_status" };
+    case "SCRIPT_REVIEW_STALE":
+    case "SCRIPT_REVIEW_RECEIPT_INVALID":
+      return { summary: "重新读取原候选并核对，不自动采纳或重跑改编", tool: "drama_get_script_review" };
+    case "CLIP_PROMPT_BASIS_CHANGED":
+      return { summary: "仅回读冲突段并核对保留原稿", tool: "production_get" };
+    case "CLIP_CANVAS_REVISION_CHANGED":
     case "REVISION_CONFLICT":
       return { summary: "定向回读当前 revision 与目标状态后重算，不要换 ID 重来" };
     case "H3_CLIP_OCCUPIED":
@@ -219,8 +258,9 @@ export function classifyErrorDisposition(input: {
   const scope = scopeForCode(code);
   const fix = fixForCode(code, message, input.tool);
   // 任务侧能提供真实提交记录时以它为准；否则只按错误码给出建议类别。
-  const retryClass = input.retryClass || retryClassForCode(code);
-  return { code, scope, doNotRetry: SCOPE_DO_NOT_RETRY[scope], ...(retryClass ? { retryClass } : {}), ...(fix ? { fix } : {}) };
+  const archived = code === "ENGINE_VIDEO_RECEIPT_ARCHIVED";
+  const retryClass = archived ? "new_generation_authorization" : input.retryClass || retryClassForCode(code);
+  return { code, scope, doNotRetry: archived || code === "ENGINE_VIDEO_STATUS_UNVERIFIED" || SCOPE_DO_NOT_RETRY[scope], ...(retryClass ? { retryClass } : {}), ...(fix ? { fix } : {}) };
 }
 
 /**

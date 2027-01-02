@@ -1,8 +1,8 @@
 import type { BackendDatabase } from "../db.js";
-import type { TaskStore } from "./types.js";
+import type { Stores } from "./types.js";
 
 /** 任务 store：任务生命周期 + 事件流。 */
-export function createTaskStore(db: BackendDatabase): TaskStore {
+export function createTaskStore(db: BackendDatabase): Stores["tasks"] {
     return {
         create: (kindOrId, inputOrKind, paramsOrInput, maybeParams) => db.createTask(kindOrId, inputOrKind, paramsOrInput, maybeParams),
         get: (id) => db.getTask(id),
@@ -10,7 +10,24 @@ export function createTaskStore(db: BackendDatabase): TaskStore {
             const t = db.getTaskTombstone(id);
             return t ? { taskId: t.taskId, terminalStatus: t.terminalStatus, prunedAt: t.prunedAt } : null;
         },
+        createFolderProductionRun: (...args)=>db.createFolderProductionRun(...args),
+        folderProductionRun: (...args)=>db.folderProductionRun(...args),
+        listFolderProductionRuns: (...args)=>db.listFolderProductionRuns(...args),
+        controlFolderProductionRun: (...args)=>db.controlFolderProductionRun(...args),
+        updateFolderProductionTarget: (...args)=>db.updateFolderProductionTarget(...args),
+        finishFolderProductionRun: (...args)=>db.finishFolderProductionRun(...args),
+        folderCaptureIntent: id=>db.folderCaptureIntent(id),
+        reserveFolderCaptureIntent: input=>db.reserveFolderCaptureIntent(input),
+        listPendingFolderBatchReportIds: (after,limit)=>db.listPendingFolderBatchReportIds(after,limit),
+        listFolderCapturePending: limit=>db.listFolderCapturePending(limit),
+        listFolderCaptureIntents: scope=>db.listFolderCaptureIntents(scope),
+        settleFolderCaptureIntent: (...args)=>db.settleFolderCaptureIntent(...args),
+        folderAdmission: id=>db.folderAdmission(id),
+        reserveFolderAdmission: (...args)=>db.reserveFolderAdmission(...args),
+        closeFolderAdmission: (...args)=>db.closeFolderAdmission(...args),
         list: (filter) => db.listTasks(filter),
+        listPendingEngineBatchJournalIds: (afterId,limit) => db.listPendingEngineBatchJournalIds(afterId,limit),
+        listParkedVideoReviewIds: (afterId, limit) => db.listParkedVideoReviewIds(afterId, limit),
         modelUsage: () => db.listCanvasTaskModelUsage(),
         listSummaries: (filter) => db.listTaskSummaries(filter),
         update: (id, patch) => {

@@ -38,3 +38,44 @@ test("共享画布节点用 productionAssetId 桥接资产库真图，压过实�
     assert.equal(map.get("asset-character-526xuk"), "image:shared-new");
     assert.equal(map.get("asset-prop-1gt8t1b"), "image:shared-prop");
 });
+
+test("sharedSource 稳定来源身份对齐共享节点真图，节点缺 productionAssetId 也能解析", () => {
+    const nodes = [
+        { id: "library-AST-CHAR-MULI", metadata: { characterImages: [{ storageKey: "image:muli-true" }] } },
+        { id: "library-AST-CHAR-LUCHEN", metadata: { characterImages: [{ storageKey: "image:luchen-true" }] } },
+        { id: "other-node", metadata: { characterImages: [{ storageKey: "image:other" }] } },
+    ];
+    const source = { asset_plan: [
+        { id: "SHARED_shared-canvas_library-AST-CHAR-MULI", kind: "character", entity_id: "CHAR_shared-canvas_library-AST-CHAR-MULI",
+            sharedSource: { dramaId: "drama-1", assetId: "AST-CHAR-MULI", sourceProjectId: "shared-canvas", sourceNodeId: "library-AST-CHAR-MULI" } },
+        { id: "SHARED_shared-canvas_library-AST-CHAR-LUCHEN", kind: "character", entity_id: "CHAR_shared-canvas_library-AST-CHAR-LUCHEN",
+            sharedSource: { dramaId: "drama-1", assetId: "AST-CHAR-LUCHEN", sourceProjectId: "shared-canvas", sourceNodeId: "library-AST-CHAR-LUCHEN" } },
+    ] };
+    const map = entityStorageMap(nodes, source);
+    assert.equal(map.get("SHARED_shared-canvas_library-AST-CHAR-MULI"), "image:muli-true");
+    assert.equal(map.get("SHARED_shared-canvas_library-AST-CHAR-LUCHEN"), "image:luchen-true");
+    assert.equal(map.size, 2, "未登记的共享节点不得被猜测进资产映射");
+});
+
+test("explicit shared source empty or missing never uses a stale projection/card", () => {
+    const ref = { dramaId: "drama", assetId: "canonical", sourceProjectId: "shared", sourceNodeId: "source" };
+    const source = { asset_plan: [{ id: "asset", kind: "scene", entity_id: "scene", sharedSource: ref }] };
+    const old = { id: "old", type: "scene", metadata: { productionEntity: { entityId: "scene" }, sceneImage: { storageKey: "image:stale" } } };
+    const projection = { ...old, id: "projection", metadata: { ...old.metadata, sharedAssetReference: { ...ref, writeThrough: true } } };
+    const canonical = { id: "source", type: "scene", metadata: { sceneImage: {}, storageKey: "image:old-cover" } };
+    assert.equal(entityStorageMap([old, projection, canonical], source).get("asset"), "");
+    assert.equal(entityStorageMap([old], source).get("asset"), "");
+    assert.equal(entityStorageMap([{ ...projection, metadata: { ...projection.metadata, sharedAssetMissing: true } }], source).get("asset"), "");
+    assert.equal(entityStorageMap([projection], source).get("asset"), "image:stale", "a resolved live exact projection is a read-only view");
+    assert.equal(entityStorageMap([{ ...projection, metadata: { ...projection.metadata, sharedAssetReference: { ...ref, assetId: "different", writeThrough: true } } }], source).get("asset"), "");
+    assert.equal(entityStorageMap([{ ...canonical, type: "character" }], source).get("asset"), "");
+});
+
+test("empty local selected image and duplicate entities block stale cache and wrong type", () => {
+    const source = { asset_plan: [{ id: "asset", kind: "character", entity_id: "hero" }] };
+    const node = { id: "a", type: "character", metadata: { productionEntity: { entityId: "hero" },
+        characterImages: [{ storageKey: "image:old" }, {}], characterPrimaryIndex: 1, storageKey: "image:old" } };
+    assert.equal(entityStorageMap([node], source).get("asset"), "");
+    assert.equal(entityStorageMap([node, { ...node, id: "b" }], source).get("asset"), "");
+    assert.equal(entityStorageMap([{ ...node, type: "scene" }], source).has("asset"), false);
+});

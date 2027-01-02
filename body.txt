@@ -1,0 +1,1 @@
+{"ok":false,"code":"BACKEND_RELOADING","child":{"pid":28048,"expectedPort":17372,"actualPort":17372,"ready":false,"startedAt":"2026-12-30T16:27:04.929Z","lastReadyAt":null,"portMismatch":false},"error":"Backend 入口正在切换监听地址；稍后重试。"}

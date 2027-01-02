@@ -160,6 +160,7 @@ export function saveStudioClipVideoModels(service: EpisodeProductionService, epi
                 result.failures.push({ segmentId, reason: "H3 绑定不唯一或不属于当前分集，未修改" });
                 continue;
             }
+            if(clip?.segment.archived===true){result.failures.push({segmentId,reason:"段已归档，请先取消归档"});continue;}
             if (clip || input.model === null) pendingChanged = pending.delete(segmentId) || pendingChanged;
             else if (pending.get(segmentId) !== input.model) { pending.set(segmentId, input.model); pendingChanged = true; }
             if (clip) {

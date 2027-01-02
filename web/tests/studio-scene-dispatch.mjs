@@ -63,11 +63,17 @@ const bindings = cases.map(({ first = scene1, second, sheet }) => [
     ref("b", sheet ? "分镜 B" : "人物乙", sheet ? "storyboard" : "character_identity"),
     first, second, ref("layout", "构图参考", "other"),
 ]);
+// The composite prompt explicitly covers Shot 1 and Shot 2. Author both in the
+// formal schedule, without changing the segment's total length or reference slots.
+let storyOrder = 0;
+const shotsByCase = cases.map(({ sheet }, i) => (sheet ? ["S" + i, "S" + i + "-B"] : ["S" + i]).map(id => ({
+    id, scene_id: "scene", timeline_id: "main", story_order: storyOrder++, duration_frames: sheet ? 36 : 72,
+    visual: "一束光穿过水面", subject_usages: [], utterance_refs: [], keyframes: [], reference_requirements: [],
+})));
 const source = {
     version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
-    shots: cases.map(({ id }, i) => ({ id: "S" + i, scene_id: "scene", timeline_id: "main", story_order: i, duration_frames: 72,
-        visual: "一束光穿过水面", subject_usages: [], utterance_refs: [], keyframes: [], reference_requirements: [] })),
-    segments: cases.map(({ id }, i) => ({ id, shot_ids: ["S" + i], mode: "Ref2VA", title: "入水" + i })),
+    shots: shotsByCase.flat(),
+    segments: cases.map(({ id }, i) => ({ id, shot_ids: shotsByCase[i].map(shot => shot.id), mode: "Ref2VA", title: "入水" + i })),
     scene_registry: [{ id: "scene", name: river }],
     script_scenes: [{ id: "scene", scene_id: "scene", scene_name: river, text: "", beat_ids: [] }],
     subject_registry: [], character_registry: [], asset_plan: [], asset_cards: [], utterances: [],
@@ -108,7 +114,8 @@ try {
     app.use(express.json());
     registerDramaProductionRoutes(app, service);
     const slots = ["picture1", "picture2", "picture3", "picture4", "picture5"];
-    app.get("/v1/models/test", (_, res) => res.json({
+    let modelOffline = false;
+    app.get("/v1/models/test", (_, res) => modelOffline ? res.status(503).json({ error: "offline" }) : res.json({
         id: "test", fields: [
             { id: "prompt", type: "text", isPrompt: true },
             { id: "video_w", type: "number", min: 0, max: 2048, step: 32, default: 480 },
@@ -157,7 +164,8 @@ try {
     await server.listen();
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
-    const page = await browser.newPage({ viewport: { width: 1500, height: 950 }, serviceWorkers: "block" });
+    const context = await browser.newContext({ viewport: { width: 1500, height: 950 }, serviceWorkers: "block" });
+    const page = await context.newPage();
     const errors = [], copies = [];
     let resolutionWrites = 0;
     await page.addInitScript(() => {
@@ -201,8 +209,32 @@ try {
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     const card = page.locator("[data-studio-segment-refs]").first();
     await card.waitFor();
+    assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3/4", "图 5"]);
+    const alternateAngleCard = page.locator("[data-studio-segment-refs]").nth(1);
+    await alternateAngleCard.waitFor();
+    assert.deepEqual(await alternateAngleCard.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
+    const submissionCount = card.locator("[data-studio-submitted-count]");
+    assert.equal(await submissionCount.innerText(), "实际提交 4 张");
+    await submissionCount.hover();
+    await page.getByRole("tooltip").filter({ hasText: "同一张图用作尾帧等不同用途时仍单独提交" }).waitFor();
+    // Production still returns the old digest alias. The newer canvas keeps the same
+    // five IDs, archives and order, but one scene is now a last-frame input.
+    const detailPath = url => url.pathname === "/drama/episodes/ep";
+    const newerCanvas = async route => {
+        const canvas = db.getCanvasProject("canvas");
+        canvas.revision += 1;
+        const clip = canvas.nodes.find(n => n.id === h3.id).metadata.segments[0];
+        clip.referenceBindings.find(b => b.id === duplicate.id).usage = "last_frame";
+        return route.fulfill({ json: { ok: true, canvas } });
+    };
+    await page.route(detailPath, newerCanvas);
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await card.waitFor();
     assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
-    assert.equal(await card.locator("[data-studio-submitted-count]").innerText(), "提交时合并为 4 张图");
+    assert.equal(await card.locator("[data-studio-submitted-count]").count(), 0);
+    await page.unroute(detailPath, newerCanvas);
+
     // The Clip can store just two plain bindings while both outfits live only in character groups.
     // Deliberately reverse the stored array, keep an archived take and a stale scene plan.
     const firstId = h3.metadata.segments[0].id;
@@ -218,7 +250,6 @@ try {
         Object.assign(first, fixture, { results: [{ storageKey: "video:archived", referenceBindings: [duplicate] }] });
         await route.fulfill({ json: { ok: true, canvas, project: canvas } });
     };
-    const detailPath = url => url.pathname === "/drama/episodes/ep";
     await page.route(detailPath, currentClip);
     await page.reload();
     await page.getByRole("button", { name: "分镜", exact: true }).click();
@@ -229,7 +260,8 @@ try {
     assert.deepEqual(await mediaKeys(thumbs), expected);
     assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4"]);
     await page.locator("[data-studio-open-segment-title]").first().click();
-    await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+    await page.locator('[data-studio-editor-tab="references"]').click();
+    await page.locator('[data-studio-segment-reference-policy][open]').waitFor();
     await page.locator("[data-studio-ref-badge]").nth(3).waitFor();
     assert.deepEqual((await page.locator("[data-studio-ref-badge]").allTextContents()).sort(), ["参考图 1", "参考图 2", "参考图 3", "参考图 4"]);
     assert.deepEqual(await page.locator("[data-studio-ref-chip]").evaluateAll(tags => tags.map(t => t.dataset.studioRefChip)), ["1", "2", "3", "4"]);
@@ -240,7 +272,7 @@ try {
     assert.ok(await page.locator('[data-studio-ref-toggle="scene-a"]').isEnabled());
     await page.unroute(detailPath, currentClip);
     const checkH3 = async (clip, keys) => {
-        const h3Page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
+        const h3Page = await page.context().newPage();
         await h3Page.addInitScript(clip => { window.fixtureClip = clip; }, clip);
         await h3Page.route("**/*", async route => {
             const url = new URL(route.request().url());
@@ -266,7 +298,8 @@ try {
     await page.reload();
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     await page.locator("[data-studio-open-segment-title]").first().click();
-    await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+    await page.locator('[data-studio-editor-tab="references"]').click();
+    await page.locator('[data-studio-segment-reference-policy][open]').waitFor();
     await characterGroup.locator("[data-studio-ref-h3]").first().waitFor();
     assert.ok(await characterGroup.locator('[data-studio-ref-toggle="plain-a"]').isEnabled());
     assert.ok(await characterGroup.locator('[data-studio-ref-card="plain-a"] [data-studio-ref-move-down]').isEnabled());
@@ -319,13 +352,32 @@ try {
     const resolution = page.getByRole("combobox", { name: "本段分辨率" });
     await resolution.waitFor({ timeout: 10000 });
     await resolution.locator("option", { hasText: "1080p · 1088 × 1920" }).waitFor({ state: "attached" });
+    // Simulate the original failing endpoint: capability disappears between opening
+    // the settings and POST. A tier must persist without guessing pixel dimensions.
+    modelOffline = true;
+    const offlineWrite = page.waitForResponse(response => response.url().includes(resolutionPath) && response.request().method() === "POST");
+    await resolution.selectOption("900p");
+    assert.equal((await offlineWrite).status(), 200);
+    await resolution.locator("option", { hasText: "900p · 待核对" }).waitFor({ state: "attached" });
+    assert.equal(await resolution.inputValue(), "900p");
+    const offlineSize = await resolutionRead();
+    assert.equal(offlineSize.tier, "900p");
+    assert.equal(offlineSize.effective, null);
+    assert.equal(submitted.length, 0);
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.locator("[data-studio-open-segment-title]").first().click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "900p");
+    modelOffline = false;
+    await page.getByRole("button", { name: "重新核对" }).click();
+    await resolution.locator("option", { hasText: "900p · 896 × 1600" }).waitFor({ state: "attached" });
     const oldSize = await resolutionRead();
-    assert.deepEqual(oldSize.effective, { width: 480, height: 864 });
+    assert.deepEqual(oldSize.effective, { width: 896, height: 1600 });
     const updated = page.waitForResponse(response => response.url().includes(resolutionPath) && response.request().method() === "POST");
     await resolution.selectOption("1080p");
     assert.equal((await updated).status(), 200);
     await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "1080p");
-    assert.equal(resolutionWrites, 1);
+    assert.equal(resolutionWrites, 2);
     assert.equal(submitted.length, 0, "changing settings never starts a model job");
     const newSize = await resolutionRead();
     assert.deepEqual(newSize.effective, { width: 1088, height: 1920 });
@@ -337,11 +389,10 @@ try {
     assert.deepEqual((await resolutionRead(cases[1].id)).effective, { width: 480, height: 864 });
     const stale = await resolutionWrite(oldSize.revision, "720p");
     assert.equal(stale.status, 409);
-    await page.reload();
-    await page.getByRole("button", { name: "分镜", exact: true }).click();
-    await page.locator("[data-studio-open-segment-title]").first().click();
     await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "1080p");
     console.log("Studio 1080p selection saves to the real H3 width/height fields and survives a reload; neighboring Clip stays at 480.");
+    await page.locator('[data-studio-editor-tab="prompt"]').click();
+    await page.locator('summary').filter({hasText:"高级参数与生成依据"}).click();
     const assets = page.locator("[data-studio-segment-assets]");
     await assets.waitFor();
     for (const [i, { collapsed, sheet }] of cases.entries()) {
@@ -454,7 +505,8 @@ try {
         await page.getByRole("button", { name: "分镜", exact: true }).click();
         await thumbs.nth(3).waitFor();
         await page.locator("[data-studio-open-segment-title]").first().click();
-        await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+        await page.locator('[data-studio-editor-tab="references"]').click();
+        await page.locator('[data-studio-segment-reference-policy][open]').waitFor();
         await page.locator("[data-studio-ref-badge]").nth(3).waitFor();
     };
     const checkEdit = async (selector, enabled) => {

@@ -370,5 +370,17 @@ test("segmentQueue：成功真行 + 同段后来无关失败日志 → 行 error
         assert.equal((video.inputs as any[]).length, 1);
         assert.equal((video.inputs as any[])[0].storageKey, "image:ref1");
         assert.equal((video.outputs as any[])[0].storageKey, "video:v1");
+        // A real new attempt with no admission receipt must not borrow the
+        // previous selected video's log or the unrelated later failed log.
+        const raw = new DatabaseSync(file);
+        raw.prepare("UPDATE drama_pipeline_jobs SET status='failed',task_id=NULL,error='preflight rejected' WHERE id=?")
+            .run("d1:ep1:segment_video:0");
+        raw.close();
+        const rejected = (await (pipeline as any).computeSegmentQueue("d1")).find(row => row.kind === "video")!;
+        assert.equal(rejected.error, "preflight rejected");
+        assert.equal(rejected.generationLogId, null);
+        assert.equal(rejected.runtimeTaskId, null);
+        assert.equal(rejected.prompt, null);
+
     } finally { pipeline.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

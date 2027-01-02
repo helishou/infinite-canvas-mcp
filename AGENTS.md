@@ -22,6 +22,10 @@
 
 `canvas-agent/agent-instructions.md` 是产品内 Canvas Agent 的运行时提示词，不是本仓库开发约定。工程规则维护不得顺带改变它或覆盖用户运行工作空间的指令。
 
+剧本转分镜、镜头设计、表演、特效、连续性和 H3 提示词创作默认使用 [director-assistant](.agents/skills/director-assistant/SKILL.md)，沿用用户已确认的视觉方向和定妆图。除非用户指定或当前任务确实需要，不叠加其他导演技能。纯改绑、核验和工程维护不加载创作技能。
+
+普通成片制作和资产改绑任务优先进入 [Agent 正式工程操作索引](docs/agent-operations/index.md)，使用已有 CLI/批量事务；不重复研究源码或依赖临时脚本。
+
 ## 工程职责
 
 - `backend` 是业务数据与任务的权威：SQLite、媒体归档、ops 事务、任务执行、共享 HTTP MCP。
