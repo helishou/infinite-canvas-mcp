@@ -1,5 +1,6 @@
+import {resolveDirectingRules} from "./directing-rules.js";
 import {canonicalProduction} from "./production-canonical.js";
-import {folderSavedVideoModel,folderSavedVideoSize,type FolderProject} from "./folder-project.js";
+import {folderAssetRelativePath,folderSavedVideoModel,folderSavedVideoSize,type FolderProject} from "./folder-project.js";
 import {resolveFolderReferences,compileFolderPrompt,type FolderClipReferences} from "./folder-references.js";
 
 /** Cooperative formal file-edit boundary. Locks do not prevent a direct OS
@@ -32,4 +33,41 @@ export function assertFolderInputLocks(before:FolderProject,after:FolderProject)
         if(next?.clip.inputLocked!==true||prior.signature!==next.signature)blocked.push(episodeId+"/"+clipId);
     }
     if(blocked.length)throw Error("段输入已锁定，请先解锁再修改："+blocked.join(", "));
+}
+
+/** Read-only episode archives preserve all formal source/selection bytes and
+ * effective shared inputs. Global edits may proceed only when they do not
+ * change an archived episode; unarchive is a separate atomic action. */
+export function assertFolderEpisodeArchives(before:FolderProject,after:FolderProject){
+    for(const [id,ep] of Object.entries(before.episodes)){
+        if(after.episodes[id]&&ep.archiveOperationId!==after.episodes[id].archiveOperationId)throw Error("请单独使用分集归档或恢复操作："+id);
+    }
+    const ids=Object.keys(before.episodes).filter(id=>before.episodes[id].archivedAt||after.episodes[id]?.archivedAt);
+    if(!ids.length){
+        if(Object.values(after.episodes).some(ep=>ep.archivedAt&&!before.episodes[ep.id]))throw Error("Use the explicit episode archive action");
+        return;
+    }
+    const refsBefore=resolveFolderReferences(before),refsAfter=resolveFolderReferences(after);
+    const basis=(p:FolderProject,id:string,refs:FolderClipReferences[])=>{
+        const ep=p.episodes[id];
+        if(!ep)return undefined;
+        const ownFiles=Object.entries(p.inputHashes).filter(([file])=>file.startsWith("episodes/"+id+"/")).sort(([a],[b])=>a.localeCompare(b));
+        // Legacy positional chapters lack reliable ownership. Preserve the
+        // candidate original files until an explicit mapping is established.
+        const chapters=ep.sourceText!==undefined?[]:ep.sourceChapterFiles?.map(c=>c.file)??Object.keys(p.inputHashes).filter(f=>/^story\/chapters\/[^/]+\.md$/.test(f));
+        const rows=refs.filter(r=>r.episodeId===id),looks=rows.flatMap(r=>r.uses.map(u=>{
+            const asset=p.assets[u.assetId];
+            const look=asset?.looks[u.lookId];
+            return [u.assetId,u.lookId,asset?.name,asset?.kind,look,asset&&look?[look.portrait,look.fullbody,look.main].filter(Boolean).map(file=>p.inputHashes[folderAssetRelativePath(asset)+"/"+file]):[]];
+        }));
+        return canonicalProduction({ep,ownFiles,chapters:chapters.map(f=>[f,p.inputHashes[f]]),references:rows.map(({uses,...r})=>({...r,uses:uses.map(({authority,...u})=>u)})),looks,
+            selectionMedia:Object.values(ep.selections).map(x=>[x.file,p.inputHashes[x.file]]),
+            rules:resolveDirectingRules(p.project.directingRules,ep.directingRules).rules,
+            settings:ep.scenes.flatMap(s=>ep.sceneRecords[s].clips.map(c=>[c.id,folderSavedVideoModel(p,id,c.id),folderSavedVideoSize(p,id,c.id)]))});
+    };
+    for(const id of ids){
+        if(before.episodes[id]?.archivedAt!==after.episodes[id]?.archivedAt)throw Error("请单独使用分集归档或恢复操作："+id);
+        if(basis(before,id,refsBefore)!==basis(after,id,refsAfter))throw Error("分集已归档，只读；请先取消归档："+id);
+    }
+    if(Object.values(after.episodes).some(ep=>ep.archivedAt&&!before.episodes[ep.id]))throw Error("Use the explicit episode archive action");
 }

@@ -68,7 +68,7 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
         (draft.file === `episodes/${episodeId}/prompts/${node.clip.id}.md` || draft.file === `episodes/${episodeId}/scenes/${node.sceneId}.json`)) : undefined;
     const active = selected ? byId.get(selected) ?? recoveredNode : recoveredNode;
     const theme = canvasThemes[useThemeStore(state => state.theme)];
-    const ep = snapshot?.episodes[episodeId];
+    const ep = snapshot?.episodes[episodeId], readOnly=Boolean(ep?.archivedAt);
     const select = (id: string | null) => {
         if (!restored || draft || layoutDraft || busyRef.current) return;
         setSelected(id);
@@ -131,6 +131,7 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
         const node = byId.get(nodeId);
         if (!node) return;
         setSelected(node.id);
+        if(readOnly)return;
         drag.current = { id: node.id, start: { x: event.clientX, y: event.clientY }, origin: node.position, current: node.position, moved: false, touch: false, base: snapshot };
     };
     useEffect(() => {
@@ -175,12 +176,13 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
         const node = byId.get(nodeId);
         if (!node) return false;
         setSelected(node.id);
+        if(readOnly)return false;
         drag.current = { id: node.id, start: { x: _event.clientX, y: _event.clientY }, origin: node.position, current: node.position, moved: false, touch: true, base: snapshot };
         return true;
     };
     const cancelTouchNodeDrag = () => { drag.current = null; setPositions({}); };
     const changeReference = (assetNodeId: string, targetNodeId: string) => {
-        if (!snapshot || !restored || draft || layoutDraft || busyRef.current) return;
+        if (readOnly || !snapshot || !restored || draft || layoutDraft || busyRef.current) return;
         const from = byId.get(assetNodeId), to = byId.get(targetNodeId);
         const request = from && to && folderCanvasSceneRequest(episodeId, from, to);
         if (!request) { setSaveError(label("canvasSceneOnly")); return; }
@@ -203,7 +205,7 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
     });
     const editSource = (file: string, text: string) => {
         const row = snapshot?.files.find(f => f.file === file);
-        if (!restored || !row || (draft && draft.file !== file)) return;
+        if (readOnly || !restored || !row || (draft && draft.file !== file)) return;
         if (text === row.text) { setDraft(null); return; }
         setDraft({ file, baseline: draft?.baseline ?? row.text, baselineHash: draft?.baselineHash ?? row.sha256, text });
     };
@@ -243,7 +245,7 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
             <Button icon={<Scan className="size-4" />} aria-label={t("canvas.navigation.fitAll")} title={t("canvas.navigation.fitAll")} onClick={fitAll} />
             <Button disabled={busy || !!draft || !!layoutDraft} onClick={() => setReviewOpen(true)}>{t("studioLayout.finalPreviewCurrentSegments")}</Button>
             <FolderDeliveryPanel snapshot={snapshot} episodeId={episodeId} enabled={restored && !busy && !draft && !layoutDraft} />
-            <span className="text-xs text-muted-foreground">{label("canvasHint")}</span>
+            <span className="text-xs text-muted-foreground">{readOnly?t("drama.production.archivedNotice"):label("canvasHint")}</span>
         </div>
         {!restored && !saveError && <div className="px-3 py-1 text-xs text-muted-foreground">{label("canvasLoading")}</div>}
         {saveError && <Alert type="error" showIcon title={saveError} closable onClose={() => setSaveError("")} />}
@@ -291,19 +293,19 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
                 <div className="flex items-center justify-between"><strong>{active.title}</strong><Button size="small" disabled={!!draft || !!layoutDraft || busy} onClick={() => select(null)}>×</Button></div>
                 {active.kind === "asset" ? <div className="space-y-2">
                     <img className="max-h-64 w-full object-contain" src={folderMedia(snapshot, active.file)} alt={active.title} />
-                    {active.assetKind === "scene" && <Select className="w-full" placeholder={label("canvasReplaceTarget")} disabled={busy}
+                    {active.assetKind === "scene" && <Select className="w-full" placeholder={label("canvasReplaceTarget")} disabled={readOnly||busy}
                         options={nodes.filter(n => n.kind === "clip").map(n => ({ value: n.id, label: n.title }))}
                         onChange={id => changeReference(active.id, id)} />}
                 </div> : <div className="space-y-3">
                     {snapshot.references.find(r => r.episodeId === episodeId && r.clipId === active.clip.id)?.issues?.map((issue, i) => <Alert key={i} type="warning" title={issue.message} />)}
                     <h3>{label("canvasPrompt")}</h3>
-                    <Input.TextArea aria-label={label("canvasPrompt")} rows={7} value={draft?.file === promptPath ? draft.text : promptFile?.text ?? ""} disabled={!restored || busy || !promptFile || !!layoutDraft || !!draft && draft.file !== promptPath} onChange={e => editSource(promptPath, e.target.value)} />
+                    <Input.TextArea aria-label={label("canvasPrompt")} rows={7} value={draft?.file === promptPath ? draft.text : promptFile?.text ?? ""} disabled={readOnly||!restored || busy || !promptFile || !!layoutDraft || !!draft && draft.file !== promptPath} onChange={e => editSource(promptPath, e.target.value)} />
                     <details><summary>{label("shot")} · {shots.length}</summary>
                         {shots.map(shot => <div key={shot.id} className="space-y-1 border-b py-2"><strong>{shot.id} · {shot.duration}s</strong>
                             {folderShotFields.map(field => {
                                 const value = folderShotField(shot, field);
                                 return <label key={field} className="block text-xs">{label(field)}
-                                    <Input.TextArea rows={2} value={value.value} disabled={!restored || !sceneText || !value.editable || busy || !!layoutDraft || !!draft && draft.file !== scenePath}
+                                    <Input.TextArea rows={2} value={value.value} disabled={readOnly||!restored || !sceneText || !value.editable || busy || !!layoutDraft || !!draft && draft.file !== scenePath}
                                         onChange={e => { const text = patchFolderShotField(sceneText!, shot.id, field, e.target.value); if (text !== null) editSource(scenePath, text); }} />
                                 </label>;
                             })}

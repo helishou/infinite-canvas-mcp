@@ -105,6 +105,7 @@ function planRestore(root:string,snapshotId:string,episodeId:string):MissingFold
     const base="episodes/"+episodeId,episodeFile=base+"/episode.json";
     const episode=folderEpisodeSchema.parse(JSON.parse(getCurrent(episodeFile).toString("utf8"))),historicEpisode=folderEpisodeSchema.parse(JSON.parse(getHistorical(episodeFile).toString("utf8")));
     if(episode.id!==episodeId||historicEpisode.id!==episodeId)throw Error("Recovery episode identity mismatch");
+    if(episode.archivedAt)throw Error("分集已归档，只读；请先取消归档："+episodeId);
     const promptDir=checkedDir(root,["episodes",episodeId,"prompts"]);
     const currentMediaHashes=new Map<string,string>();
     const missing:MissingFolderRestorePlan["missing"]=[],preserved:MissingFolderRestorePlan["preserved"]=[],clipIds=new Set<string>();

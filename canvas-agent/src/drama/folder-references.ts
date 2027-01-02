@@ -239,6 +239,7 @@ export function previewFolderLook(project:FolderProject,input:FolderLookRequest)
     if(!own(asset.looks,input.lookId))throw new Error("Unknown look: "+input.lookId);
     const episode=input.episodeId===undefined?undefined:own(project.episodes,input.episodeId);
     if(input.episodeId!==undefined&&!episode)throw new Error("Unknown episode: "+input.episodeId);
+    if(episode?.archivedAt)throw Error("分集已归档，只读；请先取消归档："+episode.id);
     if(episode&&asset.kind!=="character")throw new Error("Episode cast overrides apply only to characters");
     const previousLookId=own(episode?.defaults?.cast,asset.id)?.lookId??asset.defaultLook;
     const sourceFile=episode?"episodes/"+episode.id+"/episode.json":folderAssetRelativePath(asset)+"/asset.json";
@@ -289,6 +290,8 @@ export function previewFolderLook(project:FolderProject,input:FolderLookRequest)
             const locked=visible.length>0&&visible.every(use=>episode?["shot","clip","scene"].includes(use.authority):use.authority!=="asset");
             unchanged.push({...key,reason:!uses.length?"unrelated":!visible.length?"offscreen":locked?"overridden":"unchanged"});
         }
+        if(signature(old.references)!==signature(next.references)&&project.episodes[old.episodeId].archivedAt)
+            blockers.push({...key,issues:[{code:"EPISODE_ARCHIVED",assetId:asset.id,shotId:"",message:"分集已归档，参考图保持不变："+old.episodeId}]});
         if(signature(old.references)!==signature(next.references)&&project.episodes[old.episodeId].sceneRecords[old.sceneId].clips.find(c=>c.id===old.clipId)?.inputLocked===true)
             blockers.push({...key,issues:[{code:"INPUT_LOCKED",assetId:asset.id,shotId:"",message:"段输入已锁定，请先解锁："+old.clipId}]});
         const newLookUses=next.uses.some(use=>use.assetId===asset.id&&use.presentation==="visible"&&use.lookId===input.lookId &&
@@ -313,6 +316,7 @@ export type FolderSceneRequest = {episodeId:string;sceneId:string;assetId:string
 export function previewFolderScene(project:FolderProject,request:FolderSceneRequest){
     const episode=own(project.episodes,request.episodeId),existing=own(episode?.sceneRecords,request.sceneId);
     if(!episode||!existing)throw Error("Unknown episode or narrative scene");
+    if(episode.archivedAt)throw Error("分集已归档，只读；请先取消归档："+episode.id);
     const asset=own(project.assets,request.assetId);
     if(!asset||asset.kind!=="scene")throw Error("Expected an exact scene asset");
     if(request.lookId!==undefined&&!own(asset.looks,request.lookId))throw Error("Unknown scene look");

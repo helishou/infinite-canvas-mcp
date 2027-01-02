@@ -144,3 +144,11 @@ test("folder segment archive affects the original list only, retaining the actua
     assert.equal(folderStudioEpisodes(next)[0].videoReady,1);
     assert.equal(folderStudioProduction(next,"ep1").draft.clipGroups?.length,1);
 });
+
+test("formal episode archive maps to completed read-only Studio while retaining the real selection count",()=>{
+    const next=structuredClone(snapshot);next.episodes.ep1.archivedAt="2027-01-02T00:00:00Z";
+    const ep=folderStudioEpisodes(next)[0];
+    assert.equal(ep.archived,true);assert.equal(ep.status,"已完成");assert.equal(ep.progress,4);
+    assert.equal(ep.videoReady,1);assert.equal(folderStudioProduction(next,"ep1").archivedAt,next.episodes.ep1.archivedAt);
+    assert.equal(folderStudioClipMedia(next,"ep1")[0].storageKey,"video:media/videos/a.mp4");
+});

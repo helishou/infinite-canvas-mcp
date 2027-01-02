@@ -183,6 +183,16 @@ try{
  await page.getByRole("button",{name:"解锁第 1 段输入",exact:true}).click();
  await page.getByRole("button",{name:"锁定第 1 段输入",exact:true}).waitFor();
  assert.equal(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/scenes/sc.json"),"utf8")).clips[0].inputLocked,false);
+ await page.getByRole("button",{name:"第 1 集更多操作"}).click();
+ await page.getByText("归档本集（视为已完成）",{exact:true}).click();
+ await page.locator("[data-studio-segment-generate]").first().waitFor();
+ await page.waitForFunction(()=>Array.from(document.querySelectorAll<HTMLButtonElement>("[data-studio-segment-generate]")).every(b=>b.disabled));
+ assert.ok(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/episode.json"),"utf8")).archivedAt);
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),initialSelection);
+ await page.getByRole("button",{name:"第 1 集更多操作"}).click();
+ await page.getByText("取消归档（恢复制作）",{exact:true}).click();
+ await page.waitForFunction(()=>Array.from(document.querySelectorAll<HTMLButtonElement>("[data-studio-segment-generate]")).some(b=>!b.disabled));
+ assert.equal(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/episode.json"),"utf8")).archivedAt,undefined);
  await page.locator("[data-studio-seg-checkbox]").first().check();
  await page.locator("[data-studio-segment-select-all]").click();
  assert.equal(await page.locator("[data-studio-seg-checkbox]:checked").count(),2);

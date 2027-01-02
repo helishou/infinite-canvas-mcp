@@ -94,6 +94,7 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
         let targetCreative:string|undefined;
         const selectionVersion=folderSelectionVersion(project,locator.episodeId,locator.clipId);
         try{
+        if(ep.archivedAt)throw Error("分集已归档，只读；请先取消归档："+ep.id);
         if(incoming?.status==="conflict"||rawIncoming.length>1||rawIncoming.some(b=>b.from!==incoming?.from)||report.orphaned.some(d=>d.targetId===locator.clipId))throw Error("Conflicting or non-adjacent continuity boundary: "+key(locator));
         if(rawIncoming.some(b=>b.motionContext||b.videoContinuation))throw Error("Unsupported motion/video continuation: "+key(locator));
         targetCreative=creativeHash(locator);

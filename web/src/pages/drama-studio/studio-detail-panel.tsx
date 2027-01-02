@@ -1726,6 +1726,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
 
     /** 按章编辑：列本集覆盖章节，真值来自 GET /drama/episodes/:id/chapters（非剧目全文派生）。 */
     const openChapterEdit = async () => {
+        if(ep.archived)return;
         if (studioSource.kind === "folder") {
             const folder=studioSource.folder.snapshot,current=folder?.episodes[ep.id];
             if(!folder||!current)return;
@@ -1869,6 +1870,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
 
     /** 镜头级操作：insert_shot / delete_shot 经真实 production op 写回，成功后触发上层刷新。 */
     const submitShotOp = async (ops: ProductionOperation[], ok: string, keepOpen = false) => {
+        if(ep.archived)return;
         if (!ep?.id) return;
         setSavingShot(true);
         try {
@@ -1913,6 +1915,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
     };
 
     const confirmRescript = () => {
+        if(ep.archived)return;
         if (scriptReview || rescripting) return;
         if(studioSource.kind==="folder"){onRescript();return;}
         return modal.confirm({
@@ -1944,7 +1947,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                                     <ScanSearch className={cn("size-3")} /> 改编过程
                                 </button>
                             ) : null}
-                            <button type="button" onClick={confirmRescript} disabled={rescripting || Boolean(scriptReview)} className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground disabled:opacity-50">
+                            <button type="button" onClick={confirmRescript} disabled={ep.archived || rescripting || Boolean(scriptReview)} className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground disabled:opacity-50">
                                 {rescripting ? <LoaderCircle className="size-3 animate-spin" /> : <Wand2 className="size-3" />} {studioSource.kind==="folder"?"交给当前 Agent 改编":rescripting ? "改编中…" : "重新改编"}
                             </button>
                             <button type="button" aria-pressed={sourceOpen} aria-label={sourceOpen ? "收起原文" : "对照原文"}
@@ -1984,7 +1987,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                 </section>
 
                 {/* 对白逐字核查（影策 script-view.tsx:271-308）：原文引号台词逐句核对镜头台词 */}
-                <DialogueCheckNotice sourceLines={dialogueSourceLines} shotLines={dialogueShotLines} busy={Boolean(rescripting || scriptReview)} onRescript={confirmRescript} />
+                <DialogueCheckNotice sourceLines={dialogueSourceLines} shotLines={dialogueShotLines} busy={Boolean(ep.archived || rescripting || scriptReview)} onRescript={confirmRescript} />
 
                 {/* 按场次组织的镜头列表（对齐影策 ScriptView）：点镜头联动右侧原文定位 */}
                 {sp.scenes.length ? (
@@ -2004,7 +2007,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                                                     key={shot.id}
                                                     shot={shot}
                                                     fps={fps}
-                                                    busy={savingShot}
+                                                    busy={Boolean(ep.archived||savingShot)}
                                                     isFirst={sp.scenes[0]?.shots[0]?.id === shot.id}
                                                     onPatch={(patch) => void patchShot(shot.id, patch)}
                                                     onDialogueSave={(changes) => void submitShotOp(
@@ -2021,8 +2024,8 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                                                     )}
                                                     onDone={() => setSelectedShot(null)}
                                                 />
-                                                <StudioSceneReference ep={ep} dramaId={dramaId} shotId={shot.id} disabled={savingShot} onChanged={onChanged} />
-                                                <StudioShotReferences ep={ep} dramaId={dramaId} shotId={shot.id} disabled={savingShot} />
+                                                <StudioSceneReference ep={ep} dramaId={dramaId} shotId={shot.id} disabled={Boolean(ep.archived||savingShot)} onChanged={onChanged} />
+                                                <StudioShotReferences ep={ep} dramaId={dramaId} shotId={shot.id} disabled={Boolean(ep.archived||savingShot)} />
                                                 {/* 对齐影策 ScriptView：选中镜头展开后的 4 个操作中的 3 个（前插/后插/删除），写回真实 production op。 */}
                                                 <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2" data-studio-shot-actions>
                                                     <button type="button" disabled={savingShot} onClick={() => insertShot(shot.id, "before")}
@@ -2092,7 +2095,7 @@ function ScriptPanel({ ep, production, dramaId, episodeError, onRescript, onChan
                         </select>
                     ) : null}
                     <div className="ml-auto flex shrink-0 items-center gap-2">
-                        <button type="button" onClick={() => void openChapterEdit()} className="text-[11px] font-medium text-muted-foreground transition hover:text-foreground max-lg:min-h-10 max-lg:text-xs" data-studio-chapter-edit-open>按章编辑</button>
+                        <button type="button" disabled={ep.archived} onClick={() => void openChapterEdit()} className="text-[11px] font-medium text-muted-foreground transition hover:text-foreground max-lg:min-h-10 max-lg:text-xs" data-studio-chapter-edit-open>按章编辑</button>
                     </div>
                 </div>
                 {sourceChapters.length > 1 ? (
@@ -3177,7 +3180,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         }
     };
     const handleChangeVideoModel = async (segmentId: string, model: string | null) => {
-        if (!onSetSegmentVideoModels || changingModel || batchModelBusy) return;
+        if (ep.archived || !onSetSegmentVideoModels || changingModel || batchModelBusy) return;
         invalidateBatchApproval();
         setChangingModel(segmentId);
         try {
@@ -3193,10 +3196,10 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         const status = String(c.videoStatus || "").toLowerCase();
         return BUSY_VIDEO_STATUSES.has(status);
     };
-    const toGenerate = cards.filter((c) => selected.has(c.id) && Boolean(c.prompt) && !isVideoBusyCard(c));
+    const toGenerate = cards.filter((c) => !ep.archived && selected.has(c.id) && Boolean(c.prompt) && !isVideoBusyCard(c));
     // 影策 storyboard.tsx:60-62,260,401：批量重写只提交 writable 段（排除排队/撰写中），按钮计数同源。
     // 锁定段的创作输入受保护，批量重写不纳入（用户可在段卡/弹窗显式解锁后再改）。
-    const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy && !c.inputLocked);
+    const toWrite = cards.filter((c) => !ep.archived && selected.has(c.id) && !c.promptBusy && !c.inputLocked);
     const batchSkipped = selected.size - toGenerate.length;
     // 选中段的锁/归档聚合态：全部处于同一态时，主按钮才显示反向动作（混合态按「执行正向动作」处理，幂等）。
     const selectedCards = useMemo(() => cards.filter(c => selected.has(c.id)), [cards, selected]);
@@ -3212,6 +3215,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         action: "lock" | "unlock" | "archive" | "unarchive",
         explicitIds?: string[],
     ) => {
+        if(ep.archived)return;
         const ids = explicitIds && explicitIds.length ? explicitIds : [...selected];
         if (!ids.length) { message.info("请先选择段落"); return; }
         if(speechProject.kind==="folder"){
@@ -3316,7 +3320,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     const prerunBannerView = prerunReport ? prerunBanner(prerunReport.failed, prerunReport.warnings, prerunReport.total) : null;
     // 选择模型只保存配置。生成按钮消费保存值，不再把此前工具栏的选择重新写回。
     const applyBatchVideoModel = async (model: string | null) => {
-        if (!onSetSegmentVideoModels || batchModelBusy || changingModel || !selected.size) return;
+        if (ep.archived || !onSetSegmentVideoModels || batchModelBusy || changingModel || !selected.size) return;
         invalidateBatchApproval();
         setBatchModelBusy(true);
         try {
@@ -3345,7 +3349,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         }
     };
     const handleBatchGenerate = async (approval?: BatchApproval, force = approval?.force === true) => {
-        if (batchAbortRef.current || batchGenerating || batchModelBusy || changingModel) return;
+        if (ep.archived || batchAbortRef.current || batchGenerating || batchModelBusy || changingModel) return;
         if (!toGenerate.length) return void message.warning("选中的段尚无提示词或正在生成，请重新选择");
         if (!ep.canvasId) return void message.warning("本集画布尚未就绪，请先在画布中打开本集");
         if (batchScopeRef.current !== batchScope || batchSettingsRevisionRef.current !== batchSettingsRevision
@@ -3614,6 +3618,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         }
     };
     const handleSetCurrentVersion = async (version: StudioSegmentVersion) => {
+        if(ep.archived)return;
         if (!editingSegmentId || !onSetSegmentCurrentVideo) return void message.warning("版本写回入口尚未就绪");
         if (promptDirty || savingPrompt || settingVersionId) return void message.warning("请先保存当前提示词，再切换版本");
         setSettingVersionId(version.id);
@@ -4305,6 +4310,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
 
     /** 镜头级操作：insert_shot / delete_shot / patch_director_source 都是剧本页在用的真实 production op。 */
     const submitShotOp = async (ops: ProductionOperation[], ok: string) => {
+        if(ep.archived)return;
         if (!ep?.id) return;
         setSavingShot(true);
         try {
@@ -4375,6 +4381,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         } finally { markWriting(segmentId, null); }
     };
     const handleWritePrompt = async (segmentId: string) => {
+        if(ep.archived)return;
         if (editingSegmentId === segmentId && promptDirty) return void message.warning("请先保存或放弃未保存的正文。");
         if(onFolderAuthorPrompt){
             if(cards.find(c=>c.id===segmentId)?.inputLocked){message.warning("本段输入已锁定，请先解锁再准备创作任务");return;}
@@ -4436,7 +4443,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     };
     const saveCurrentPrompt = async (): Promise<boolean> => {
         const card = cards[editIdx ?? -1];
-        if (!card || promptConflict || !draftReady) return false;
+        if (!card || promptConflict || !draftReady || (ep.archived&&promptDirty)) return false;
         if (!promptDirty) return true;
         // Drafts may precede reference selection or exceed the current model. H3 preflight checks the actual submission.
         if (!onSaveSegmentPrompt) { message.warning("保存入口尚未就绪"); return false; }
@@ -4463,6 +4470,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     };
     /** Capture unsaved text at the edit entry point rather than on navigation. */
     const changeEditorPrompt = (value: string) => {
+        if(ep.archived)return;
         setEditPrompt(value);
         if (editingSegmentId) {
             const key = draftKey(editingSegmentId);
@@ -4482,13 +4490,13 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     const toolbar = (
             <div className={cn("min-w-0", selected.size ? "shrink-0 border-b border-border px-2 py-1 md:px-4" : "ml-auto min-w-0 max-w-full flex-none")} data-studio-progress>
                 <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5">
-                    {selected.size ? (
+                    {selected.size && !ep.archived ? (
                         <>
                             {/* 影策 .drama-board-toolbar.is-selecting：选中后工具条整体换成批量动作，不再另放底浮条。 */}
                             <span className="text-xs font-medium" data-studio-segment-batch-bar>已选 {selected.size} 段</span>
                             <Dropdown
                                 trigger={["click"]}
-                                disabled={!onSetSegmentVideoModels || batchModelBusy || Boolean(changingModel) || batchGenerating}
+                                disabled={ep.archived || !onSetSegmentVideoModels || batchModelBusy || Boolean(changingModel) || batchGenerating}
                                 menu={{
                                     selectedKeys: batchVideoModel ? [batchVideoModel] : [],
                                     items: [{ key: "", label: followDefaultModel }, ...videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) }))],
@@ -4666,6 +4674,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     );
     return (
         <div className="flex min-h-0 flex-1 flex-col" data-studio-panel="shots">
+            {ep.archived&&<div className="px-3 py-1 text-xs text-muted-foreground">{t("drama.production.archivedNotice")}</div>}
             {selected.size > 0 && toolbar}
             <div className="flex flex-wrap items-center gap-2 px-2 py-1.5 text-xs" data-studio-segment-filter>
                 {(["all", "outdated"] as const).map(filter => <button key={filter} type="button" aria-pressed={!showArchived && effectiveFilter === filter}
@@ -4682,7 +4691,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                 </button>
                 {showArchived && archivedCards.length > 0 ? (
                     <button type="button"
-                        disabled={Boolean(flagBusy)}
+                        disabled={ep.archived||Boolean(flagBusy)}
                         onClick={() => void handleSetSegmentFlags("unarchive", archivedCards.map(card => card.id))}
                         className="inline-flex h-[34px] items-center gap-1.5 rounded-md border border-sky-500/60 bg-sky-500/15 px-3 text-xs font-medium text-sky-700 transition hover:bg-sky-500/25 disabled:cursor-not-allowed disabled:opacity-50 dark:text-sky-300"
                         data-studio-segment-unarchive-all>
@@ -4876,7 +4885,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                             <span className="grid h-[22px] min-w-[22px] shrink-0 place-items-center rounded-[8px] bg-primary/10 px-2 text-[11px] font-semibold tabular-nums text-primary" data-studio-seg-num>{c.index + 1}</span>
                             <button type="button" onClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index); }} style={{ fontSize: 11 }} className="min-w-0 flex-1 cursor-pointer truncate text-left text-[11px] font-semibold leading-[1.6] transition hover:text-primary" title={c.title} data-studio-open-segment-title>{c.title}</button>
                             <Tooltip title={c.inputLocked ? (speechProject.kind==="folder"?"输入已锁定：正式编辑禁止改变本段输入；外部文件修改仍会检测，点击解锁":"输入已锁定：后台同步/批量改写不会改动提示词、参考与参数，也不会自动标脏；点击解锁") : "锁定本段输入，防止后台同步或批量操作改动（不影响视频生成）"}>
-                                <button type="button" aria-pressed={c.inputLocked}
+                                <button type="button" disabled={ep.archived} aria-pressed={c.inputLocked}
                                     aria-label={c.inputLocked ? `解锁第 ${c.index + 1} 段输入` : `锁定第 ${c.index + 1} 段输入`}
                                     onClick={(e) => { e.stopPropagation(); setActive(c.id); void handleSetSegmentFlags(c.inputLocked ? "unlock" : "lock", [c.id]); }}
                                     className={cn("grid size-6 shrink-0 place-items-center rounded transition",
@@ -5118,6 +5127,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                 <button type="button"
                                     aria-label={c.archived ? `取消归档第 ${c.index + 1} 段` : `归档第 ${c.index + 1} 段`}
                                     aria-pressed={c.archived}
+                                    disabled={ep.archived}
                                     onClick={(e) => { e.stopPropagation(); setActive(c.id); void handleSetSegmentFlags(c.archived ? "unarchive" : "archive", [c.id]); }}
                                     className={cn("grid h-[30px] w-[30px] shrink-0 place-items-center rounded-[8px] border transition",
                                         c.archived ? "border-sky-500/50 text-sky-600 hover:bg-sky-500/10 dark:text-sky-400" : "border-border text-muted-foreground/70 hover:border-foreground/25 hover:text-foreground")}
@@ -5129,7 +5139,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                             </Tooltip>
                             <Dropdown
                                 trigger={["click"]}
-                                disabled={!onSetSegmentVideoModels || Boolean(changingModel) || batchModelBusy}
+                                disabled={ep.archived || !onSetSegmentVideoModels || Boolean(changingModel) || batchModelBusy}
                                 menu={{
                                     selectedKeys: [segmentModelOverrides[c.id] || ""],
                                     items: [{ key: "", label: followDefaultModel }, ...videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) }))],
@@ -5158,7 +5168,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
 
                                 onOpenCanvas(c.id);
                             }}
-                                disabled={submittingSegment || (videoBusy && Boolean(cancellingSegment)) || (!c.prompt && !videoBusy && !postprocessFailed)}
+                                disabled={ep.archived || submittingSegment || (videoBusy && Boolean(cancellingSegment)) || (!c.prompt && !videoBusy && !postprocessFailed)}
                                 title={submittingSegment ? "正在提交生成请求…" : videoBusy ? "核对后停止；属于一批时会先确认是否停止整批" : postprocessFailed ? "打开本段视频后处理，不重新调用视频模型" : paused ? "整剧已暂停：只生成该段" : !c.prompt ? "先撰写或确认本段视频提示词" : videoFailed ? "用当前保存的输入，只重试本段" : c.hasVideo ? "重新调用视频模型生成本段，会产生新的费用" : onGenerateSegment ? "提交本段视频生成" : "在画布中打开本段并按段生成视频（画布已定位到该段）"}
                                 style={{ fontSize: 12, color: c.prompt && !c.hasVideo && !videoBusy && !submittingSegment ? "var(--background)" : undefined }} className={cn("flex h-[30px] shrink-0 cursor-pointer items-center gap-[7px] rounded-[8px] px-[7px] text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50",
                                     videoBusy
@@ -5235,7 +5245,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                         </span>
                         {/* 影策 segment-dialog 头部动作：精修镜头下拉 + 上一段/下一段，和关闭按钮同一行。 */}
                         <span className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                            {speechProject.kind === "folder" && editingSegmentId ? <FolderClipRefinement key={JSON.stringify([ep.id,editingSegmentId])} episodeId={ep.id} clipId={editingSegmentId} onReviewOpenChange={open=>setRefinementReviewTarget(open?JSON.stringify([ep.id,editingSegmentId]):null)} disabled={!draftReady||savingPrompt||promptDirty||!!promptConflict||speechProject.folder.loading||!!speechProject.folder.error||!!speechProject.folder.conflict} onAdopted={()=>{setVersionReload(n=>n+1);onChanged?.();}}/> : <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
+                            {speechProject.kind === "folder" && editingSegmentId ? <FolderClipRefinement key={JSON.stringify([ep.id,editingSegmentId])} episodeId={ep.id} clipId={editingSegmentId} onReviewOpenChange={open=>setRefinementReviewTarget(open?JSON.stringify([ep.id,editingSegmentId]):null)} disabled={ep.archived||!draftReady||savingPrompt||promptDirty||!!promptConflict||speechProject.folder.loading||!!speechProject.folder.error||!!speechProject.folder.conflict} onAdopted={()=>{setVersionReload(n=>n+1);onChanged?.();}}/> : <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
                                 style={{ fontSize: 13 }} className="flex h-[34px] items-center gap-[6px] rounded-[8px] border border-border px-2 text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-seg-refine>
                                 <Wand2 className="size-4" /> 精修镜头
                             </button>}
@@ -5254,8 +5264,8 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                         <div className="flex flex-wrap items-center gap-2">
                             <button type="button" onClick={() => void openSubmissionDetail()} className="rounded-md border border-border px-3 py-1.5 text-xs" data-studio-seg-submission-detail>{t("studioLayout.immersiveEditor.actualInput")}</button>
                             <button type="button" onClick={() => guardPromptDiscard(() => setEditorTarget(null))} className="rounded-md border border-border px-3 py-1.5 text-xs">关闭</button>
-                            <button type="button" disabled={!draftReady || savingPrompt || !promptDirty} onClick={() => void handleSavePrompt()} className="rounded-md border border-border px-3 py-1.5 text-xs font-medium disabled:opacity-50" data-studio-seg-save>{t("studioLayout.immersiveEditor.save")}</button>
-                            {editingCard && <button type="button" disabled={isVideoBusyCard(editingCard) ? Boolean(cancellingSegment) : !draftReady || savingPrompt || promptDirty || Boolean(promptConflict) || promptRefInvalid || Boolean(generatingSegmentIds?.has(editingCard.id)) || (!editingCard.prompt && editingCard.state.label !== "视频后处理失败")}
+                            <button type="button" disabled={ep.archived || !draftReady || savingPrompt || !promptDirty} onClick={() => void handleSavePrompt()} className="rounded-md border border-border px-3 py-1.5 text-xs font-medium disabled:opacity-50" data-studio-seg-save>{t("studioLayout.immersiveEditor.save")}</button>
+                            {editingCard && <button type="button" disabled={ep.archived || (isVideoBusyCard(editingCard) ? Boolean(cancellingSegment) : !draftReady || savingPrompt || promptDirty || Boolean(promptConflict) || promptRefInvalid || Boolean(generatingSegmentIds?.has(editingCard.id)) || (!editingCard.prompt && editingCard.state.label !== "视频后处理失败"))}
                                 onClick={() => { if (isVideoBusyCard(editingCard)) { void handleCancelSegmentGeneration(editingCard); return; } if (editingCard.state.label === "视频后处理失败") { setHistoryOpen(true); return; } if (speechProject.kind === "folder" && (promptDirty || savingPrompt)) return void message.warning("请先保存当前提示词"); if (onGenerateSegment) void onGenerateSegment(editingCard.id); else void openEditingSegmentInCanvas(); }}
                                 title={promptDirty ? "先保存本段正文，再生成" : "仅操作当前段"}
                                 className="rounded-md bg-primary px-4 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50" data-studio-seg-regenerate>
@@ -5358,7 +5368,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                 <span className="text-[11px] font-semibold text-foreground">本段镜头</span>
                                 <span className="text-[11px] text-muted-foreground">改动镜头后本段提示词与视频需要重新生成</span>
                             </div>
-                            <StudioSceneReference ep={ep} dramaId={dramaId} segmentId={str(c.id)} disabled={savingShot} onChanged={onChanged} />
+                            <StudioSceneReference ep={ep} dramaId={dramaId} segmentId={str(c.id)} disabled={Boolean(ep.archived||savingShot)} onChanged={onChanged} />
                             {/* 影策段弹窗里「本段镜头」不单独限高：整列跟随弹窗滚动（.drama-sdx-main overflow-y-auto），
                                 这里再加 max-h + 内滚动会出现“框内滚动条 + 内容被裁”的双滚动。 */}
                             <div className="space-y-2 rounded-[8px] border border-border p-2.5" data-studio-seg-shot-cards>
@@ -5391,14 +5401,14 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                                 </div>
                                                 <div className="flex shrink-0 flex-wrap items-center gap-1" data-studio-shot-actions>
                                                     {shotId ? (
-                                                        <button type="button" disabled={savingShot} onClick={() => insertShot(shotId)}
+                                                        <button type="button" disabled={ep.archived||savingShot} onClick={() => insertShot(shotId)}
                                                             title="在当前镜头后插入一个新镜头（写入制作稿）"
                                                             className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50" data-studio-shot-insert>
                                                             + 镜
                                                         </button>
                                                     ) : null}
                                                     {shotId ? (
-                                                        <button type="button" disabled={savingShot} onClick={() => setEditingShotId(editing ? null : shotId)}
+                                                        <button type="button" disabled={ep.archived||savingShot} onClick={() => setEditingShotId(editing ? null : shotId)}
                                                             className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50" data-studio-shot-edit>
                                                             <Pencil className="size-3" /> {editing ? "收起" : "编辑"}
                                                         </button>
@@ -5406,8 +5416,8 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                                     <Dropdown trigger={["click"]} menu={{ items: [
                                                         ...(shotId && onOpenShotContinuity ? [{ key: "continuity", label: t("studioLayout.shotContinuity") }] : []),
                                                         ...(onDiscussShot ? [{ key: "discuss", label: "与小影讨论" }] : []),
-                                                        ...(shotId && isSubjectPromptAssembly(editorSource) ? [{ key: "duplicate", label: "复制镜头（不复制对白与关键帧）", disabled: savingShot }] : []),
-                                                        ...(shotId ? [{ key: "delete", label: "删除镜头", danger: true, disabled: savingShot }] : []),
+                                                        ...(shotId && isSubjectPromptAssembly(editorSource) ? [{ key: "duplicate", label: "复制镜头（不复制对白与关键帧）", disabled: ep.archived||savingShot }] : []),
+                                                        ...(shotId ? [{ key: "delete", label: "删除镜头", danger: true, disabled: ep.archived||savingShot }] : []),
                                                     ], onClick: ({key}) => {
                                                         if (key === "continuity") onOpenShotContinuity?.(shotId);
                                                         else if (key === "discuss") onDiscussShot?.({ title: str(sh?.title), visual: str(sh?.visual), camera: sh?.camera, duration_seconds: shotSeconds, dialogues: sh?.dialogues });
@@ -5422,12 +5432,12 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                                 </div>
                                             </div>
                                             <StudioShotStoryboardFrame ep={ep} dramaId={dramaId} segmentId={str(c.id)} shotId={shotId} shotNo={si + 1}
-                                                disabled={savingShot} onChanged={onChanged} onPreview={(url, caption) => setRefPreviewImage({ url, caption })} />
+                                                disabled={Boolean(ep.archived||savingShot)} onChanged={onChanged} onPreview={(url, caption) => setRefPreviewImage({ url, caption })} />
                                             <div className="mt-2 grid gap-0.5 text-[11px] leading-[1.7] text-foreground/85" data-studio-shot-card-fields>
                                                 {fields.map(([label, value]) => (
                                                     <div key={label} className="grid grid-cols-[40px_minmax(0,1fr)] gap-2">
                                                         <span className="text-muted-foreground">{label}</span>
-                                                        <span className="min-w-0 break-words">{label === "场景" && shotId && isSubjectPromptAssembly(editorSource) ? <>{highlightAssetNames(String(value), castNames)}<StudioSceneReference ep={ep} dramaId={dramaId} segmentId={str(c.id)} shotId={shotId} disabled={savingShot} onChanged={onChanged} hideCurrent /></> : highlightAssetNames(String(value), castNames)}</span>
+                                                        <span className="min-w-0 break-words">{label === "场景" && shotId && isSubjectPromptAssembly(editorSource) ? <>{highlightAssetNames(String(value), castNames)}<StudioSceneReference ep={ep} dramaId={dramaId} segmentId={str(c.id)} shotId={shotId} disabled={Boolean(ep.archived||savingShot)} onChanged={onChanged} hideCurrent /></> : highlightAssetNames(String(value), castNames)}</span>
                                                     </div>
                                                 ))}
                                             </div>
@@ -5437,7 +5447,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                                         key={shotId}
                                                         shot={shotView}
                                                         fps={fps}
-                                                        busy={savingShot}
+                                                        busy={Boolean(ep.archived||savingShot)}
                                                         isFirst={si === 0}
                                                         onPatch={(patch) => void patchShot(shotId, patch)}
                                                         onDialogueSave={(changes) => void submitShotOp(
@@ -5453,7 +5463,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                                         )}
                                                         onDone={() => setEditingShotId(null)}
                                                     />
-                                                    <StudioShotReferences ep={ep} dramaId={dramaId} shotId={shotId} disabled={savingShot} />
+                                                    <StudioShotReferences ep={ep} dramaId={dramaId} shotId={shotId} disabled={Boolean(ep.archived||savingShot)} />
                                                 </div>
                                             ) : null}
                                         </div>
@@ -5881,7 +5891,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                 <RichPromptEditor
                                     key={c.id}
                                     value={editPrompt}
-                                    enabled={draftReady}
+                                    enabled={draftReady&&!ep.archived}
                                     onChange={changeEditorPrompt}
                                     onEscape={() => {
                                         if (promptDirty) modal.confirm({ title: "放弃未保存的提示词修改？", okText: "放弃修改", cancelText: "保留草稿", onOk: () => {
@@ -6063,7 +6073,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                                                 cancelText="取消"
                                                                 onConfirm={() => void handleSetCurrentVersion(v)}
                                                             >
-                                                                <button type="button" disabled={Boolean(settingVersionId) || savingPrompt || promptDirty} title={promptDirty ? "请先保存提示词" : v.folderSha256 ? "仅切换正式选片，保留当前创作稿" : "切换视频并恢复该版本保存的提示词和分镜"} className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition hover:border-foreground/25 hover:bg-foreground/5 disabled:opacity-50" data-studio-version-set-current>
+                                                                <button type="button" disabled={ep.archived || Boolean(settingVersionId) || savingPrompt || promptDirty} title={promptDirty ? "请先保存提示词" : v.folderSha256 ? "仅切换正式选片，保留当前创作稿" : "切换视频并恢复该版本保存的提示词和分镜"} className="shrink-0 rounded border border-border px-1.5 py-0.5 text-[10px] text-foreground/80 transition hover:border-foreground/25 hover:bg-foreground/5 disabled:opacity-50" data-studio-version-set-current>
                                                                     {settingVersionId === v.id ? "设置中…" : v.current ? "恢复该版编辑" : "设为当前"}
                                                                 </button>
                                                             </Popconfirm>

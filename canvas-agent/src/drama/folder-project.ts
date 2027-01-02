@@ -43,6 +43,7 @@ const canvasPosition=z.object({x:z.number().finite().min(-1e6).max(1e6),y:z.numb
 export const folderEpisodeSchema = z.object({
     canvasLayout:z.object({version:z.literal(1),positions:z.record(z.string().min(1),canvasPosition)}).passthrough().optional(),
     id:identifier,title,scenes:z.array(identifier),
+    archivedAt:z.string().min(1).optional(),archiveOperationId:digest.optional(),
     sourceFormat:z.enum(["novel","script","storyboard"]).optional(),
     sourceText:z.string().optional(),
     sourceChapterFiles:z.array(z.object({file:relativeFile.refine(file=>/^story\/chapters\/[^/]+\.md$/.test(file)),no:z.number().int().positive(),title,sourceFormat:z.enum(["novel","script","storyboard"])}).strict()).optional(),

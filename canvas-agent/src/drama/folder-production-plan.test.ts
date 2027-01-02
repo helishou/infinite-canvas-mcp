@@ -142,3 +142,15 @@ test("project and episode video size defaults apply only where no Clip override 
     assert.equal(changed.targets[0].creativeInputHash,plan.targets[0].creativeInputHash);
     assert.notEqual(changed.targets[3].creativeInputHash,plan.targets[3].creativeInputHash);
 });
+test("an archived episode blocks its own explicit targets and invalidates previously reviewed runnable plans only where targeted",t=>{
+    const f=fixture(t,["e1","e2"],2);
+    const selected=previewFolderProductionPlan(f.root,{episodeIds:["e1","e2"],model:"model"});
+    const independent=previewFolderProductionPlan(f.root,{episodeIds:["e2"],model:"model"});
+    const file="episodes/e1/episode.json";
+    f.write(file,json({...JSON.parse(f.read(file)),archivedAt:"2027-01-02T00:00:00Z"}));
+    const current=previewFolderProductionPlan(f.root,selected.request);
+    assert.deepEqual(current.targets.map(r=>r.disposition),["blocked","blocked","generate","generate"]);
+    assert.ok(current.targets.slice(0,2).every(r=>/归档/.test(r.reason!)));
+    assert.throws(()=>verifyFolderProductionPlanCurrent(readFolderProject(f.root),selected),/basis changed/);
+    assert.equal(verifyFolderProductionPlanCurrent(readFolderProject(f.root),independent).id,independent.id);
+});

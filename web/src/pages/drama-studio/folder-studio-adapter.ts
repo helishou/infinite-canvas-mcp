@@ -34,8 +34,9 @@ export function folderStudioEpisodes(snapshot: FolderSnapshot): StudioEpisode[] 
             ...(ep.sourceText!==undefined?{sourceText:ep.sourceText,sourceFormat:ep.sourceFormat}:bound?.length?{sourceFormat:bound[0].sourceFormat}:{}),
             sourceChapters: bound??(ep.sourceText!==undefined ? (ep.sourceText?[{no:1,id:`episode:${id}`,title:ep.title,body:ep.sourceText,sourceFormat:ep.sourceFormat??"novel"}]:[]) : chapter ? [{ no: 1, id: chapter.file, title: `第 ${index + 1} 段`, body: chapter.text, sourceFormat: "novel" }] : []),
             canvasId: null,
-            status: selections.length === clips.length && clips.length > 0 ? "已完成" : "待生成",
-            progress: clips.length > 0 ? Math.min(4, Math.round((selections.length / clips.length) * 4)) : 0,
+            archived:Boolean(ep.archivedAt),
+            status: ep.archivedAt ? "已完成" : selections.length === clips.length && clips.length > 0 ? "已完成" : "待生成",
+            progress: ep.archivedAt ? 4 : clips.length > 0 ? Math.min(4, Math.round((selections.length / clips.length) * 4)) : 0,
             stage: shots.length > 0 ? "shots" : ep.script.trim() ? "script" : "draft",
             stageCurrent: null, doneStages: [],
             hasScript: Boolean(ep.script.trim()),
@@ -110,7 +111,7 @@ export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: stri
             })) : [],
         } },
     };
-    return { episodeId, revision: 1, draft: draft as unknown as EpisodeProduction["draft"],
+    return { episodeId, revision: 1,archivedAt:ep?.archivedAt, draft: draft as unknown as EpisodeProduction["draft"],
         published: null, publishedVersion: 0, updatedAt: new Date().toISOString() };
 }
 

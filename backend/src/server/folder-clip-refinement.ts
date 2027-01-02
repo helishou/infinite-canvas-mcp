@@ -120,6 +120,7 @@ export class FolderClipRefinement {
             return {take:pending.take,planId:pending.plan.id,mediaSubmitted:false};
         }
         const initial=this.project(session);
+        if(action!=="candidates"&&initial.episodes[t.episodeId]?.archivedAt)throw Error("分集已归档，只读；请先取消归档："+t.episodeId);
         const load=()=>settings.get(id) as Workspace|undefined;
         const describe=(w:Workspace,p:FolderProject)=>({episodeId:w.episodeId,clipId:w.clipId,workspaceId:w.workspaceId,nodeId:w.nodeId,segmentId:w.segmentId,seedHash:w.seedHash,inputHash:this.basis(p,t),selectionVersion:folderSelectionVersion(p,t.episodeId,t.clipId)});
         if(action==="open"){

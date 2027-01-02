@@ -162,6 +162,7 @@ export class FolderExecutionService {
     async previewFrozen(project:FolderProject,request:z.infer<typeof choice>){return this.previewInput(project,this.resolveChoice(project,request),false);}
     async preview(project:FolderProject,request:z.infer<typeof folderPreviewInput>){return this.previewInput(project,this.resolveChoice(project,request),true);}
     private async previewInput(project:FolderProject,request:z.infer<typeof choice>,resolveTail:boolean){
+        if(project.episodes[request.episodeId]?.archivedAt)throw Error("分集已归档，只读；请先取消归档："+request.episodeId);
         assertFolderContinuityExecutable(project,request.episodeId,request.clipId,{allowTailFrame:true});
         // A freshly loaded project object is immutable for this preview pass;
         // one episode audit is shared across all target previews in the batch.
@@ -357,6 +358,7 @@ export class FolderExecutionService {
             beforeAdmission?.();
             if(pendingFolderJournals(p.root).length)throw Error("An unfinished authoring transaction exists; finish it before admission");
             p=fresh(p);
+            if(p.episodes[request.episodeId]?.archivedAt)throw Error("分集已归档，只读；请先取消归档："+request.episodeId);
             assertFolderContinuityExecutable(p,request.episodeId,request.clipId,{allowTailFrame:true});
             this.assertTailBasis(p,plan.input);
             if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);
@@ -482,6 +484,7 @@ export class FolderExecutionService {
                     }
                     selectFolderVideo(p.root,intent.episodeId,intent.clipId,selection,basis,p.project.id,
                         cur=>preserveFolderSelection(cur,intent.episodeId,intent.clipId),cur=>{
+                        if(cur.episodes[intent.episodeId]?.archivedAt)throw new FolderEditConflict(["分集已归档，历史候选保留"]);
                         let currentHash:string;
                         try{currentHash=folderExecutionHash(folderClipInput(cur,intent.episodeId,intent.clipId));}
                         catch{throw new FolderEditConflict(["Clip input unavailable"]);}

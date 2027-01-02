@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import {folderClipInput,folderExecutionHash} from "./folder-execution.js";
 import {initFolderProject,readFolderProject} from "./folder-project.js";
-import {applyFolderEditPlan,buildFolderEditPlan,FolderEditConflict,hashFolderFile} from "./folder-transactions.js";
+import {applyFolderEditPlan,buildFolderEditPlan,FolderEditConflict,hashFolderFile,setFolderEpisodeArchived,selectFolderVideo,folderSelectionVersion} from "./folder-transactions.js";
 
 const assetFile="assets/characters/hero/asset.json";
 const lockFile=".canvas/transactions/edit.lock";
@@ -375,4 +375,38 @@ test("a lock does not allow silent partial application of a shared image adoptio
     f.write(sceneFile,json(scene));const p=readFolderProject(f.root),before=f.read(assetFile),bytes=Buffer.from("candidate image"),sha256=createHash("sha256").update(bytes).digest("hex");
     assert.throws(()=>adoptFolderAssetImage(f.root,{projectId:"work",operationId:"lock-test",workspaceId:"workspace",nodeId:"node",assetId:"hero",lookId:"a",extension:"png",sha256,bytes,expectedSha256:p.inputHashes["assets/characters/hero/a.png"]}),/输入已锁定/);
     assert.equal(f.read(assetFile),before);assert.equal(f.read("assets/characters/hero/a.png"),"fixture-a");
+});
+
+test("episode archive is separate, stable, protects shared inputs and selected media without blocking independent edits",t=>{
+    const f=fixture(t),epId="episode-a",file="episodes/"+epId+"/episode.json",prompt="episodes/"+epId+"/prompts/clip.md",sel="episodes/"+epId+"/selections.json";
+    f.write("story/chapters/01.md","Original chapter");
+    const current=readFolderProject(f.root);
+    const basis=folderExecutionHash(folderClipInput(current,epId,"clip"));
+    const expected={episodeId:epId,expectedHash:current.inputHashes[file],archived:true};
+    let checked=0;
+    const applyArchive=(request=expected)=>setFolderEpisodeArchived(f.root,"work",request,()=>{checked++;});
+    assert.throws(()=>setFolderEpisodeArchived(f.root,"work",expected,()=>{throw Error("active task");}),/active task/);
+    assert.equal(f.read(file),json({id:epId,title:"Original episode",scenes:["scene-a"]}));
+    assert.equal(applyArchive().writes,1);assert.equal(checked,1);
+    const archived=readFolderProject(f.root);
+    assert.ok(archived.episodes[epId].archivedAt);
+    assert.equal(folderExecutionHash(folderClipInput(archived,epId,"clip")),basis);
+    assert.equal(applyArchive().writes,0);assert.equal(checked,1);
+    const change=(changes:Array<{path:string;after:string}>)=>applyFolderEditPlan(f.root,buildFolderEditPlan(readFolderProject(f.root).inputHashes,changes));
+    const manifest=JSON.parse(f.read(file)),beforeSelection=f.read(sel),beforePrompt=f.read(prompt);
+    assert.throws(()=>change([{path:file,after:json({...manifest,archivedAt:undefined,title:"bad"})}]),/单独/);
+    assert.throws(()=>change([{path:prompt,after:"A changed prompt"}]),/已归档/);
+    assert.throws(()=>change([{path:"story/chapters/01.md",after:"Changed chapter"}]),/已归档/);
+    assert.throws(()=>applyFolderEditPlan(f.root,f.next()),/已归档/);
+    assert.throws(()=>change([{path:"project.json",after:json({...archived.project,videoSize:"864x480"})}]),/已归档/);
+    assert.equal(change([{path:"project.json",after:json({...archived.project,title:"Other project title"})}]).writes,1);
+    assert.equal(change([{path:assetFile,after:json({...f.asset,looks:{...f.asset.looks,b:{portrait:"b.png",description:"unrelated look"}}})}]).writes,1);
+    f.write("media/videos/candidate.mp4","candidate");
+    const selection={file:"media/videos/candidate.mp4",sha256:hashFolderFile(f.root,"media/videos/candidate.mp4")};
+    assert.throws(()=>selectFolderVideo(f.root,epId,"clip",selection,{selectionVersion:folderSelectionVersion(archived,epId,"clip")},"work"),/已归档/);
+    assert.equal(f.read(sel),beforeSelection);assert.equal(f.read(prompt),beforePrompt);
+    assert.equal(applyArchive({episodeId:epId,expectedHash:archived.inputHashes[file],archived:false}).writes,1);assert.equal(checked,1);
+    assert.throws(()=>applyArchive(),FolderEditConflict);
+    assert.equal(change([{path:prompt,after:"A changed prompt"}]).writes,1);
+    assert.equal(f.read(sel),beforeSelection);assert.equal(f.read("media/videos/selected.mp4"),"historical-media");
 });

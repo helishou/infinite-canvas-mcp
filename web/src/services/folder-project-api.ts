@@ -7,7 +7,7 @@ export type Picture = {picture:number;assetId:string;name:string;lookId:string;p
 export type FolderSnapshot = {
     sessionId:string; directory:string; revision:string; project:{id:string;title:string;episodes:string[];retiredEpisodes?:Array<{id:string;title:string;position:number;operationId:string;retiredAt:string}>;directingRules?:DirectingRules;videoModel?:string;videoSize?:string};
     assets:Record<string,{id:string;name:string;kind:string;defaultLook:string;looks:Record<string,unknown>}>;
-    episodes:Record<string,{id:string;title:string;scenes:string[];script:string;sourceFormat?:"novel"|"script"|"storyboard";sourceText?:string;sourceChapterFiles?:Array<{file:string;no:number;title:string;sourceFormat:"novel"|"script"|"storyboard"}>;legacyEpisodeId?:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
+    episodes:Record<string,{id:string;title:string;archivedAt?:string;scenes:string[];script:string;sourceFormat?:"novel"|"script"|"storyboard";sourceText?:string;sourceChapterFiles?:Array<{file:string;no:number;title:string;sourceFormat:"novel"|"script"|"storyboard"}>;legacyEpisodeId?:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
         sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[];videoModel?:string;videoSize?:string;archived?:boolean;archivedAt?:string;inputLocked?:boolean;inputLockedAt?:string}>}>;
         prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string;takeId?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
@@ -41,6 +41,7 @@ export const createFolderEpisode=(sessionId:string,input:FolderEpisodeCreate)=>r
 export type FolderEpisodeBatchCreate={expectedManifestHash:string;chapters:Record<string,string>;perEpisode:number};
 export const batchCreateFolderEpisodes=(sessionId:string,input:FolderEpisodeBatchCreate)=>request<FolderSnapshot&{receipt:{created:number;writes:number;episodeIds:string[];mediaSubmitted:false}}>("POST",route(sessionId,"episodes/batch-create"),input);
 export type FolderEpisodeMembership={episodeId:string;expectedManifestHash:string;action:"retire"|"restore";confirmText?:string};
+export const setFolderEpisodeArchived=(sessionId:string,input:{episodeId:string;expectedHash:string;archived:boolean})=>request<FolderSnapshot&{receipt:{episodeId:string;archived:boolean;writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"episodes/archive"),input);
 export const changeFolderEpisodeMembership=(sessionId:string,input:FolderEpisodeMembership)=>request<FolderSnapshot&{receipt:{episodeId:string;action:"retire"|"restore";writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"episodes/membership"),input);
 export const folderModels=(sessionId:string)=>request<{models:{id:string;name:string}[]}>("GET",route(sessionId,"models"));
 export type FolderPackEpisode={episodeId:string;title:string;fpsNum:number;fpsDen:number;clips:Array<{

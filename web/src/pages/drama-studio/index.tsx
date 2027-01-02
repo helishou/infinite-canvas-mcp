@@ -115,7 +115,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
-import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, folderPackPreview, folderMedia, type FolderCatalogEntry } from "@/services/folder-project-api";
+import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, setFolderEpisodeArchived, folderPackPreview, folderMedia, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, studioWorkspaceSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
@@ -1640,6 +1640,7 @@ function DramaStudioInner() {
     /** 段卡「生成」：直接在当前集画布提交本段视频任务，不再先打开画布浮层等用户二次点击。 */
     const [folderRun, setFolderRun] = useState<{sessionId:string; episodeId:string; clipId:string} | null>(null);
     const generateSegment = async (segmentId: string) => {
+        if(current?.archived)return void message.warning("分集已归档，请先取消归档");
         if (source.kind === "folder") {
             if (!current || !folderSnapshot || source.folder.loading || source.folder.conflict || source.folder.error)
                 return void message.warning(source.folder.error || "请先刷新文件工程并解决冲突");
@@ -2812,11 +2813,15 @@ function DramaStudioInner() {
 
     /** 手动归档：走制作稿记录级开关 set_archived。归档后本集只读，并按「已完成」对待。 */
     const handleToggleArchive = async (ep: StudioEpisode) => {
-        if (folderBlock()) return;
         const next = !ep.archived;
         setBusy(`archive:${ep.id}`);
         try {
-            await editEpisodeProduction(ep.id as never, ep.productionRevision ?? 0, [
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot,file=snapshot?.files.find(row=>row.file===`episodes/${ep.id}/episode.json`);
+                if(!snapshot||!file)throw Error("正式分集文件不存在");
+                const result=await setFolderEpisodeArchived(snapshot.sessionId,{episodeId:ep.id,expectedHash:file.sha256,archived:next});
+                source.folder.acceptSnapshot(result);
+            }else await editEpisodeProduction(ep.id as never, ep.productionRevision ?? 0, [
                 { type: "set_archived", archived: next } as never,
             ]);
             await refreshAll();
@@ -3520,7 +3525,7 @@ function DramaStudioInner() {
                             ) : (
                                 <h2 className="col-start-2 row-start-2 m-0 min-w-0 max-w-[46ch] truncate text-sm leading-5 font-semibold lg:flex-auto lg:self-center lg:!m-0" title={current?.title || undefined}>{current?.title || "—"}</h2>
                             )}
-                            {current && !renaming ? (
+                            {current && !renaming && !current.archived ? (
                                 <button
                                     type="button"
                                     aria-label="重命名本集"

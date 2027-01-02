@@ -121,6 +121,23 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal(requests.length,0);
     const p=await plan();assert.equal(p.status,200,JSON.stringify(p.data));assert.equal(p.data.input.clip.compiledPrompt,"<Picture 1> walks.");assert.equal(requests.length,0);
     const initial={...target,model,useSavedModel:true,size:"864x480",attemptId:randomUUID(),expectedHash:p.data.inputHash};
+    const archiveCurrent=async()=>{
+        const current=await call("/"+session),entry=current.data.files.find((f:any)=>f.file==="episodes/ep/episode.json");
+        return {episodeId:"ep",expectedHash:entry.sha256,archived:true};
+    };
+    const archiveBefore=await archiveCurrent();
+    const savedArchive=await action("episodes/archive",archiveBefore);
+    assert.equal(savedArchive.status,200,JSON.stringify(savedArchive.data));assert.ok(savedArchive.data.episodes.ep.archivedAt);
+    assert.equal((await action("episodes/archive",archiveBefore)).data.receipt.writes,0);
+    assert.equal((await plan()).status,400);
+    assert.equal((await action("run",initial)).status,400);
+    const archiveBatch=await action("batch-preview",{episodeId:"ep",clipIds:["c","other"]});
+    assert.equal(archiveBatch.data.plan,null);assert.ok(archiveBatch.data.rows.every((r:any)=>/归档/.test(r.error)));
+    const entry=savedArchive.data.files.find((f:any)=>f.file==="episodes/ep/episode.json");
+    const restore=await action("episodes/archive",{episodeId:"ep",expectedHash:entry.sha256,archived:false});
+    assert.equal(restore.status,200,JSON.stringify(restore.data));assert.equal(restore.data.episodes.ep.archivedAt,undefined);
+    assert.equal((await plan()).data.inputHash,p.data.inputHash);assert.equal(requests.length,0);
+    assert.equal((await action("episodes/archive",archiveBefore)).status,409);
     put(prompt,"{{character:hero.identity}} waits.");
     assert.equal((await action("run",initial)).status,409);assert.equal(requests.length,0);
     put(prompt,"{{character:hero.identity}} walks.");workflowRevision="v1:"+"b".repeat(64);assert.equal((await action("run",initial)).status,409);workflowRevision=revision;
@@ -129,6 +146,8 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     const replay=await action("run",initial);assert.equal(replay.data.attempt.taskId,taskId);
     const live=(await queue()).find((r:any)=>r.taskId===taskId);assert.ok(["queued","running"].includes(live.state));assert.equal(live.clipId,"c");assert.equal(live.episodeId,"ep");assert.equal(live.attemptId,initial.attemptId);assert.ok(Number.isFinite(Date.parse(live.createdAt)));
     assert.equal((await queue()).length,1);
+    const during=await action("episodes/archive",await archiveCurrent());assert.equal(during.status,400);assert.match(during.data.error,/unresolved/);
+    assert.equal(readFolderProject(root).episodes.ep.archivedAt,undefined);
     assert.equal((await action("run",{...initial,attemptId:randomUUID()})).status,400);
     assert.equal((await action("capture",{...target,attemptId:initial.attemptId})).status,400);
     hold=false;
