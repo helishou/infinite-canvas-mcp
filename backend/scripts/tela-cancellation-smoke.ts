@@ -16,8 +16,8 @@ import { BackendEventBus } from "../src/events.ts";
 import { CanvasVideoDispatcher } from "../src/canvas/video-dispatcher.ts";
 import { registerTaskLifecycleHttpRoutes } from "../src/server/task-lifecycle-http-routes.ts";
 import { canvasTaskActionPath } from "@basketikun/canvas-agent/generation-api";
-import { createEngine } from "../../comfyui2api/dist/server/engine.js";
-import { createEngineServer } from "../../comfyui2api/dist/server/http.js";
+import { createEngine } from "../../media2api/dist/server/engine.js";
+import { createEngineServer } from "../../media2api/dist/server/http.js";
 
 test("real Canvas HTTP → real gateway SQLite → original mocked Tela",async t=>{
     const temp=fs.mkdtempSync(path.join(os.tmpdir(),"cancel-e2e-"));

@@ -227,7 +227,7 @@ test('--build 识别空子模块；已有产物按热更新相同的源码范围
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-engine-cli-'));
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
     const script = path.join(tmp, 'scripts', 'dev-engine.mjs');
-    const engine = path.join(tmp, 'comfyui2api');
+    const engine = path.join(tmp, 'media2api');
     fs.mkdirSync(path.dirname(script));
     fs.copyFileSync(new URL('./dev-engine.mjs', import.meta.url), script);
     fs.mkdirSync(engine);

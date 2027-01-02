@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /**
- * 执行引擎（comfyui2api 子仓库）的开发启动项。
+ * 执行引擎（media2api 目录中的 comfyui2api 子模块）的开发启动项。
  *
  * 画布的所有生成都经引擎转发 ComfyUI / RunningHub，所以 dev 栈里它必须和 backend/web 一起起来：
  *   1. 端口 8300 已经在监听 → 直接复用，不重复拉起
@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
  */
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const engineDir = path.join(root, 'comfyui2api');
+const engineDir = path.join(root, 'media2api');
 const port = Number(process.env.COMFYUI2API_PORT || 8300);
 const entry = path.join(engineDir, 'dist', 'cli', 'serve.js');
 
@@ -250,7 +250,7 @@ async function main() {
     }
     // 未初始化的 Git 子模块也有空目录，不能在这里调用 npm 而误用父仓库。
     if (!fs.existsSync(path.join(engineDir, 'package.json'))) {
-        throw new Error('缺少 comfyui2api/package.json：先执行 git submodule update --init -- comfyui2api');
+        throw new Error('缺少 media2api/package.json：先执行 git submodule update --init -- media2api');
     }
     if (!fs.existsSync(path.join(engineDir, 'node_modules'))) {
         log('安装引擎依赖（首次启动）...');
