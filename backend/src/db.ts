@@ -3239,7 +3239,7 @@ export class BackendDatabase {
             WHERE state<>'pending' AND task_id>? ORDER BY task_id LIMIT ?`).all(afterId,limit) as Array<{id:string;state:string}>;
         if(!candidates.length)return[];
         const probe = this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
-            JOIN tasks t ON t.id=c.task_id WHERE t.status IN ('succeeded','failed','cancelled')
+            JOIN tasks t ON t.id=c.task_id WHERE c.task_id=? AND t.status IN ('succeeded','failed','cancelled')
             AND json_extract(stored_json_text(t.input_json),'$.folderBatchJournal.binding.id') IS NOT NULL
             AND (coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedCaptureState'),'')<>?
                 OR coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedTaskStatus'),'')<>t.status)`);
