@@ -46,6 +46,41 @@ test("explicit folder final export uses the measured selected order, survives re
     const api="/"+open.data.sessionId;
     const preview=await call(api+"/delivery-preview",{episodeId:"ep"});assert.equal(preview.status,200,JSON.stringify(preview.data));
     if(preview.data.preview.missingSegments){t.skip("ffprobe unavailable");return;}
+    // Direct native delivery uses the very same selected files, without
+    // composing an MP4 or rewriting source selections.
+    const draftRoot=path.join(tmp,"剪映草稿"),oldFolder=path.join(draftRoot,"旧精剪");
+    fs.mkdirSync(oldFolder,{recursive:true});fs.writeFileSync(path.join(oldFolder,"draft_content.json"),"existing cut");
+    const oldEntry={draft_name:"旧精剪",draft_id:"OLD-DRAFT",draft_fold_path:oldFolder};
+    const indexFile=path.join(draftRoot,"root_meta_info.json");
+    fs.writeFileSync(indexFile,JSON.stringify({all_draft_store:[oldEntry],fixture:1}));
+    const draftPreview=await call(api+"/delivery-preview",{episodeId:"ep",draftRoot});
+    assert.equal(draftPreview.status,200);
+    const localRequest={episodeId:"ep",draftRoot,revision:draftPreview.data.preview.revision,allowHistorical:true};
+    assert.equal((await call(api+"/delivery-import",localRequest,"bad")).status,403);
+    assert.equal((await call(api+"/delivery-import",{...localRequest,revision:preview.data.preview.revision})).status,400);
+    assert.equal((await call(api+"/delivery-import",{...localRequest,allowHistorical:false})).status,400);
+    assert.equal((await call(api+"/delivery-import",{...localRequest,draftRoot:root})).status,400);
+    assert.deepEqual(JSON.parse(fs.readFileSync(indexFile,"utf8")).all_draft_store,[oldEntry]);
+    const firstDelivery=await call(api+"/delivery-import",localRequest);
+    assert.equal(firstDelivery.status,200,JSON.stringify(firstDelivery.data));
+    const importReceipt=firstDelivery.data.result;
+    assert.equal(importReceipt.registered,true);assert.equal(importReceipt.deliveryVersion,1);assert.equal(importReceipt.clips,2);
+    const content=JSON.parse(fs.readFileSync(path.join(importReceipt.folder,"draft_content.json"),"utf8"));
+    assert.deepEqual(content.materials.videos.map((v:any)=>hash(fs.readFileSync(v.path))),[hash(second),hash(first)]);
+    const deliveryEvidence=JSON.parse(fs.readFileSync(path.join(importReceipt.folder,"delivery-manifest.json"),"utf8"));
+    assert.deepEqual(deliveryEvidence.media.map((v:any)=>[v.clipId,v.sha256]),[["b",hash(second)],["a",hash(first)]]);
+    assert.deepEqual(deliveryEvidence.evidence.inputEvidence.map((v:any)=>v.inputOutdated),[null,null]);
+    assert.equal(fs.existsSync(path.join(importReceipt.folder,"subtitles","report.json")),true);
+    const originalImported=fs.readFileSync(path.join(importReceipt.folder,"draft_content.json"));
+    const secondDelivery=await call(api+"/delivery-import",localRequest);
+    assert.equal(secondDelivery.status,200,JSON.stringify(secondDelivery.data));
+    assert.equal(secondDelivery.data.result.deliveryVersion,2);
+    assert.notEqual(secondDelivery.data.result.draftId,importReceipt.draftId);
+    assert.deepEqual(JSON.parse(fs.readFileSync(indexFile,"utf8")).all_draft_store.at(-1),oldEntry);
+    assert.equal(fs.readFileSync(path.join(oldFolder,"draft_content.json"),"utf8"),"existing cut");
+    assert.deepEqual(fs.readFileSync(path.join(importReceipt.folder,"draft_content.json")),originalImported);
+    assert.deepEqual(readFolderProject(root,{includeSourceFiles:true}).inputHashes,original);
+    assert.equal(stores.tasks.list({kind:"video-concat"}).length,0);
     const request={episodeId:"ep",revision:preview.data.preview.revision,attemptId:randomUUID()};
     assert.equal((await call(api+"/final-export",{...request,allowHistorical:false})).status,400);
     assert.equal((await call(api+"/final-export",{...request,revision:"a".repeat(64),allowHistorical:true})).status,400);

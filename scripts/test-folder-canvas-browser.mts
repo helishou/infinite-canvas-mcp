@@ -294,9 +294,13 @@ try{
  await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).click();
  await splitDialog.locator("[data-studio-episode-split-review]").waitFor();
  assert.match(await splitDialog.locator("[data-studio-episode-split-boundary]").innerText(),/第 1 段（场1 · 甲进门。） 与 第 2 段（场2 · 乙离开。）/);
+ // AntD renders the review before its loading button completes the
+ // transition. A click during loading is deliberately ignored.
+ const confirmSplit=splitDialog.locator("button:not(.ant-btn-loading):not([disabled])").filter({hasText:/确认拆分/});
+ await confirmSplit.waitFor({state:"visible"});
  const responseSplit=page.waitForResponse(r=>r.url().includes("/episodes/split-apply")&&r.request().method()==="POST");
- await splitDialog.getByRole("button",{name:"确认拆分",exact:true}).click();
- const splitResponse=await responseSplit,splitResult=await splitResponse.json();
+ await confirmSplit.click();
+ const splitResponse=await responseSplit.catch(async error=>{throw Error("Split apply did not reach Backend: "+await splitDialog.innerText()+"; "+error.message);}),splitResult=await splitResponse.json();
  assert.equal(splitResponse.status(),200,JSON.stringify(splitResult.error));
  await splitDialog.waitFor({state:"hidden"});
  const splitIds=JSON.parse(fs.readFileSync(path.join(splitRoot,"project.json"),"utf8")).episodes;

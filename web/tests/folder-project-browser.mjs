@@ -324,6 +324,24 @@ try{
     assert.equal(manifest.media.length,1);assert.equal(manifest.media[0].archiveVerified,true);
     assert.equal(manifest.media[0].durationEstimated,false);assert.equal(manifest.subtitles.captionCount,1);assert.match(strFromU8(archive["subtitles/main.srt"]),/你好/);
     assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,1);
+    const draftRoot=path.join(tmp,"jianying-drafts");
+    fs.mkdirSync(draftRoot);fs.writeFileSync(path.join(draftRoot,"root_meta_info.json"),JSON.stringify({all_draft_store:[]}));
+    await page.getByRole("button",{name:"新建剪映草稿",exact:true}).click();
+    const localDraft=page.getByRole("dialog",{name:"新建剪映草稿"});
+    await localDraft.getByLabel("本机剪映草稿目录").fill(draftRoot);
+    await localDraft.getByRole("button",{name:"检查导出内容",exact:true}).click();
+    const localResult=page.waitForResponse(r=>r.url().includes("/delivery-import")&&r.request().method()==="POST");
+    await localDraft.locator("button:not(.ant-btn-loading):not([disabled])").filter({hasText:/新建剪映草稿/}).click();
+    const registered=await localResult,localReceipt=await registered.json();
+    assert.equal(registered.status(),200,JSON.stringify(localReceipt));
+    assert.equal(localReceipt.result.registered,true);
+    await localDraft.waitFor({state:"hidden"});
+    const list=JSON.parse(fs.readFileSync(path.join(draftRoot,"root_meta_info.json"),"utf8")).all_draft_store;
+    assert.equal(list.length,1);assert.equal(list[0].draft_id,localReceipt.result.draftId);
+    const imported=JSON.parse(fs.readFileSync(path.join(localReceipt.result.folder,"delivery-manifest.json"),"utf8"));
+    assert.equal(imported.media[0].sha256,manifest.media[0].sha256);
+    assert.match(fs.readFileSync(path.join(localReceipt.result.folder,"subtitles","main.srt"),"utf8"),/你好/);
+    assert.equal((await (await fetch("http://127.0.0.1:"+port+"/fixture-count")).json()).sent,1);
     // Real browser batch review: the selected Clip is never silently submitted
     // on open or preview, and replay of the retained plan uses the same receipt.
     await page.getByRole("button",{name:"批量生成",exact:true}).click();

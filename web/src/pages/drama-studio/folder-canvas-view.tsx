@@ -244,7 +244,7 @@ export function FolderCanvasView({ episodeId, focus, onClose, closeRequest }: { 
             <Button icon={<Plus className="size-4" />} aria-label={t("canvas.editors.zoomIn")} title={t("canvas.editors.zoomIn")} onClick={() => zoomAtCenter(1.2)} />
             <Button icon={<Scan className="size-4" />} aria-label={t("canvas.navigation.fitAll")} title={t("canvas.navigation.fitAll")} onClick={fitAll} />
             <Button disabled={busy || !!draft || !!layoutDraft} onClick={() => setReviewOpen(true)}>{t("studioLayout.finalPreviewCurrentSegments")}</Button>
-            <FolderDeliveryPanel snapshot={snapshot} episodeId={episodeId} enabled={restored && !busy && !draft && !layoutDraft} />
+            <FolderDeliveryPanel key={JSON.stringify([snapshot.directory,snapshot.project.id,episodeId])} snapshot={snapshot} episodeId={episodeId} enabled={restored && !busy && !draft && !layoutDraft} />
             <span className="text-xs text-muted-foreground">{readOnly?t("drama.production.archivedNotice"):label("canvasHint")}</span>
         </div>
         {!restored && !saveError && <div className="px-3 py-1 text-xs text-muted-foreground">{label("canvasLoading")}</div>}

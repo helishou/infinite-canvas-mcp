@@ -81,7 +81,8 @@ export const previewFolderReference=(sessionId:string,input:FolderReferenceReque
 export const applyFolderReference=(sessionId:string,input:FolderReferenceRequest,planId:string)=>request<FolderSnapshot>("POST",route(sessionId,"reference-apply"),{request:input,planId});
 
 export type FolderDeliveryPreview={revision:string;totalSegments:number;availableSegments:number;missingSegments:number;staleSegments:number;durationMs:number;mediaBytes:number;captionCount:number;subtitleReport?:{sourceLines:number;timedLines:number;unresolvedLines:number;excludedLines:number};warnings:string[];segments:Array<{index:number;title:string;included:boolean;durationMs:number;stale:boolean;reason?:string}>};
-export const previewFolderDelivery=(sessionId:string,episodeId:string)=>request<{preview:FolderDeliveryPreview;unknownInputs:number}>("POST",route(sessionId,"delivery-preview"),{episodeId});
+export const previewFolderDelivery=(sessionId:string,episodeId:string,draftRoot?:string)=>request<{preview:FolderDeliveryPreview;unknownInputs:number}>("POST",route(sessionId,"delivery-preview"),{episodeId,...(draftRoot?{draftRoot}:{})});
+export const importFolderDelivery=(sessionId:string,input:{episodeId:string;draftRoot:string;revision:string;allowHistorical:boolean})=>request<{ok:true;result:import("./backend-api").JianyingLocalImportResult;mediaSubmitted:false}>("POST",route(sessionId,"delivery-import"),input);
 export async function exportFolderDelivery(sessionId:string,episodeId:string,revision:string,allowHistorical:boolean) {
     const url=getBackendUrl().replace(/\/$/,"")+route(sessionId,"delivery-export")+"?token="+encodeURIComponent(getBackendTokenShared());
     const res=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({episodeId,revision,allowHistorical})});

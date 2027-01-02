@@ -25,7 +25,8 @@ import { FolderMigrationService, recoverMigratedEpisodeSources } from "../drama/
 import { startFolderFinalExport,folderFinalStatus,folderFinalDownload } from "../drama/folder-final-export.js";
 import type { VideoConcatBackend } from "../engine-contract/video-concat.js";
 import { previewFolderDelivery, prepareFolderDelivery } from "../drama/folder-delivery.js";
-import { JianyingZipWriter, writeJianyingExport } from "../drama/jianying-export.js";
+import { JianyingZipWriter, writeJianyingExport, normalizeDraftRoot } from "../drama/jianying-export.js";
+import { importJianyingDraftLocal, JianyingLocalImportError } from "../drama/jianying-local-import.js";
 import { isLocalConnection } from "./connection-routes.js";
 import { DATA_DIR } from "../config.js";
 import { listFolderProjects } from "./folder-catalog.js";
@@ -353,7 +354,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             res.json({ok:true,...snapshot(s,load(s)),receipt,mediaSubmitted:false});
         }catch(error){handle(res,error);}
     });
-    const deliveryInput=z.object({episodeId:key,draftRoot:z.string().optional()}).strict();
+    const deliveryInput=z.object({episodeId:key,draftRoot:z.string().max(4096).optional()}).strict();
     app.post(base+"/:sessionId/delivery-preview",async(req,res)=>{
         try{
             const result=await previewFolderDelivery(load(sessionOf(req),true),deliveryInput.parse(req.body));
@@ -369,6 +370,26 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             res.on("drain",()=>writer?.resume());res.on("close",()=>writer?.terminate());
             await writeJianyingExport(plan.draft,writer,plan.evidence);res.end();
         }catch(error){writer?.terminate();if(res.headersSent)res.destroy();else handle(res,error);}
+    });
+    // Reuse the measured selected-media preview and the native Jianying
+    // importer. Folder routes already enforce authenticated local access.
+    app.post(base+"/:sessionId/delivery-import",async(req,res)=>{
+        try{
+            const input=deliveryInput.extend({draftRoot:z.string().max(4096),revision:z.string().regex(/^[a-f0-9]{64}$/),allowHistorical:z.boolean()}).parse(req.body);
+            const draftRoot=normalizeDraftRoot(input.draftRoot);
+            if(!path.isAbsolute(draftRoot)||draftRoot.startsWith("\\\\")||draftRoot.startsWith("//"))throw Error("Choose a local absolute Jianying draft directory");
+            const session=sessionOf(req),root=directory(draftRoot);
+            const relative=path.relative(session.root,root),reverse=path.relative(root,session.root);
+            const contained=(value:string)=>!value||(!path.isAbsolute(value)&&value!==".."&&!value.startsWith(".."+path.sep));
+            if(contained(relative)||contained(reverse))throw Error("剪映草稿目录须与当前文件工程独立");
+            const plan=await prepareFolderDelivery(load(session,true),{...input,draftRoot});
+            directory(root); // the destination may have changed during media probing
+            const result=importJianyingDraftLocal(plan.draft,{backupRoot:path.join(DATA_DIR,"jianying-import-backups"),deliveryEvidence:plan.evidence});
+            res.json({ok:true,result,mediaSubmitted:false});
+        }catch(error){
+            if(error instanceof JianyingLocalImportError)return void res.status(400).json({ok:false,code:error.code,error:error.message});
+            handle(res,error);
+        }
     });
     if(stores&&concat){
         const identity=z.object({episodeId:folderIdSchema,revision:z.string().regex(/^[a-f0-9]{64}$/),attemptId:z.string().uuid()}).strict();

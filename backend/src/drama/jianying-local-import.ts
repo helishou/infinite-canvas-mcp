@@ -40,6 +40,9 @@ export type JianyingLocalImportOptions = {
     /** 测试注入口：替换封面生成实现。 */
     renderCover?: (videoPath: string, destPath: string) => boolean;
     now?: Date;
+    /** Folder-project source and verified selection provenance, retained in the
+     * newly created draft alongside the exact copied media. */
+    deliveryEvidence?: unknown;
 };
 
 export type JianyingLocalImportResult = {
@@ -314,6 +317,26 @@ function createLocalDelivery(plan: JianyingExportPlan, options: JianyingLocalImp
                 throw new JianyingLocalImportError("生成的剪映草稿文件名无效", "JIANYING_LOCAL_DRAFT_INVALID");
             }
             fs.writeFileSync(path.join(folderPath, fileName), content, { encoding:"utf8", flag:"wx" });
+        }
+
+        // Retain the author's unresolved-dialogue report and optional source
+        // evidence in this new delivery only; do not invent timed captions.
+        if (options.deliveryEvidence !== undefined) {
+            const subtitleDir=path.join(folderPath,"subtitles");
+            const entries=Object.entries(plan.subtitleFiles);
+            if(entries.length){
+                fs.mkdirSync(subtitleDir);
+                for(const [name,content] of entries){
+                    if(!["subtitles/main.srt","subtitles/report.json","subtitles/待核对台词.csv"].includes(name))
+                        throw new JianyingLocalImportError("生成的字幕交付文件名无效","JIANYING_LOCAL_DRAFT_INVALID");
+                    fs.writeFileSync(path.join(subtitleDir,name.slice("subtitles/".length)),content,{encoding:"utf8",flag:"wx"});
+                }
+            }
+            fs.writeFileSync(path.join(folderPath,"delivery-manifest.json"),JSON.stringify({
+                contract:"folder-local-delivery-v1",revision:plan.preview.revision,draftId,deliveryVersion,
+                media:plan.media.map(item=>({clipId:item.targetId,fileName:item.fileName,sha256:mediaSha256ByFileName[item.fileName],durationMs:item.durationMs})),
+                evidence:options.deliveryEvidence,
+            },null,2)+"\n",{encoding:"utf8",flag:"wx"});
         }
 
         const tmDraft = Number(meta.tm_draft_modified);
