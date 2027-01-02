@@ -218,6 +218,7 @@ export class H3ChildSubmission {
                 params: {
                     ...selectedVideoParams, parentTaskId: parent.id,
                     ...(plan.canvasInputHash ? { canvasInputHash: plan.canvasInputHash } : {}),
+                    ...(plan.ordinaryH3ControlHash ? { ordinaryH3ControlHash: plan.ordinaryH3ControlHash } : {}),
                     canvasBinding: { projectId: input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId, generationLogId: log.id },
                 },
                 clientTaskId: childId,

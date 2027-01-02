@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { RuntimeTask } from "../db.js";
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { Stores } from "../stores/types.js";
 import { h3PreviousClip } from "./h3-boundary-source.js";
 import { type H3Plan, type H3RunInput, extractParams } from "./h3-run-input.js";
@@ -9,7 +10,7 @@ import { resolveVideoEngineTarget } from "./workflow-revision-pin.js";
 
 export type EngineBatchBinding = { id:string; key:string };
 export type EngineBatchManifest = {id:string;segments:{key:string;label:string;model:string;dependsOn?:string;externalDependency?:{key:string;kind:"tail_frame"|"video"|"motion_context";label:string}}[]};
-export type EngineBatchReport = { key:string; state:"waiting"|"blocked"|"reused"|"written_back"|"failed"|"cancelled"|"reconciling"|"awaiting_confirmation"; error?:string };
+export type EngineBatchReport = { key:string; state:"waiting"|"blocked"|"reused"|"written_back"|"selection_skipped"|"failed"|"cancelled"|"reconciling"|"awaiting_confirmation"; error?:string };
 export const batchSegmentKey=(nodeId:string,segmentId:string)=>createHash("sha256").update(JSON.stringify([nodeId,segmentId])).digest("hex");
 const depKey=(nodeId: string|undefined,segmentId: string|undefined,fallback: string)=>nodeId&&segmentId
     ?batchSegmentKey(nodeId,segmentId):batchSegmentKey("unresolved",fallback);
@@ -84,6 +85,15 @@ function acknowledgeReport(stores:Stores,taskId:string,report:EngineBatchReport)
     // between recording a completion event and sending its report.
     stores.tasks.update(taskId,{params:{engineBatchJournalReports:pending,engineBatchJournalAcknowledged:acknowledged,engineBatchJournalPending:true}});
 }
+/** Capture the decision at completion, not on a later replay after the user
+ * may have switched takes again. Same bytes alone do not prove adoption. */
+export function completedBatchState(clip:Record<string,unknown>,childTaskId:string,output:Record<string,unknown>):"written_back"|"selection_skipped" {
+    const selected=selectedH3Take(clip);
+    return selected?.taskId===childTaskId&&selected.storageKey===output.storageKey?"written_back":"selection_skipped";
+}
+function completionReportState(payload:Record<string,unknown>):"written_back"|"selection_skipped" {
+    return payload.batchState==="selection_skipped"?"selection_skipped":"written_back";
+}
 const terminal=(task:RuntimeTask|undefined|null)=>Boolean(task&&["succeeded","failed","cancelled"].includes(task.status));
 export async function replayEngineBatchJournal(stores:Stores,planner:H3RunPlanner,task:RuntimeTask){
     if(!terminal(task)||task.params.engineBatchJournalPending!==true || !Array.isArray(task.params.engineBatchManifests))return;
@@ -98,7 +108,7 @@ export async function replayEngineBatchJournal(stores:Stores,planner:H3RunPlanne
     for(const event of stores.tasks.events(task.id)){
         if(event.type!=="clip_completed"&&event.type!=="clip_reused"&&event.type!=="specification_mismatch"&&event.type!=="h3_independent_failed")continue;
         const key=batchSegmentKey(String(event.payload.nodeId),String(event.payload.segmentId));
-        done.set(key,{key,state:event.type==="clip_completed"?"written_back":event.type==="clip_reused"?"reused":event.type==="h3_independent_failed"&&event.payload.state==="blocked"?"blocked":"failed",...(event.type==="specification_mismatch"||event.type==="h3_independent_failed"?{error:String(event.payload.message??event.payload.error??"成片规格不符").slice(0,12000)}:{})});
+        done.set(key,{key,state:event.type==="clip_completed"?completionReportState(event.payload):event.type==="clip_reused"?"reused":event.type==="h3_independent_failed"&&event.payload.state==="blocked"?"blocked":"failed",...(event.type==="specification_mismatch"||event.type==="h3_independent_failed"?{error:String(event.payload.message??event.payload.error??"成片规格不符").slice(0,12000)}:{})});
     }
     const pending={...Object.fromEntries(done),...(latest.params.engineBatchJournalReports as Record<string,EngineBatchReport>||{})};
     // A later completion event supersedes an old waiting/blocked report.
@@ -129,7 +139,13 @@ export async function replayEngineBatchJournal(stores:Stores,planner:H3RunPlanne
 }
 
 export async function reportEngineBatch(stores:Stores,taskId:string,bindings:Awaited<ReturnType<typeof registerEngineBatch>>,plan:H3Plan,state:EngineBatchReport["state"],error?:string){
-    try{persistEngineBatchReport(stores,taskId,plan,state,error);}catch{/* Observability must not fail generation. */}
+    try{
+        if(state==="written_back"){
+            const completed=[...stores.tasks.events(taskId)].reverse().find(e=>e.type==="clip_completed"&&e.payload.nodeId===plan.nodeId&&e.payload.segmentId===plan.segmentId);
+            if(completed)state=completionReportState(completed.payload);
+        }
+        persistEngineBatchReport(stores,taskId,plan,state,error);
+    }catch{return; /* Observability must not fail generation or report unverified state. */}
     const row=bindings.get(batchSegmentKey(plan.nodeId,plan.segmentId));
     if(row){
         const report:EngineBatchReport={key:row.binding.key,state,...(error?{error:error.slice(0,12000)}:{})};

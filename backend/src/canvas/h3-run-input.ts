@@ -46,7 +46,7 @@ export type H3Plan = {
     sceneDigestKeys?: string[];
     /** Effective ordered audio inputs at acceptance. Older receipts have no evidence to compare. */
     audioSelectionHash?: string;
-    nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string;
+    nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string; ordinaryH3ControlHash?: string;
     numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number] | null;
     shotSnapshot?: import("../drama/history-clip-inputs.js").ArchivedClipShots;
     continuation?: { group: string; index: number };

@@ -7,7 +7,7 @@ import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, VIDEO_RECEIPT_ARCHIVED_PHASE, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowPinFor, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
-import { registerEngineBatch,reportEngineBatch,batchSegmentKey,replayEngineBatchJournal } from "./engine-batch-journal.js";
+import { registerEngineBatch,reportEngineBatch,batchSegmentKey,replayEngineBatchJournal,completedBatchState } from "./engine-batch-journal.js";
 import { acquireLocalBatchHolds } from "./engine-batch-hold.js";
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
@@ -24,7 +24,7 @@ import {
     type H3Confirmation, type H3Plan, type H3RunInput, type H3RunPlan, type H3Segment, type PendingH3,
 } from "./h3-run-input.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
-import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
+import { effectiveTargetInput, inputHash, ordinaryH3ControlHash } from "../drama/canvas-inputs.js";
 import { diagnoseH3Clips } from "./h3-diagnose.js";
 import type { CanvasOperation } from "./project-ops.js";
 import { extractLastVideoFrame } from "../engine-contract/tail-frame.js";
@@ -261,6 +261,15 @@ export class CanvasH3Runner {
             : this.planner.prepare(normalized, mark);
         if (pins && Object.keys(pins).some(segmentId => !runPlan.plans.some(plan => plan.nodeId === normalized.nodeId && plan.segmentId === segmentId))) {
             throw workflowRevisionChanged("固定版本的 Clip 未进入运行计划");
+        }
+        // Ordinary batches also need a frozen per-Clip editing baseline. The
+        // planner may have canonicalized saved parameters (including the seed),
+        // so read the committed controls, not the pre-plan snapshot.
+        if (!preparedPlan && runPlan.plans.length) {
+            const current = this.stores.projects.get(normalized.projectId)!;
+            for (const clip of runPlan.plans) {
+                clip.ordinaryH3ControlHash = ordinaryH3ControlHash(current, clip.nodeId, clip.segmentId, runPlan.defaults);
+            }
         }
         mark("buildRunPlan");
         if (blockedPlans.length) logger.warn("H3 批量运行跳过预检未通过的 Clip", { projectId: normalized.projectId, blocked: blockedPlans.map((item) => `${item.segmentId}: ${item.reason}`) });
@@ -973,7 +982,7 @@ export class CanvasH3Runner {
                     const keepSelection = manualSelectionWins(this.segmentFor(input.projectId, plan), selectionAtStart(task, plan.nodeId, plan.segmentId));
                     this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { ...(keepSelection ? {} : { result: pending.firstPassResult, resultStorageKey: pending.firstPassStorageKey || "", cacheFingerprint: keptFingerprint }), firstPassReady: false, status: "success", runtimeTaskId: "", parentTaskId: "" });
                     const output = { url: pending.firstPassResult, storageKey: pending.firstPassStorageKey, mimeType: "video/mp4" };
-                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, cursor: planIndex + 1, pending: [], revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: pending.firstPassChildTaskId, output, fingerprint: keptFingerprint } })!;
+                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, cursor: planIndex + 1, pending: [], revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: pending.firstPassChildTaskId, output, fingerprint: keptFingerprint, batchState: completedBatchState(this.segmentFor(input.projectId, plan), pending.firstPassChildTaskId, output) } })!;
                     if (!task) throw new Error("H3 保留一采决议冲突");
                     completedByKey.set(key, { output, fingerprint: keptFingerprint, childTaskId: pending.firstPassChildTaskId });
                     this.publish(task, "task.updated");
@@ -1341,7 +1350,7 @@ export class CanvasH3Runner {
                 // receipt already proves writeback. Never reselect it over an edit.
                 if(exactHistory&&live.runtimeTaskId!==child.id){
                     const c=confirmationOf(task);
-                    const settled=this.stores.tasks.transitionH3(task.id,"running",c.revision,{status:"running",progress:Math.max(task.progress,Math.min(.99,(done.size+errors.size+1)/plans.length)),result:{...task.result,phase:"remaining",confirmation:{...c,revision:c.revision+1,cursor:done.size+errors.size+1},media:[...done.values(),output]}},{type:"clip_completed",payload:{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:child.id,output,fingerprint:cache.outputFingerprint}});
+                    const settled=this.stores.tasks.transitionH3(task.id,"running",c.revision,{status:"running",progress:Math.max(task.progress,Math.min(.99,(done.size+errors.size+1)/plans.length)),result:{...task.result,phase:"remaining",confirmation:{...c,revision:c.revision+1,cursor:done.size+errors.size+1},media:[...done.values(),output]}},{type:"clip_completed",payload:{nodeId:p.nodeId,segmentId:p.segmentId,childTaskId:child.id,output,fingerprint:cache.outputFingerprint,batchState:completedBatchState(live,child.id,output)}});
                     if(!settled)return;task=settled;
                 }else{
                     const settled=await this.settleSuccessfulClip(task,p,done.size+errors.size,plans.length,child,output,cache,[...done.values()],confirmationOf(task),false,true);
@@ -1456,7 +1465,7 @@ export class CanvasH3Runner {
             this.publish(task, "task.updated");
             return task;
         }
-        task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / count), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, pending: [], inFlight: undefined, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media, ...output } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output, fingerprint: cache.outputFingerprint } })!;
+        task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / count), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, pending: [], inFlight: undefined, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media, ...output } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output, fingerprint: cache.outputFingerprint, batchState: completedBatchState(this.segmentFor(projectId, plan), child.id, output) } })!;
         if (!task) throw new Error("H3 Clip 收口状态冲突");
         return task;
     }

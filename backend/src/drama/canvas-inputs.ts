@@ -17,6 +17,16 @@ import { productionSceneIdsForShots } from './production-layout.js';
 
 export const inputHash = (value: unknown) => crypto.createHash('sha256').update(canonicalProduction(value ?? null)).digest('hex');
 const rows = (value: any): any[] => Array.isArray(value) ? value : [];
+/** Saved controls for a new ordinary H3 run. An outgoing continuity switch
+ * belongs to its successor, not to this video's editable input. Keep the
+ * original effectiveTargetInput contract for old frozen production receipts. */
+export function ordinaryH3ControlHash(project: CanvasProject, nodeId: string, segmentId: string, defaults: Record<string, unknown>) {
+    const input = effectiveTargetInput(project, nodeId, segmentId, defaults);
+    const params = { ...input.params };
+    for (const key of ["tailFrameContinuation", "videoContinuation", "motionContextEnabled"]) delete params[key];
+    return inputHash({ ...input, params });
+}
+
 export const hasExecutableH3Prompt = (value: unknown) => {
     const prompt = String(value || "").trim();
     if (!prompt || /^DRAFT\b/m.test(prompt)) return false;

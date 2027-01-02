@@ -12,7 +12,7 @@ import { productionNumbering } from "@basketikun/canvas-agent/drama/production-c
 import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
 import { resolveSharedAssetNode, type AssetNode } from "@basketikun/canvas-agent/shared-asset-reference";
-import { effectiveTargetInput, inputHash } from "./drama/canvas-inputs.js";
+import { effectiveTargetInput, inputHash, ordinaryH3ControlHash } from "./drama/canvas-inputs.js";
 import { h3Defaults } from "./canvas/h3-run-input.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -1560,11 +1560,15 @@ export class BackendDatabase {
             return { project: this.getCanvasProject(binding.projectId)!, log, operations };
         }
         if (currentTaskId && currentTaskId !== task.id) return null;
-        const frozenHash = recordOf(recordOf(task.input).params).canvasControlHash || recordOf(recordOf(task.input).params).canvasInputHash;
+        const inputParams = recordOf(recordOf(task.input).params);
+        const frozenHash = inputParams.canvasControlHash || inputParams.canvasInputHash;
+        const ordinaryHash = inputParams.ordinaryH3ControlHash;
         const defaults = this.canvasEditorDefaults(binding.projectId);
         let inputOutdated = false;
-        if (frozenHash && !historyOnly) {
-            try { inputOutdated = frozenHash !== inputHash(effectiveTargetInput(project, binding.nodeId, binding.segmentId, defaults)); }
+        if ((frozenHash || ordinaryHash) && !historyOnly) {
+            try { inputOutdated = ordinaryHash
+                ? ordinaryHash !== ordinaryH3ControlHash(project, binding.nodeId, binding.segmentId, defaults)
+                : frozenHash !== inputHash(effectiveTargetInput(project, binding.nodeId, binding.segmentId, defaults)); }
             catch { inputOutdated = true; }
         }
         const terminalStatus = historyOnly || task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";

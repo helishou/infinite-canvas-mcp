@@ -1776,6 +1776,9 @@ test('ordinary H3 independent queue preserves a newer selected take and isolates
     await f.wait(()=>f.stores.tasks.events(parent.id).filter(e=>e.type==='clip_completed').length===2);
     assert.equal(f.segment('b').resultStorageKey,selected.storageKey);
     assert.ok((f.segment('b').results as any[]).some(r=>r.taskId===f.children[1]));
+    const {batchSegmentKey,replayEngineBatchJournal}=await import('./engine-batch-journal.js');
+    const bKey=batchSegmentKey('n','b');
+    assert.equal(f.reports.find(r=>r.key===bKey)?.state,'selection_skipped','a candidate archived after a newer manual selection is not an adopted take');
     assert.equal(f.segment('c').resultStorageKey,f.children[2]);
     assert.equal(f.children.length,3,'unknown original blocks further preadmission');
     assert.ok(f.reports.some(r=>r.state==='reconciling'));
@@ -1786,6 +1789,46 @@ test('ordinary H3 independent queue preserves a newer selected take and isolates
     assert.equal(done.status,'failed');assert.equal((done.result?.clipFailures as any[]).length,1);
     assert.equal(f.segment('a').status,'error');assert.equal(f.segment('d').resultStorageKey,f.children[3]);
     assert.equal(f.segment('b').resultStorageKey,selected.storageKey);
+    // Even terminal replay must not relabel the archived candidate as adopted.
+    f.reports.length=0;
+    f.stores.tasks.update(parent.id,{params:{engineBatchJournalPending:true,engineBatchJournalAcknowledged:{},engineBatchJournalReports:{}}});
+    await replayEngineBatchJournal(f.stores,new H3RunPlanner(f.stores),f.stores.tasks.get(parent.id)!);
+    assert.equal(f.reports.find(r=>r.key===bKey)?.state,'selection_skipped');
+    assert.equal(f.segment('b').resultStorageKey,selected.storageKey);
+    assert.equal(f.children.length,4);
+});
+
+test('batch writeback reports edited inputs as a candidate and freezes the original adoption outcome',async t=>{
+    const f=await independentQueueFixture(t,['a','b']);
+    const parent=f.runner.start({projectId:'p',nodeId:'n',segmentIds:['a','b'],executionOnly:true,forceRegenerate:true},'independent-edited-input');
+    await f.wait(()=>f.children.length===2);
+    f.stores.projects.applyOperations('p',undefined,[
+        {type:'update_h3_segment',nodeId:'n',segmentId:'a',patch:{prompt:'Edited after admission'}},
+        {type:'update_h3_segment',nodeId:'n',segmentId:'b',patch:{tailFrameContinuation:true,videoContinuation:false}},
+    ],{runtimeWrite:true});
+    for(const child of f.children)f.completeChild(child);
+    const done=await f.settle(parent.id);
+    assert.equal(done.status,'succeeded',done.error||'');
+    assert.equal(f.segment('a').prompt,'Edited after admission');
+    assert.equal(f.segment('a').inputOutdated,true);
+    assert.ok(!f.segment('a').resultStorageKey);
+    assert.ok((f.segment('a').results as any[]).some(r=>r.taskId===f.children[0]));
+    assert.equal(f.segment('b').resultStorageKey,f.children[1],"outgoing continuity is not a change to this clip's own input");
+    assert.equal(f.segment('b').inputOutdated,false);
+    const {batchSegmentKey,replayEngineBatchJournal}=await import('./engine-batch-journal.js');
+    const aKey=batchSegmentKey('n','a'),bKey=batchSegmentKey('n','b');
+    assert.equal(f.reports.find(r=>r.key===aKey)?.state,'selection_skipped');
+    assert.equal(f.reports.find(r=>r.key===bKey)?.state,'written_back');
+    // A later user selection cannot change the original completion receipt.
+    const later=f.stores.media.store(Buffer.from('later selection'),{name:'later.mp4',mimeType:'video/mp4',category:'output'});
+    f.stores.projects.applyOperations('p',undefined,[{type:'update_h3_segment',nodeId:'n',segmentId:'b',patch:{historySelectionId:'later',resultStorageKey:later.storageKey,result:f.stores.media.url(later)}}],{runtimeWrite:true});
+    f.reports.length=0;
+    f.stores.tasks.update(parent.id,{params:{engineBatchJournalPending:true,engineBatchJournalAcknowledged:{},engineBatchJournalReports:{}}});
+    await replayEngineBatchJournal(f.stores,new H3RunPlanner(f.stores),f.stores.tasks.get(parent.id)!);
+    assert.equal(f.reports.find(r=>r.key===aKey)?.state,'selection_skipped');
+    assert.equal(f.reports.find(r=>r.key===bKey)?.state,'written_back');
+    assert.equal(f.segment('b').resultStorageKey,later.storageKey);
+    assert.equal(f.children.length,2);
 });
 
 test('same-queue video chain admits an independent Clip immediately and unlocks only the exact predecessor',async t=>{
