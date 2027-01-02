@@ -3231,14 +3231,24 @@ export class BackendDatabase {
             }));
     }
     listPendingFolderBatchReportIds(afterId:string,limit:number) {
-        return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
-            JOIN tasks t ON t.id=c.task_id WHERE c.task_id>?
-            AND t.status IN ('succeeded','failed','cancelled')
-            AND c.state<>'pending'
+        // 驱动表必须是 folder_capture_intents（小表、游标走 PK）：先取候选窗口，再逐 id
+        // 探 tasks。写成单条 JOIN 时 SQLite 会选 tasks 全表扫（id>'' 覆盖全部行），对每个
+        // task 解压 input_json 后才探测空意图表——每 3 秒白烧数秒主线程，事件循环被占满，
+        // 前端查询全部排队（制作台一直「查询中」）。
+        const candidates = this.db.prepare(`SELECT task_id id, state FROM folder_capture_intents
+            WHERE state<>'pending' AND task_id>? ORDER BY task_id LIMIT ?`).all(afterId,limit) as Array<{id:string;state:string}>;
+        if(!candidates.length)return[];
+        const probe = this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
+            JOIN tasks t ON t.id=c.task_id WHERE t.status IN ('succeeded','failed','cancelled')
             AND json_extract(stored_json_text(t.input_json),'$.folderBatchJournal.binding.id') IS NOT NULL
-            AND (coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedCaptureState'),'')<>c.state
-                OR coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedTaskStatus'),'')<>t.status)
-            ORDER BY c.task_id LIMIT ?`).all(afterId,limit).map(row=>String(row.id));
+            AND (coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedCaptureState'),'')<>?
+                OR coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedTaskStatus'),'')<>t.status)`);
+        const ids:string[]=[];
+        for(const candidate of candidates){
+            const row=probe.get(candidate.id,candidate.state,candidate.state) as {id?:string}|undefined;
+            if(row?.id)ids.push(String(row.id));
+        }
+        return ids;
     }
     listFolderCapturePending(limit:number) {
         return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
