@@ -1503,7 +1503,10 @@ export function applySourceSeconds(info: EngineModelInfo, values: Record<string,
 export function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean, registered?: string[]) {
     const fieldIds = (role: string) => engineVideoFieldIds(info, role);
     const widths = fieldIds("width"), heights = fieldIds("height");
-    const tier = isH3 ? input.params?.[H3_WORKFLOW_RESOLUTION_TIER] : undefined;
+    // MAGI-2 与 H3 共用剧目级分辨率档位（__canvasH3ResolutionTier 走 h3VideoSettings 的
+    // selectedVideoParams 下发），不区分家族会导致 MAGI-2 静默落到引擎默认尺寸（608x352）。
+    const magi2 = info.family === "magi2";
+    const tier = isH3 || magi2 ? input.params?.[H3_WORKFLOW_RESOLUTION_TIER] : undefined;
     delete values[H3_WORKFLOW_RESOLUTION_TIER];
     delete values[H3_WORKFLOW_RESOLUTION_RATIO];
     const accepted = isDramaVideoResolutionTier(tier)
@@ -1520,7 +1523,7 @@ export function engineVideoOutput(input: CanvasVideoGenerationInput, info: Engin
     const selectedInCanvas = values[H3_EXPLICIT_WORKFLOW_SIZE] === true;
     delete values[H3_EXPLICIT_WORKFLOW_SIZE]; // Internal H3 preference, never sent to an engine.
     const explicitSize = isH3 ? parseVideoPixelSize(input.size ?? input.params?.size) : null;
-    const explicit = isH3
+    const explicit = isH3 || magi2
         ? (accepted ? { width: accepted.width, height: accepted.height } : null)
             ?? explicitSize ?? (selectedInCanvas && widths[0] && heights[0] ? mapped : null)
         : null;

@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- MAGI-2 (Tela family) video generation inherits the drama resolution tier: choose a tier such as 480p and confirm the Media2API request uses the tier's pixel size (e.g. 864x480) instead of silently falling back to the engine default 608x352; clearing the tier also removes stale width/height fields so the engine applies its own defaults.
+
 - Storyboard segment editor: previous/next buttons and in-editor keyboard navigation follow the visible All, Changed Inputs, or Archived list. Verify skipped segments, endpoint disabling, and draft retention; formal segment numbering stays unchanged.
 
 - File project direct Jianying delivery: close Jianying, choose its local draft directory and review measured current selections before creating an independent version. Verify the new registered draft contains the exact video byte hashes, source evidence, authored subtitle timing and unresolved-dialogue report; existing drafts and source media remain unchanged. A ZIP remains available; no MP4 composition is required.
