@@ -4211,6 +4211,22 @@ export class EpisodeProductionService {
             try { return action(); }
             finally { onStage?.(name, Math.round(performance.now() - startedAt)); }
         };
+        const archiveCanvasId=this.episodeInfo(episodeId).canvasId;
+        const archiveCanvas=archiveCanvasId ? this.db.getCanvasProject(archiveCanvasId) : undefined;
+        const archiveOwner={kind:this.ownerKind,id:episodeId};
+        const archivedTargets=archiveCanvas?[...segmentExecutionTargets(archiveCanvas.nodes,archiveOwner)].filter(([,row])=>row.clip.archived===true).map(([id])=>id):[];
+        const archiveBasis=(data:EpisodeProductionData,id:string)=>{
+            const group=data.clipGroups.find(g=>g.id===id);
+            const director=data.director,source=director?.source;
+            const ids=new Set(group?.shotIds??[]);
+            const segment=clipRows(source?.segments).find(row=>row.id===id);
+            const {state:_runtime,...creativeSegment}=segment??{};
+            return canonicalProduction({membership:group?.shotIds,segment:creativeSegment,
+                shots:clipRows(source?.shots).filter(row=>ids.has(row.id)),shotInputs:[...ids].map(shot=>director?.shotInputs?.[shot]),
+                keyframes:[...ids].map(shot=>data.keyframes[shot]),legacyShots:data.shots.filter(shot=>ids.has(shot.id)),
+                incoming:(director?.boundaries??[]).filter(b=>b.to===id)});
+        };
+        const archivedBases=new Map(archivedTargets.map(id=>[id,archiveBasis(record.draft,id)]));
         const draft = measure("candidate_draft_clone", () => structuredClone(record.draft));
         const published = record.published ? measure("candidate_published_clone", () => structuredClone(record.published)) : null;
         const addressedEdits = input.ops.filter(isAddressedClipEdit);
@@ -4632,6 +4648,7 @@ export class EpisodeProductionService {
             const projectId = this.episodeInfo(episodeId).canvasId;
             if (projectId) measure("shared_asset_validation", () => validateSharedAssetPlanSources(this.db, projectId, draft.director!, true, previousDirector));
         }
+        for(const [id,basis] of archivedBases)if(archiveBasis(draft,id)!==basis)throw Error("段已归档，只读；请先取消归档："+id);
         return { draft, published, directPromptWrites, identityPicturePreview, sceneBatchReceipt, pictureDiagnostics: [...selectionDiagnostics, ...pictureDiagnostics] };
     }
 
@@ -5958,6 +5975,7 @@ export class EpisodeProductionService {
             if (!group || group.nodeId !== op.nodeId || log.segmentId !== group.segmentId || !targets.some(target => target.targetId === op.targetId && target.segmentId === group.segmentId)) throw new Error("历史视频不属于这个正式 Clip");
             const clip = (Array.isArray(metadata.segments) ? metadata.segments as Record<string, unknown>[] : []).find(clip => clip.id === group.segmentId);
             if (!clip) throw new Error("找不到当前正式 Clip");
+            if(clip.archived===true)throw Error("段已归档，只读；请先取消归档："+op.targetId);
             if (!String(media.mimeType).startsWith("video/")) throw new Error("Clip 历史结果必须是视频");
             const active = selectedH3Take(clip);
             const alreadyActive = (clip.status === "success" || (clip.historySelectionId && active?.source === "restore")) && clip.resultStorageKey === op.storageKey

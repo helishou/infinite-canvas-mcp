@@ -425,6 +425,7 @@ export function selectFolderVideo(root:string,episodeId:string,clipId:string,sel
             return {writes:0};
         }
         if(project.episodes[episodeId].archivedAt)throw Error("分集已归档，只读；请先取消归档："+episodeId);
+        if(Object.values(project.episodes[episodeId].sceneRecords).some(scene=>scene.clips.some(clip=>clip.id===clipId&&clip.archived===true)))throw Error("段已归档，只读；请先取消归档："+clipId);
         const before=project.inputHashes[relative];
         if(typeof basis==="string"?before!==basis:folderSelectionVersion(project,episodeId,clipId)!==basis.selectionVersion)throw new FolderEditConflict([relative+"#"+clipId]);
         const next=JSON.stringify({...project.episodes[episodeId].selections,[clipId]:selection},null,2)+"\n";

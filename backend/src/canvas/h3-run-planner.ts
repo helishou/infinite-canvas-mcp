@@ -907,10 +907,14 @@ export class H3RunPlanner {
         const metadata = recordOf(node.metadata);
         const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
         if (!segments.length) return [];
+        const firstPending=segments.findIndex(s=>s.archived!==true&&!s.result);
+        const firstActive=segments.findIndex(s=>s.archived!==true);
+        if(!input.segmentId&&input.segmentIndex===undefined&&firstActive<0)return [];
         const selected = input.segmentId
             ? segments.findIndex((segment) => String(segment.id || "") === input.segmentId)
-            : input.segmentIndex ?? Math.max(0, segments.findIndex((segment) => !segment.result));
+            : input.segmentIndex ?? (firstPending>=0?firstPending:firstActive);
         if (selected < 0) throw new Error("找不到所选 Clip，请刷新画布后重试");
+        if(segments[selected]?.archived===true&&(input.segmentId||input.segmentIndex!==undefined))throw Error("段已归档，只读；请先取消归档："+segments[selected].id);
         let end = input.endSegmentId ? segments.findIndex(segment => segment.id === input.endSegmentId) : segments.length - 1;
         if (end < selected) throw new Error("连续组结束 Clip 不存在或早于起点");
         const defaults = this.clips.defaults(input.runPlan?.defaults);
@@ -930,6 +934,7 @@ export class H3RunPlanner {
         if (runGroup) end = Math.min(end, group!.tail);
         const runSequence = input.runFromCurrent === true || runGroup;
         const indices = runSequence ? segments.map((_, index) => index).filter((index) => index >= selected && index <= end) : [selected];
+        if(indices.some(i=>segments[i]?.archived===true&&(motionContext(i)||i>0&&motionContext(i-1))))throw Error("连续组包含归档段，请先取消归档或调整生成范围");
         if (runSequence && input.skipCompleted && indices.some((index) => index < end && motionContext(index))) {
             throw new Error("V15 潜空间续写不能跳过已完成 Clip，请从连续组首段重新运行。");
         }
@@ -940,7 +945,7 @@ export class H3RunPlanner {
             while (groupHead > 0 && motionContext(groupHead - 1)) groupHead--;
             continuationIndex = selected - groupHead;
         }
-        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !this.matchesCompletedOutput(
+        return indices.filter((index) => segments[index]&&segments[index].archived!==true).filter((index) => !input.skipCompleted || !this.matchesCompletedOutput(
             this.clips, input, { nodeId: String(node.id || ""), segmentId: String(segments[index].id || ""), segmentIndex: index }, segments[index], false,
         )).map((segmentIndex) => {
             const segment = segments[segmentIndex];

@@ -75,6 +75,10 @@ export type FolderProject = {
     /** Exact decoded authoring sources, captured together with their input hashes. */
     sourceFiles?:Record<string,string>;
 };
+export function folderClipArchived(project:FolderProject,episodeId:string,clipId:string):boolean {
+    const ep=project.episodes[episodeId];
+    return Boolean(ep?.scenes.some(id=>ep.sceneRecords[id].clips.some(c=>c.id===clipId&&c.archived===true)));
+}
 /** The portable authoring source owns overrides; a request may explicitly override them. */
 export function folderSavedVideoModel(project:FolderProject,episodeId:string,clipId:string):string|undefined {
     const ep=project.episodes[episodeId];

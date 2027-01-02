@@ -4360,6 +4360,14 @@ test("duration-only Shot patch projects new boundary timecodes into the saved Cl
     assert.equal(live().prompt, prompt.replace("00:05.000", "00:06.000"));
     assert.equal(live().promptCustom, true);
     assert.equal(formalClipScheduleIssue(saved.draft.director!.source, "seg1", live().prompt), undefined);
+    f.db.applyCanvasProjectOperations(projectId, Number(canvas().revision), [{type:"update_h3_segment",nodeId:group.nodeId!,segmentId:group.segmentId!,patch:{archived:true}}]);
+    const archivedRevision=f.episode.get("ep").revision;
+    await assert.rejects(async()=>f.episode.edit("ep",{operationId:"archived-shot-change",expectedRevision:archivedRevision,ops:[{type:"patch_director_source",entity:"shot",id:"s1",patch:{duration_frames:168}}]}),/段已归档/);
+    assert.equal(live().duration,6);
+    assert.equal(f.episode.get("ep").revision,archivedRevision);
+    f.db.applyCanvasProjectOperations(projectId, Number(canvas().revision), [{type:"update_h3_segment",nodeId:group.nodeId!,segmentId:group.segmentId!,patch:{archived:false}}]);
+    await f.episode.edit("ep",{operationId:"unarchived-shot-change",expectedRevision:f.episode.get("ep").revision,ops:[{type:"patch_director_source",entity:"shot",id:"s1",patch:{duration_frames:168}}]});
+    assert.equal(live().duration,7);
 });
 
 test("live formal picture on a verified historical source follows canonical bytes; explicit archived pin and unrelated source do not", t=>{

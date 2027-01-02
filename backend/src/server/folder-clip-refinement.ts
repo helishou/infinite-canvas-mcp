@@ -3,7 +3,7 @@ import path from "node:path";
 import {randomUUID} from "node:crypto";
 import {z} from "zod";
 import type {Stores} from "../stores/index.js";
-import {readFolderProject,resolveFolderPath,folderSavedVideoModel,folderSavedVideoSize,hashFolderFile,type FolderProject} from "@basketikun/canvas-agent/drama/folder-project";
+import {readFolderProject,resolveFolderPath,folderSavedVideoModel,folderSavedVideoSize,folderClipArchived,hashFolderFile,type FolderProject} from "@basketikun/canvas-agent/drama/folder-project";
 import {appendFolderHistory,folderClipInput,folderExecutionHash,importFolderVideo,preserveFolderSelection,readFolderHistory,type FolderTake} from "@basketikun/canvas-agent/drama/folder-execution";
 import {folderSelectionVersion,folderSelectionCommitted,selectFolderVideo,FolderEditConflict,applyFolderEditPlan,pendingFolderJournals,type FolderEditPlan} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {createH3NodeMetadata,isH3NodeType} from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
@@ -121,6 +121,7 @@ export class FolderClipRefinement {
         }
         const initial=this.project(session);
         if(action!=="candidates"&&initial.episodes[t.episodeId]?.archivedAt)throw Error("分集已归档，只读；请先取消归档："+t.episodeId);
+        if(action!=="candidates"&&folderClipArchived(initial,t.episodeId,t.clipId))throw Error("段已归档，请先取消归档："+t.clipId);
         const load=()=>settings.get(id) as Workspace|undefined;
         const describe=(w:Workspace,p:FolderProject)=>({episodeId:w.episodeId,clipId:w.clipId,workspaceId:w.workspaceId,nodeId:w.nodeId,segmentId:w.segmentId,seedHash:w.seedHash,inputHash:this.basis(p,t),selectionVersion:folderSelectionVersion(p,t.episodeId,t.clipId)});
         if(action==="open"){

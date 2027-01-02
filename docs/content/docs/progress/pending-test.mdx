@@ -21,7 +21,7 @@ description: Implemented changes that still need manual verification
 
 - File Studio asset-pack export uses the selected episodes, exact compiled prompts and digest-verified ordered Pictures in the existing MMX director-pack format. No source modification or model calls. Unsupported fractional FPS, mixed output sizes or non-frame-aligned shot timings are reported rather than silently converted; the original Studio can import packs into empty file episodes.
 
-- Folder Studio segment archive and restore use the formal file project, including batch actions. Archived Clips are hidden from the normal list, remain in the episode and preview, and do not invalidate selected video inputs.
+- Folder Studio segment archive and restore use the formal file project, including batch actions. Archived Clips are read-only and hidden from the normal list; preview and history remain available. Verify direct edits, new generation and changing the selected video require explicit unarchive.
 
 - File-project review and delivery: continuous preview stays the default. Explicitly compose a complete measured episode into MP4; review historical/unknown selections, recover the original attempt after reopening, and verify the portable exports MP4 and digest receipt. Source selections and generation tasks must stay unchanged. No automatic composition.
 

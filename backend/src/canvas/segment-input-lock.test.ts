@@ -202,14 +202,14 @@ test("集成：replace_h3_segments 投影不能覆盖锁定段，省略的锁/�
     assert.equal(seg.archivedAt, "2027-01-01T13:00:00.000Z");
 });
 
-test("集成：未锁定归档段在 replace 投影后仍保持归档（投影不得复活）", () => {
+test("集成：归档段即使未锁定也保留创作输入", () => {
     const { project } = h3Project({ inputLocked: false, archived: true });
     applyCanvasProjectOperations(project, [{
         type: "replace_h3_segments", nodeId: "h3-node",
         segments: [{ id: "clip-1", prompt: "普通投影更新" }],
     }]);
     const seg = segmentOf(project);
-    assert.equal(seg.prompt, "普通投影更新", "未锁定段输入允许更新");
+    assert.equal(seg.prompt, "原始提示词", "归档段输入禁止更新");
     assert.equal(seg.archived, true, "归档态不被投影重置");
 });
 
@@ -229,4 +229,31 @@ test("集成：update_node 干净整段省略控制位时继承锁与归档，�
     assert.equal(seg.prompt, "原始提示词", "锁定段创作输入仍以旧值为准");
     assert.equal(seg.inputLocked, true);
     assert.equal(seg.archived, true);
+});
+
+test("archived clip rejects direct authoring and mixed restore, retains current selection, allows history append", async()=>{
+    const {project}=h3Project({archived:true,inputOutdated:true});
+    const {prepareClientCanvasOperation}=await import("./operation-authority.js");
+    const op=(patch:Record<string,unknown>)=>({type:"update_h3_segment",nodeId:"h3-node",segmentId:"clip-1",patch});
+    assert.throws(()=>prepareClientCanvasOperation(project,op({prompt:"new"})),/段已归档/);
+    assert.throws(()=>prepareClientCanvasOperation(project,op({archived:false,prompt:"new"})),/段已归档/);
+    applyCanvasProjectOperations(project,[op({prompt:"new",resultStorageKey:"video:new",inputOutdated:false,results:[{storageKey:"video:old.mp4"},{storageKey:"video:new"}]})]);
+    assert.equal(segmentOf(project).prompt,"原始提示词");
+    assert.equal(segmentOf(project).resultStorageKey,"video:old.mp4");
+    assert.equal(segmentOf(project).inputOutdated,true);
+    assert.equal(segmentOf(project).results.length,2);
+    assert.throws(()=>applyCanvasProjectOperations(project,[{type:"delete_h3_segment",nodeId:"h3-node",segmentId:"clip-1"}]),/段已归档/);
+    const restore=op({archived:false});
+    prepareClientCanvasOperation(project,restore);applyCanvasProjectOperations(project,[restore]);
+    applyCanvasProjectOperations(project,[op({prompt:"unarchived"})]);
+    assert.equal(segmentOf(project).prompt,"unarchived");
+});
+
+test("H3 planner refuses explicit archived target and skips archived independent members",async()=>{
+    const {project,node}=h3Project({archived:true,result:undefined});
+    node.metadata.segments.push({...node.metadata.segments[0],id:"clip-2",archived:false} as any);
+    const {H3RunPlanner}=await import("./h3-run-planner.js");
+    const planner=new H3RunPlanner({settings:{get:()=>({})}} as never);
+    assert.throws(()=>planner.planNode(project.nodes[0],{projectId:"canvas-1",segmentId:"clip-1"}),/段已归档/);
+    assert.deepEqual(planner.planNode(project.nodes[0],{projectId:"canvas-1",runFromCurrent:true}).map(p=>p.segmentId),["clip-2"]);
 });

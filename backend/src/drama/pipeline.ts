@@ -2049,6 +2049,7 @@ export class DramaPipeline {
             if (this.segmentQueueReader?.readPromptInputs) {
                 inputs ??= this.segmentQueueReader.readPromptInputs(episodeId,undefined,strict);
                 const input = inputs.get(segmentId);
+                if(input?.issue?.code==="CLIP_ARCHIVED"){if(delivery)continue;throw Error("段已归档，请先取消归档："+segmentId);}
                 if (strict) {
                     if (!input?.clipId || !input.nodeId || !input.contentFingerprint || !input.executionFingerprint || input.projectId !== owner?.canvas_id) {
                         blockers.push({targetId:segmentId,code:"EXECUTION_ONLY_INPUT_UNVERIFIED",message:"缺少唯一正式 Clip 或内容指纹",action:"sync_storyboard"}); continue;
@@ -2084,12 +2085,14 @@ export class DramaPipeline {
             if (matches.length !== 1 || !matches[0]?.id) {
                 throw new Error(`GENERATE_SEGMENTS_CANVAS_SEGMENT_NOT_FOUND: 第 ${index + 1} 段找不到唯一画布段（制作段 ${segmentId}）`);
             }
+            if(matches[0].archived===true&&delivery)continue;
             const issue = segmentVideoPreflight(matches[0]);
             if (issue) throw new Error(`GENERATE_SEGMENTS_${issue.code}: 第 ${index + 1} 段 ${issue.message}`);
             prepared.push({ index, segmentId, canvasSegmentId: String(matches[0].id),
                 ...(active && cancelledTaskId ? { cancelled: { row: active, taskId: cancelledTaskId } } : {}) });
         }
         if (strict && blockers.length) return blocked(blockers);
+        if(!prepared.length)throw Error("没有未归档且可生成的段");
         const executionParams: Record<string,unknown> = {};
         if (strict) {
             if (delivery?.model) Object.assign(executionParams,{selectedVideoModel:delivery.model,selectedVideoModelEnabled:true});
@@ -4396,6 +4399,7 @@ export class DramaPipeline {
         let scopedWriterFingerprint: string | undefined;
         if (scopedSegment) {
             const target = this.findCanvasSegment(canvasNodes, scopedSegment);
+            if(target?.archived)throw Error("段已归档，请先取消归档："+scopedSegment);
             if (!target) throw new Error(`SEGMENT_PROMPT_TARGET_MISMATCH: 段 ${scopedSegment} 缺少唯一的画布 Clip，未提交写作`);
             // Preserve the source and Clip identity used by this paid request.
             // Legacy jobs without a fingerprint still have to prove the exact target.
@@ -4430,7 +4434,7 @@ export class DramaPipeline {
         const pendingSegments = segments.filter((segment, index) => {
             if (only && !only.has(index) || scopedSegment && String(segment.id) !== scopedSegment) return false;
             const target = this.findCanvasSegment(canvasNodes, String(segment.id));
-            return Boolean(target && (options.forceRewrite || !isH3Prompt(target.prompt)));
+            return Boolean(target && !target.archived && (options.forceRewrite || !isH3Prompt(target.prompt)));
         });
         if (!segments.length) throw new Error("PROMPTS_NO_SEGMENTS: 制作稿还没有可写提示词的段");
         const promptOpts = this.optionsOf(dramaId);
@@ -5157,6 +5161,7 @@ export class DramaPipeline {
         segments.forEach((segment, index) => {
             const productionSegId = String(segment.id || "");
             if (kind === "segment_video") {
+                if(projected.get(productionSegId)?.clip.archived===true){skipped++;return;}
                 const canvasSegmentId = canvasSegById.get(productionSegId) || "";
                 if (!canvasSegmentId) {
                     this.store.log(dramaId, `段 ${index + 1} 已列入视频队列，等待同步到唯一的画布 Clip`, "warn", episodeId);
@@ -5261,6 +5266,7 @@ export class DramaPipeline {
         if (targets.length !== 1 || !targets[0]?.clip.id) {
             throw new Error(`SEGMENT_VIDEO_TARGET_MISMATCH: 画布找不到唯一对应制作段 ${segmentId} 的 Clip，未提交`);
         }
+        if(targets[0].clip.archived===true)throw Error("CLIP_ARCHIVED: 段已归档，请先取消归档："+segmentId);
         return { canvas, h3Node: targets[0].node, canvasSegment: targets[0].clip, currentIssue: input?.issue };
     }
 
@@ -7538,7 +7544,7 @@ export class DramaPipeline {
         return den > 0 && num > 0 ? num / den : 24;
     }
 
-    private findCanvasSegment(nodes: Array<Record<string, any>>, productionSegmentId: string): { nodeId: string; segmentId: string; prompt: string; referenceBindings: unknown[]; refItems: unknown[]; taskMode: string; h3CharacterGroups?: unknown; expectedFields: Record<string, unknown> } | null {
+    private findCanvasSegment(nodes: Array<Record<string, any>>, productionSegmentId: string): { nodeId: string; segmentId: string; prompt: string; archived?:boolean; referenceBindings: unknown[]; refItems: unknown[]; taskMode: string; h3CharacterGroups?: unknown; expectedFields: Record<string, unknown> } | null {
         let result: ReturnType<DramaPipeline["findCanvasSegment"]> = null;
         for (const node of nodes) {
             const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments : [];
@@ -7549,7 +7555,7 @@ export class DramaPipeline {
                     result = {
                         nodeId: String(node.id),
                         segmentId: String(cs.id),
-                        prompt: String(cs?.prompt || ""),
+                        prompt: String(cs?.prompt || ""),archived:cs.archived===true,
                         expectedFields: {
                             ...(typeof cs.prompt === "string" ? { prompt: cs.prompt } : {}),
                             productionClipProjection: cs.productionClipProjection,

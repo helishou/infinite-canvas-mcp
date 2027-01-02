@@ -530,8 +530,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             res.json({ok:true,...snapshot(s,load(s,true)),receipt});
         }catch(error){handle(res,error);}
     });
-    // Both flags are persisted on the same formal Clip. Archive is only a
-    // display flag; input-lock is enforced in the shared edit transaction.
+    // Both flags are persisted on the same formal Clip; archived Clips are read-only.
     const segmentFlag=(flag:"archived"|"inputLocked",stamp:"archivedAt"|"inputLockedAt")=>(req:Request,res:Response)=>{
         try{
             const basis={episodeId:folderIdSchema,segmentIds:z.array(folderIdSchema).min(1),expected:z.record(folderIdSchema,z.boolean())};
@@ -549,6 +548,12 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     if(!Object.hasOwn(input.expected,c.id))throw Error("Missing segment "+flag+" edit basis: "+c.id);
                     if(current!==input.expected[c.id]&&current!==enabled)throw new FolderEditConflict(["Clip "+flag+": "+c.id]);
                     if(current===enabled)return c;
+                    if(flag==="archived"&&enabled){
+                        const active=new Set(["pending","waiting-tailframe","submitting","running","capturing","reconciling","registered","queued","awaiting_confirmation"]);
+                        const plans=production?.status(p);
+                        if(plans&&"runs" in plans&&plans.runs.some(run=>run.rows.some(row=>row.episodeId===ep.id&&row.clipId===c.id&&active.has(row.state)))||execution?.queue(p).some(row=>row.episodeId===ep.id&&row.clipId===c.id&&active.has(row.state)))throw Error("请等待本段任务结束后再归档："+c.id);
+                    }
+                    if(c.archived===true&&flag==="inputLocked")throw Error("段已归档，请先取消归档："+c.id);
                     changed=true;
                     const next={...c,[flag]:enabled};
                     if(enabled)next[stamp]=new Date().toISOString();else delete next[stamp];

@@ -98,6 +98,7 @@ function planClipPromptWrite(
     if (!target || !nodeId || !segmentId) missingClip(ctx, targetId);
     if (target.nodeId !== nodeId || target.segmentId !== segmentId) throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
     const segment = target.clip;
+    if(segment.archived===true)throw Error("段已归档，只读；请先取消归档："+targetId);
     if (op.expectedPromptBasis && (!draft.director || clipPromptBasis(draft.director.source,targetId,project,nodeId,segment,ctx.db).basis !== op.expectedPromptBasis)) {
         throw new ProductionValidationError([{code:"CLIP_PROMPT_BASIS_CHANGED",targetId,path:"segments."+targetId,
             severity:"error",message:"本段正文、分镜或参考基线已变化，整批未提交；请核对该段后再保存",

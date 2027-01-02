@@ -16,7 +16,7 @@ import { resolveVideoEngineTarget, normalizeWorkflowEngineUrl } from "../canvas/
 import { configuredModelCatalog, resolveConfiguredModelIdentity, resolveModelScript } from "../canvas/model-workflow.js";
 import { checkVideoPromptLength, videoCapabilitiesOf } from "../canvas/model-video-capability.js";
 import { archivedVideoReceipt, videoSubmissionNeedsReconciliation } from "../canvas/video-submission-recovery.js";
-import { readFolderProject, resolveFolderPath, hashFolderFile, folderSavedVideoModel,folderSavedVideoSize, folderIdSchema, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
+import { readFolderProject, resolveFolderPath, hashFolderFile, folderSavedVideoModel,folderSavedVideoSize,folderClipArchived, folderIdSchema, type FolderProject } from "@basketikun/canvas-agent/drama/folder-project";
 import { appendFolderHistory, folderClipInput, folderExecutionHash, folderExecutionInputSchema, importFolderVideo, preserveFolderSelection, readFolderHistory, type FolderAttempt, type FolderTake, type FolderExecutionInput } from "@basketikun/canvas-agent/drama/folder-execution";
 import {extractLastVideoFrame,inspectTailFrame} from "../engine-contract/tail-frame.js";
 import {assertFolderContinuityExecutable} from "@basketikun/canvas-agent/drama/folder-continuity";
@@ -164,6 +164,7 @@ export class FolderExecutionService {
     async preview(project:FolderProject,request:z.infer<typeof folderPreviewInput>){return this.previewInput(project,this.resolveChoice(project,request),true);}
     private async previewInput(project:FolderProject,request:z.infer<typeof choice>,resolveTail:boolean){
         if(project.episodes[request.episodeId]?.archivedAt)throw Error("分集已归档，只读；请先取消归档："+request.episodeId);
+        if(folderClipArchived(project,request.episodeId,request.clipId))throw Error("段已归档，只读；请先取消归档："+request.clipId);
         assertFolderContinuityExecutable(project,request.episodeId,request.clipId,{allowTailFrame:true});
         // A freshly loaded project object is immutable for this preview pass;
         // one episode audit is shared across all target previews in the batch.
@@ -373,6 +374,7 @@ export class FolderExecutionService {
             if(pendingFolderJournals(p.root).length)throw Error("An unfinished authoring transaction exists; finish it before admission");
             p=fresh(p);
             if(p.episodes[request.episodeId]?.archivedAt)throw Error("分集已归档，只读；请先取消归档："+request.episodeId);
+            if(folderClipArchived(p,request.episodeId,request.clipId))throw Error("段已归档，只读；请先取消归档："+request.clipId);
             assertFolderContinuityExecutable(p,request.episodeId,request.clipId,{allowTailFrame:true});
             this.assertTailBasis(p,plan.input);
             if(folderExecutionHash(folderClipInput(p,request.episodeId,request.clipId))!==folderExecutionHash(plan.input.clip))throw new FolderEditConflict(["Clip input"]);

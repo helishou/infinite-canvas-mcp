@@ -3,6 +3,7 @@ import { withFieldEntry } from "@basketikun/canvas-agent/drama/field-authority";
 import { validateNodeUpdate, validateH3Edit, validateH3Metadata } from "@basketikun/canvas-agent/schemas";
 import { CANVAS_ACTIVE_TASK_NODE_FIELDS, H3_LOCAL_VIEW_FIELDS, H3_RUNTIME_NODE_FIELDS, H3_RUNTIME_SEGMENT_FIELDS } from "@basketikun/canvas-agent/runtime-fields";
 import { isH3CanvasNode, type CanvasOperation } from "./project-ops.js";
+import { assertArchivedSegmentEdit } from "./segment-input-lock.js";
 import { collaborationError, commandFingerprint } from "./collaboration.js";
 
 const recordOf = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -147,6 +148,7 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
             const segment = recordOf(value);
             const previous = segments.find((item) => item.id === segment.id);
             if (!previous) continue; // 新实体/导入不是对已有任务状态的覆盖。
+            assertArchivedSegmentEdit(previous,segment);
             // Line ownership belongs to the saved edit. Whole-row snapshots from older
             // clients cannot drop it (or claim somebody's hand-written line).
             if (Object.hasOwn(previous, "storyboardPromptCues")) segment.storyboardPromptCues = structuredClone(previous.storyboardPromptCues);
@@ -188,6 +190,8 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
         if (Object.hasOwn(patch, "id") || (Array.isArray(operation.patchDelete) && operation.patchDelete.includes("id"))) throw collaborationError("INVALID_NODE_PATCH", "Clip ID 不可修改");
         const previous = segments.find((segment) => segment.id === operation.segmentId);
         if (previous) {
+            if(patch.archived===true&&previous.archived!==true&&["queued","loading","awaiting_confirmation","running"].includes(String(previous.status)))throw collaborationError("CLIP_BUSY","请等待本段正在运行的任务结束再归档");
+            assertArchivedSegmentEdit(previous,patch,operation.patchDelete);
             Object.assign(patch, withH3ParameterEdits(previous, patch));
             delete patch.storyboardPromptCues;
             if (Array.isArray(operation.patchDelete)) operation.patchDelete = operation.patchDelete.filter(key => key !== "storyboardPromptCues");

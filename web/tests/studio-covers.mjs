@@ -188,6 +188,14 @@ export async function checkStudioCovers(page, origin, theme) {
     await closeEditor();
     await page.locator("[data-studio-segment-filter-archived]").click();
     await card(8).click(); await expectSegment(8);
+    await editor.getByText("已归档 · 只读").waitFor();
+    assert.equal(await editor.locator("[data-studio-shot-edit]").first().isDisabled(),true);
+    assert.equal(await editor.locator("[data-studio-seg-regenerate]").isDisabled(),true);
+    assert.equal(await editor.locator("[data-studio-seg-save]").isDisabled(),true);
+    assert.equal(await editor.locator("[data-studio-seg-refine]").isDisabled(),true);
+    await editor.locator('[data-studio-editor-tab="prompt"]').click();
+    assert.equal(await editor.locator("[data-studio-seg-rewrite]").isDisabled(),true);
+    await editor.locator('[data-studio-editor-tab="shots"]').click();
     assert.equal(await prev.isDisabled(),true);
     await next.click(); await expectSegment(10);
     assert.equal(await next.isDisabled(),true);

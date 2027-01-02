@@ -1020,6 +1020,7 @@ export class CanvasH3Runner {
                     throw workflowRevisionChanged("历史子任务与当前固定版本不一致");
                 }
                 if (!child) {
+                    if(this.segmentFor(input.projectId,plan).archived===true)throw Error("段已归档，未提交："+plan.segmentId);
                     this.stores.tasks.addEvent(task.id, "child_intent", { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: childId, phase: secondPass ? "second_pass" : "first_pass" });
                     // Routing and input preparation can fail before a child exists.
                     // Own this exact Clip first so parent failure reaches its UI,
@@ -1388,6 +1389,7 @@ export class CanvasH3Runner {
                             // Same persistent child identity, binding, compiler and dispatcher as serial runs.
                             if(!row)throw Error("批次登记已不可用，未提交本段");
                             const live=this.segmentFor(input.projectId,p);
+                            if(live.archived===true)throw Error("段已归档，未提交："+p.segmentId);
                             if(live.parentTaskId!==task.id||live.runtimeTaskId&&live.runtimeTaskId!==task.id)throw Error("本段已解除任务绑定，未提交");
                             task=this.stores.tasks.get(task.id)!;
                             const frozen=this.planner.clips.read(input,p);

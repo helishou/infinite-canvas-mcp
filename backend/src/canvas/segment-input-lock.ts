@@ -59,6 +59,17 @@ export const LOCKED_SEGMENT_INPUT_FIELDS: readonly string[] = Array.from(new Set
 ]));
 
 const LOCKED_FIELD_SET = new Set(LOCKED_SEGMENT_INPUT_FIELDS);
+const ARCHIVED_SELECTION_FIELDS = ["result", "resultStorageKey", "generationLogId", "historySelectionId", "archivedResultOrigin", "outputConfirmation", "cacheFingerprint", "tailFrameAnchor", "inputOutdated"];
+const ARCHIVE_FROZEN = new Set([...LOCKED_SEGMENT_INPUT_FIELDS, ...ARCHIVED_SELECTION_FIELDS, "mode", "subjects", "subjectDefinitions", "inputLocked", "inputLockedAt", "archivedAt"]);
+export function archivedSegmentError(id:unknown) { return Object.assign(new Error("段已归档，只读；请先取消归档："+String(id)),{code:"CLIP_ARCHIVED"}); }
+export function assertArchivedSegmentEdit(old:Record<string,unknown>,patch:Record<string,unknown>,deleted:unknown=[]) {
+    if(old.archived!==true)return;
+    const keys=Object.keys(patch).filter(k=>JSON.stringify(patch[k])!==JSON.stringify(old[k]));
+    const removals=Array.isArray(deleted)?deleted.filter(k=>Object.hasOwn(old,String(k))):[];
+    if(patch.archived===false && keys.every(k=>k==="archived"||k==="archivedAt") && removals.every(k=>k==="archivedAt"))return;
+    if(keys.some(k=>k!=="start")||removals.length)throw archivedSegmentError(old.id);
+}
+
 
 export function isSegmentInputLocked(segment: Record<string, unknown> | null | undefined): boolean {
     return Boolean(segment && segment.inputLocked === true);
@@ -92,8 +103,17 @@ export function enforceSegmentLockOnPatch(
     existing: Record<string, unknown> | null | undefined,
     patch: Record<string, unknown>,
     patchDelete?: unknown[],
+    protectArchive = true,
 ): SegmentLockEnforcement {
     const stripped: string[] = [];
+    if(protectArchive&&existing?.archived===true){
+        const unarchive=patch.archived===false;
+        // Explicit recovery is a separate operation. Internal projection keeps
+        // existing creative and selected-media evidence, including stale state.
+        for(const key of Object.keys(patch))if(ARCHIVE_FROZEN.has(key)&&!(unarchive&&key==="archivedAt")){delete patch[key];stripped.push(key);}
+        if(patchDelete)for(let i=patchDelete.length-1;i>=0;i--)if((ARCHIVE_FROZEN.has(String(patchDelete[i]))&&!(unarchive&&patchDelete[i]==="archivedAt"))||patchDelete[i]==="archived")patchDelete.splice(i,1);
+        return {locked:true,unlocked:false,stripped};
+    }
     const wasLocked = isSegmentInputLocked(existing);
     const unlock = segmentUnlockRequested(patch, patchDelete);
 
@@ -128,9 +148,8 @@ export function enforceSegmentLockOnPatch(
 /**
  * update_node 整段替换 / replace_h3_segments 同 ID 合并时的锁与归档保护。
  *
- * 1) 归档是用户的列表整理态（与锁无关）：整段替换（尤其后台投影的干净快照）省略
- *    archived 时从旧段继承，避免重新投影/重排把归档段「复活」；显式传值（含 false）
- *    尊重整包写入方（取消归档的主路径是 update_h3_segment patch，不走这里）。
+ * 1) 归档段冻结创作输入、选片和既有脏标；整段替换不能恢复归档。
+ *    恢复仅通过显式 update_h3_segment 操作。历史重放仍依照当时已提交的字段执行。
  * 2) 旧段已锁时：锁位必须延续——投影/重排构造的新段通常不带 inputLocked，若不补回，
  *    一次整段替换就会让锁失效；随后用旧段的受保护输入字段覆盖新段，运行态/产物字段
  *    仍以新段为准（整段替换通常来自投影，会带上最新状态）。
@@ -139,6 +158,7 @@ export function enforceSegmentLockOnPatch(
 export function protectLockedSegmentsInReplacement(
     existingSegments: ReadonlyArray<Record<string, unknown>>,
     incomingSegments: Array<Record<string, unknown>>,
+    protectArchive = true,
 ): string[] {
     const byId = new Map<string, Record<string, unknown>>();
     for (const segment of existingSegments) byId.set(String(segment.id || ""), segment);
@@ -154,6 +174,11 @@ export function protectLockedSegmentsInReplacement(
             }
         }
 
+        if(protectArchive&&old.archived===true){
+            for(const key of [...ARCHIVE_FROZEN,"archived","results"])if(Object.hasOwn(old,key))incoming[key]=structuredClone(old[key]);else delete incoming[key];
+            protectedIds.push(String(incoming.id||""));
+            continue;
+        }
         if (!isSegmentInputLocked(old)) continue;
         if (incoming.inputLocked === false) continue; // 显式解锁：本次整包允许改写创作输入
 

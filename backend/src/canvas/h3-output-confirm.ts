@@ -42,6 +42,8 @@ export function confirmSelectedH3Output(
     if (expectedRevision !== currentRevision) {
         throw new SelectedOutputConfirmError(409, "REVISION_CONFLICT", "画布已更新，请刷新后重试", { revision: currentRevision, expectedRevision });
     }
+    const node=(project.nodes as Array<Record<string,any>>).find(n=>n.id===nodeId);
+    if(node?.metadata?.segments?.some((s:Record<string,unknown>)=>s.id===segmentId&&s.archived===true))throw new SelectedOutputConfirmError(409,"CLIP_ARCHIVED","段已归档，请先取消归档");
     const planner = new H3RunPlanner(stores);
     const state = planner.selectedOutputStates(project, nodeId).find(row => row.segmentId === segmentId);
     if (!state) throw new SelectedOutputConfirmError(404, "OUTPUT_NOT_FOUND", "找不到该剧情段的已选视频");

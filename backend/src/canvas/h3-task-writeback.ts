@@ -66,6 +66,7 @@ export function selectionAtStart(task: RuntimeTask | null | undefined, nodeId: s
     return String(plan?.project?.nodes?.find(n => n.id === nodeId)?.metadata?.segments?.find(s => s.id === segmentId)?.historySelectionId || "");
 }
 export function manualSelectionWins(segment: Record<string, unknown>, original: string): boolean {
+    if(segment.archived===true)return true;
     return Boolean(segment.historySelectionId && segment.resultStorageKey && segment.historySelectionId !== original);
 }
 /** Common runtime patch for verified restores; do not infer a task from the node's live state. */

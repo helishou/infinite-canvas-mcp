@@ -1,5 +1,5 @@
 import {z} from "zod";
-import {type FolderProject,readFolderProject,folderSavedVideoModel,folderSavedVideoSize} from "./folder-project.js";
+import {type FolderProject,readFolderProject,folderSavedVideoModel,folderSavedVideoSize,folderClipArchived} from "./folder-project.js";
 import {folderIdSchema} from "./folder-id.js";
 import {folderClipInput,folderExecutionHash,folderTailBasisMatches,readFolderHistory} from "./folder-execution.js";
 import {resolveFolderReferences,type FolderClipReferences} from "./folder-references.js";
@@ -63,7 +63,7 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
     if(request.episodeIds){
         if(new Set(request.episodeIds).size!==request.episodeIds.length||request.episodeIds.some(id=>!project.project.episodes.includes(id)))throw Error("Unknown or duplicate stable episode ID in production plan");
     }
-    const requested=request.targets??all.filter(t=>request.episodeIds!.includes(t.episodeId));
+    const requested=request.targets??all.filter(t=>request.episodeIds!.includes(t.episodeId)&&!folderClipArchived(project,t.episodeId,t.clipId));
     const requestedKeys=new Set(requested.map(key));
     if(!requested.length||requestedKeys.size!==requested.length||requested.some(t=>!allKeys.has(key(t))))throw Error("Unknown, empty or duplicate explicit production target");
     const ordered=all.filter(t=>requestedKeys.has(key(t)));
@@ -95,6 +95,7 @@ export function buildFolderProductionPlan(project:FolderProject,input:FolderProd
         const selectionVersion=folderSelectionVersion(project,locator.episodeId,locator.clipId);
         try{
         if(ep.archivedAt)throw Error("分集已归档，只读；请先取消归档："+ep.id);
+        if(folderClipArchived(project,locator.episodeId,locator.clipId))throw Error("段已归档，只读；请先取消归档："+locator.clipId);
         if(incoming?.status==="conflict"||rawIncoming.length>1||rawIncoming.some(b=>b.from!==incoming?.from)||report.orphaned.some(d=>d.targetId===locator.clipId))throw Error("Conflicting or non-adjacent continuity boundary: "+key(locator));
         if(rawIncoming.some(b=>b.motionContext||b.videoContinuation))throw Error("Unsupported motion/video continuation: "+key(locator));
         targetCreative=creativeHash(locator);

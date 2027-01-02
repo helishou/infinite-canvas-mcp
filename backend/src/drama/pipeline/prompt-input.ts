@@ -7,6 +7,7 @@ import { hasExecutableH3Prompt } from "../canvas-inputs.js";
  * 时长不在此处硬拦：本地提示词阶段不写 promptSeconds，拿请求秒数当真值会误杀正常出片。
  */
 export function segmentVideoPreflight(segment: Record<string, any> | null | undefined): { code: string; message: string } | null {
+    if(segment?.archived===true)return {code:"CLIP_ARCHIVED",message:"段已归档，请先取消归档"};
     const prompt = typeof segment?.prompt === "string" ? segment.prompt.trim() : "";
     if (!hasExecutableH3Prompt(prompt)) return { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词为空，请在制作台撰写或保存本段提示词后再生成" };
     if (segment?.productionClipProjection?.targetId && /^subject_definitions:/mi.test(prompt) && !validateH3SixSectionPrompt(prompt).ok) {

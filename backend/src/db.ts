@@ -812,6 +812,7 @@ export class BackendDatabase {
         if (!isH3CanvasNode(node)) throw new Error("找不到目标 H3 节点");
         const segment = (Array.isArray(recordOf(node!.metadata).segments) ? recordOf(node!.metadata).segments as Array<Record<string, unknown>> : []).find((item) => String(item.id) === segmentId);
         if (!segment) throw new Error("找不到目标 Clip");
+        if(segment.archived===true)throw Error("段已归档，只读；请先取消归档："+segmentId);
         const settings = recordOf(operation.settings);
         if (Object.keys(settings).some((key) => key === "id" || H3_RUNTIME_SEGMENT_FIELDS.includes(key as typeof H3_RUNTIME_SEGMENT_FIELDS[number]))) throw new Error("历史参数包含后台运行字段");
         let storageKey = "";

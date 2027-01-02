@@ -10,7 +10,7 @@ import {resolveFolderReferences,compileFolderPrompt,type FolderClipReferences} f
  * too: equality is checked using raw source, resolved references and the actual
  * compile result/error, without pretending that the prompt is executable. */
 export function assertFolderInputLocks(before:FolderProject,after:FolderProject){
-    const locked=Object.values(before.episodes).flatMap(ep=>ep.scenes.flatMap(sceneId=>ep.sceneRecords[sceneId].clips.filter(clip=>clip.inputLocked===true).map(clip=>({episodeId:ep.id,clipId:clip.id}))));
+    const locked=Object.values(before.episodes).flatMap(ep=>ep.scenes.flatMap(sceneId=>ep.sceneRecords[sceneId].clips.filter(clip=>clip.inputLocked===true||clip.archived===true).map(clip=>({episodeId:ep.id,clipId:clip.id}))));
     if(!locked.length)return;
     const beforeRefs=resolveFolderReferences(before),afterRefs=resolveFolderReferences(after);
     const inputs=(project:FolderProject,epId:string,clipId:string,refs:FolderClipReferences[])=>{
@@ -29,6 +29,15 @@ export function assertFolderInputLocks(before:FolderProject,after:FolderProject)
         const prior=inputs(before,episodeId,clipId,beforeRefs)!,next=inputs(after,episodeId,clipId,afterRefs);
         // Only an explicit false is an unlock. Replacing an entire scene with
         // an old record that omits the flag must not erase a protected Clip.
+        if(prior.clip.archived===true){
+            const {archived,archivedAt,...priorFields}=prior.clip;
+            const nextFields=next&&(({archived,archivedAt,...rest})=>rest)(next.clip);
+            const priorSelection=before.episodes[episodeId].selections[clipId],nextSelection=after.episodes[episodeId]?.selections[clipId];
+            if(!next||prior.signature!==next.signature||canonicalProduction(priorFields)!==canonicalProduction(nextFields)||canonicalProduction(priorSelection??null)!==canonicalProduction(nextSelection??null)
+                ||next.clip.archived!==true&&next.clip.archived!==false)throw Error("段已归档，只读；请先取消归档："+episodeId+"/"+clipId);
+            if(next.clip.archived===false)continue; // standalone restore, no creative/selection change
+            continue;
+        }
         if(next?.clip.inputLocked===false)continue;
         if(next?.clip.inputLocked!==true||prior.signature!==next.signature)blocked.push(episodeId+"/"+clipId);
     }

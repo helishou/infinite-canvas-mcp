@@ -361,6 +361,10 @@ test("formal input locks protect exact source, inherited pictures, model and str
     assert.equal(edit([{path:episodeFile,after:json({...ep,title:"New episode title"})}]).writes,1);
     const archive=scene();archive.clips[0].archived=true;
     assert.equal(edit([{path:sceneFile,after:json(archive)}]).writes,1);
+    assert.throws(()=>applyFolderEditPlan(f.root,buildFolderEditPlan(readFolderProject(f.root).inputHashes,[{path:selections,after:"{}"}],{readPaths:[selections]})),/段已归档/);
+    assert.throws(()=>edit([{path:prompt,after:"archive edit"}]),/段已归档/);
+    const restore=scene();restore.clips[0].archived=false;
+    assert.equal(edit([{path:sceneFile,after:json(restore)}]).writes,1);
     assert.equal(applyFolderEditPlan(f.root,buildFolderEditPlan(readFolderProject(f.root).inputHashes,[{path:selections,after:"{}"}],{readPaths:[selections]})).writes,1);
     assert.equal(folderExecutionHash(folderClipInput(readFolderProject(f.root),"episode-a","clip")),hash);
     // A directly edited file cannot be intercepted; the next actual execution hash exposes the change.
