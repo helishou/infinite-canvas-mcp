@@ -52,7 +52,7 @@ export async function registerFolderBatch(stores:Stores,project:FolderProject,pl
                 const {dependsOn,...rest}=s;
                 return {...rest,externalDependency:{key:dependsOn,kind:"tail_frame" as const,label:"前置片段"}};
             });
-            rows.push({base,manifest:{id:"folder-"+folderExecutionHash([planId,base,...(offset?[offset]:[])]),segments}});
+            rows.push({base,manifest:{queuePolicy:"exclusive" as const,id:"folder-"+folderExecutionHash([planId,base,...(offset?[offset]:[])]),segments}});
         }
         return rows;
     });

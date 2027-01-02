@@ -214,6 +214,13 @@ export class CanvasEngineClient {
     async registerCanvasBatch(manifest:import("./engine-batch-journal.js").EngineBatchManifest):Promise<boolean>{
         await this.request("/api/canvas-video-batches",{method:"POST",headers:{"x-comfyui2api-local-engine":"1"},body:JSON.stringify(manifest)});return true;
     }
+    batchGatewayBase(){return this.baseUrl;}
+    async renewCanvasBatch(id:string):Promise<boolean>{
+        const result=await this.request<{ok?:boolean}>(`/api/canvas-video-batches/${encodeURIComponent(id)}/lease`,{method:"POST",headers:{"x-comfyui2api-local-engine":"1"},body:"{}"});return result.ok===true;
+    }
+    async releaseCanvasBatch(id:string):Promise<boolean>{
+        const result=await this.request<{ok?:boolean}>(`/api/canvas-video-batches/${encodeURIComponent(id)}/release`,{method:"POST",headers:{"x-comfyui2api-local-engine":"1"},body:"{}"});return result.ok===true;
+    }
     async reportCanvasBatch(id:string,report:{key:string;state:string;error?:string}):Promise<boolean>{
         await this.request(`/api/canvas-video-batches/${encodeURIComponent(id)}/report`,{method:"POST",headers:{"x-comfyui2api-local-engine":"1"},body:JSON.stringify(report)});return true;
     }

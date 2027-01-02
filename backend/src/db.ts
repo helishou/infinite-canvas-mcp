@@ -3237,7 +3237,7 @@ export class BackendDatabase {
         // 前端查询全部排队（制作台一直「查询中」）。
         const candidates = this.db.prepare(`SELECT task_id id, state FROM folder_capture_intents
             WHERE state<>'pending' AND task_id>? ORDER BY task_id LIMIT ?`).all(afterId,limit) as Array<{id:string;state:string}>;
-        if(!candidates.length)return[];
+        if(!candidates.length)return {ids:[] as string[],cursor:""};
         const probe = this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
             JOIN tasks t ON t.id=c.task_id WHERE c.task_id=? AND t.status IN ('succeeded','failed','cancelled')
             AND json_extract(stored_json_text(t.input_json),'$.folderBatchJournal.binding.id') IS NOT NULL
@@ -3248,7 +3248,7 @@ export class BackendDatabase {
             const row=probe.get(candidate.id,candidate.state) as {id?:string}|undefined;
             if(row?.id)ids.push(String(row.id));
         }
-        return ids;
+        return {ids,cursor:candidates.length===limit?candidates.at(-1)!.id:""};
     }
     listFolderCapturePending(limit:number) {
         return this.db.prepare(`SELECT c.task_id id FROM folder_capture_intents c
@@ -3292,7 +3292,7 @@ export class BackendDatabase {
         return {planId:String(row.plan_id),root:String(row.root),scope:String(row.scope),projectId:String(row.project_id),state:String(row.state),createdAt:String(row.created_at),plan:JSON.parse(String(row.plan_json)) as unknown,targets};
     }
     listFolderProductionRuns(scope?:string){
-        const rows=scope===undefined?this.db.prepare("SELECT plan_id FROM folder_production_runs r WHERE state IN ('running','paused') OR (state='cancelled' AND EXISTS(SELECT 1 FROM folder_production_targets t WHERE t.plan_id=r.plan_id AND t.state NOT IN ('completed','skipped','blocked','failed','cancelled'))) ORDER BY updated_at,plan_id").all():
+        const rows=scope===undefined?this.db.prepare("SELECT plan_id FROM folder_production_runs r WHERE state IN ('running','paused') OR (state='cancelled' AND EXISTS(SELECT 1 FROM folder_production_targets t WHERE t.plan_id=r.plan_id AND t.state NOT IN ('completed','skipped','blocked','failed','cancelled'))) ORDER BY created_at,plan_id").all():
             this.db.prepare("SELECT plan_id FROM folder_production_runs WHERE scope=? ORDER BY created_at DESC,plan_id").all(scope);
         return rows.map(r=>String(r.plan_id));
     }

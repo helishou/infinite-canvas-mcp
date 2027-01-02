@@ -13,6 +13,7 @@ import { acquireLocalBatchHoldForTarget } from "./engine-batch-hold.js";
 import type { Stores, TaskStore } from "../stores/types.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import { builtinWorkflowName, decodeChannelModel, findChannelModel, modelOptionName, resolveConfiguredModelIdentity, modelIdentityError, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "./model-workflow.js";
+import {withBatchChannel} from "./batch-channel-turns.js";
 import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { CanvasImageReference } from "./image-dispatcher.js";
 import { DirectVideoBackend } from "../engine-contract/direct-video.js";
@@ -235,7 +236,7 @@ export class CanvasVideoDispatcher {
         // Hybrid selection must inspect the live ComfyUI queue immediately before dispatch.
         // The task already has its authoritative canvas binding at this point; executor is
         // updated to the selected provider before any child job is submitted.
-        void withChannelSlot(this.stores, "video", channelIdOfModel(plan.input.model), () => this.execute(plan, task, logId, startedAt, true), waitReasonHooks(this.stores, task.id, logId)).catch((error) => this.fail(task, input, error, logId, startedAt));
+        void withBatchChannel(plan.engine?.baseUrl,plan.input.canvasBatch?.id,()=>withChannelSlot(this.stores, "video", channelIdOfModel(plan.input.model), () => this.execute(plan, task, logId, startedAt, true), waitReasonHooks(this.stores, task.id, logId))).catch((error) => this.fail(task, input, error, logId, startedAt));
         return { taskId: task.id, executor: plan.kind };
     }
 
@@ -546,7 +547,7 @@ export class CanvasVideoDispatcher {
             }
             const log = this.stores.logs.list({ runtimeTaskId: task.id, limit: 1 })[0];
             const startedAt = log ? Date.parse(log.startedAt) : Date.now();
-            void withChannelSlot(this.stores, "video", channelIdOfModel(plan.input.model), () => this.execute(plan, task, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null)).catch((error) => this.fail(task, input, error, log?.id || null, startedAt));
+            void withBatchChannel(plan.engine?.baseUrl,plan.input.canvasBatch?.id,()=>withChannelSlot(this.stores, "video", channelIdOfModel(plan.input.model), () => this.execute(plan, task, log?.id || null, startedAt), waitReasonHooks(this.stores, task.id, log?.id || null))).catch((error) => this.fail(task, input, error, log?.id || null, startedAt));
         } catch (error) { this.fail(task, input, error); }
     }
 

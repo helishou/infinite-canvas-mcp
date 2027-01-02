@@ -8,6 +8,7 @@ import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
 import { archivedVideoReceipt, EngineVideoStatusUnverified, VIDEO_NOT_SUBMITTED, VIDEO_RECEIPT_ARCHIVED, VIDEO_RECEIPT_ARCHIVED_PHASE, videoSubmissionNeedsReconciliation } from "./video-submission-recovery.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowPinFor, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 import { registerEngineBatch,reportEngineBatch,batchSegmentKey,replayEngineBatchJournal,completedBatchState } from "./engine-batch-journal.js";
+import { holdEngineBatchQueue } from "./engine-batch-lease.js";
 import { acquireLocalBatchHolds } from "./engine-batch-hold.js";
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
@@ -863,6 +864,7 @@ export class CanvasH3Runner {
     private async execute(initial: RuntimeTask) {
         if (this.executing.has(initial.id)) return;
         this.executing.add(initial.id);
+        let batchQueue:Awaited<ReturnType<typeof holdEngineBatchQueue>>|undefined;
         let releaseBatchHolds: (() => Promise<void>) | undefined;
         let batchBindings:Awaited<ReturnType<typeof registerEngineBatch>>=new Map();
         let journalPlans:H3Plan[]=[];
@@ -880,6 +882,7 @@ export class CanvasH3Runner {
             const plans = this.planner.plansForTask(task);
             journalPlans=plans;
             try{batchBindings=await registerEngineBatch(this.stores,this.planner,task,input,plans);}catch{/* 日志不改变生成权限 */}
+            if(batchBindings.size)batchQueue=await holdEngineBatchQueue(batchBindings.values());
             // skipCompleted 全部完成时计划为空：这是成功空跑，交给下方终态收口
             // （task.completed + finishParentNode success），不生成任何 Clip。
             // 非 skipCompleted 的空计划仍是契约错误，保持原报错。
@@ -1180,6 +1183,7 @@ export class CanvasH3Runner {
                 for(const plan of journalPlans)if(!journalReported.has(batchSegmentKey(plan.nodeId,plan.segmentId)))
                     await report(plan,latest.status==="cancelled"?"cancelled":"blocked",latest.error||undefined);
             }
+            await batchQueue?.release();
             this.executing.delete(initial.id);
             if (latest?.status === "running" && ["second_pass", "remaining"].includes(String(latest.result?.phase || "")) && latest.updatedAt !== initial.updatedAt && confirmationOf(latest).pending.length) {
                 // 决议与上一轮执行退出竞态：上一轮释放互斥后再次唤醒。

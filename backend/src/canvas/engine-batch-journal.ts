@@ -9,7 +9,7 @@ import { CanvasEngineClient } from "./engine-client.js";
 import { resolveVideoEngineTarget } from "./workflow-revision-pin.js";
 
 export type EngineBatchBinding = { id:string; key:string };
-export type EngineBatchManifest = {id:string;segments:{key:string;label:string;model:string;dependsOn?:string;externalDependency?:{key:string;kind:"tail_frame"|"video"|"motion_context";label:string}}[]};
+export type EngineBatchManifest = {id:string;queuePolicy?:"exclusive";segments:{key:string;label:string;model:string;dependsOn?:string;externalDependency?:{key:string;kind:"tail_frame"|"video"|"motion_context";label:string}}[]};
 export type EngineBatchReport = { key:string; state:"waiting"|"blocked"|"reused"|"written_back"|"selection_skipped"|"failed"|"cancelled"|"reconciling"|"awaiting_confirmation"; error?:string };
 export const batchSegmentKey=(nodeId:string,segmentId:string)=>createHash("sha256").update(JSON.stringify([nodeId,segmentId])).digest("hex");
 const depKey=(nodeId: string|undefined,segmentId: string|undefined,fallback: string)=>nodeId&&segmentId
@@ -47,7 +47,7 @@ export async function registerEngineBatch(stores:Stores, planner:H3RunPlanner, t
                 dependency&&dependencyKind?{externalDependency:{key:dependency,kind:dependencyKind,label:edge.sourceClipNumber? `第 ${edge.sourceClipNumber} 段` : "前置片段"}}:{})});
         groups.set(base,group);
     }
-    const manifests=previousManifest??[...groups].map(([base,group])=>({base,manifest:{id:"h3-"+createHash("sha256").update(JSON.stringify([task.id,base])).digest("hex"),segments:group.segments}}));
+    const manifests=previousManifest??[...groups].map(([base,group])=>({base,manifest:{queuePolicy:"exclusive" as const,id:"h3-"+createHash("sha256").update(JSON.stringify([task.id,base])).digest("hex"),segments:group.segments}}));
     if(!previousManifest&&manifests.length)stores.tasks.update(task.id,{params:{engineBatchManifests:manifests,engineBatchJournalPending:true}});
     await Promise.all(manifests.map(async({base,manifest})=>{
         const group=groups.get(base);

@@ -6,6 +6,7 @@ import {readFolderProject,type FolderProject} from "@basketikun/canvas-agent/dra
 import {folderClipInput,folderExecutionHash,readFolderHistory} from "@basketikun/canvas-agent/drama/folder-execution";
 import {folderSelectionVersion,withFolderLock} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {buildFolderProductionPlan,folderProductionPlanRequestSchema,folderProductionPlanSchema,verifyFolderProductionPlan,verifyFolderProductionPlanCurrent,type FolderProductionPlanRequest} from "@basketikun/canvas-agent/drama/folder-production-plan";
+import {holdEngineBatchQueue} from "../canvas/engine-batch-lease.js";
 import {folderBatchKey,type FolderBatchEntry} from "./folder-batch-journal.js";
 import type {FolderExecutionService} from "./folder-execution-service.js";
 
@@ -42,14 +43,25 @@ function verify(raw:unknown){
 export class FolderProductionOrchestrator {
     private busy=false;
     private stopping=false;
+    private queueHolds=new Map<string,Awaited<ReturnType<typeof holdEngineBatchQueue>>>();
+    private async releaseQueue(id:string){const hold=this.queueHolds.get(id);this.queueHolds.delete(id);await hold?.release();}
     private batchBindings=new Map<string,{checkedAt:number;entries:Map<string,FolderBatchEntry>}>();
     private async ensureBatch(p:FolderProject,reviewed:ReviewedFolderProductionPlan){
         if(!this.execution.registerProductionBatch)return;
         const old=this.batchBindings.get(reviewed.planId);
-        if(old&&(old.entries.size>0&&[...old.entries.values()].every(r=>r.registered)||Date.now()-old.checkedAt<30000))return;
+        if(old&&(old.entries.size>0&&[...old.entries.values()].every(r=>r.registered)||Date.now()-old.checkedAt<30000)){
+            if(!this.queueHolds.has(reviewed.planId)){
+                const hold=await holdEngineBatchQueue([...old.entries.values()].filter(e=>e.registered));
+                if(this.stopping||!hold.protectedIds.size)await hold.release();else this.queueHolds.set(reviewed.planId,hold);
+            }
+            return;
+        }
         try{
             const entries=await this.execution.registerProductionBatch(p,reviewed.planId,reviewed.plan.targets.filter((t,i)=>t.disposition==="generate"&&reviewed.pins[i]&&!Object.hasOwn(reviewed.pins[i]!,"blocked")));
             this.batchBindings.set(reviewed.planId,{checkedAt:Date.now(),entries});
+            await this.releaseQueue(reviewed.planId);
+            const hold=await holdEngineBatchQueue([...entries.values()].filter(e=>e.registered));
+            if(this.stopping||!hold.protectedIds.size)await hold.release();else this.queueHolds.set(reviewed.planId,hold);
         }catch{/* Observability does not grant or deny generation. */}
     }
 
@@ -304,15 +316,16 @@ export class FolderProductionOrchestrator {
         this.busy=true;
         try{
             this.execution.settleCaptureIntents(limit);
+            for(const id of [...this.queueHolds.keys()])if(this.stores.tasks.folderProductionRun(id)?.state!=="running")await this.releaseQueue(id);
             for(const id of this.stores.tasks.listFolderProductionRuns()){
                 const run=this.stores.tasks.folderProductionRun(id);if(!run)continue;
-                if(run.targets.every(row=>terminal.has(row.state))){this.stores.tasks.finishFolderProductionRun(id);this.batchBindings.delete(id);continue;}
+                if(run.targets.every(row=>terminal.has(row.state))){this.stores.tasks.finishFolderProductionRun(id);this.batchBindings.delete(id);await this.releaseQueue(id);continue;}
                 const reviewed=verify(run.plan);
                 let p:FolderProject;try{p=this.load(run);}catch(error){
                     for(const row of run.targets.filter(r=>!terminal.has(r.state)&&["pending","waiting-tailframe"].includes(r.state)))this.update(run,row,"blocked",errorText(error));
-                    this.stores.tasks.finishFolderProductionRun(id);continue;
+                    this.stores.tasks.finishFolderProductionRun(id);await this.releaseQueue(id);continue;
                 }
-                if(run.state==="running")await this.ensureBatch(p,reviewed);
+                if(run.state==="running")await this.ensureBatch(p,reviewed);else await this.releaseQueue(id);
                 // Observe existing targets first. Only a proven same-workflow local
                 // prompt queue can admit independent work ahead of completion.
                 for(const row of run.targets.filter(r=>["running","capturing","reconciling","submitting"].includes(r.state)).slice(0,limit)){
@@ -350,6 +363,8 @@ export class FolderProductionOrchestrator {
                     }
                 }
                 this.stores.tasks.finishFolderProductionRun(id);
+                const settled=this.stores.tasks.folderProductionRun(id);
+                if(settled?.state!=="running")await this.releaseQueue(id);
             }
         }finally{this.busy=false;}
     }
@@ -358,6 +373,6 @@ export class FolderProductionOrchestrator {
         const wake=()=>{void this.tick().catch(error=>console.error("Folder production worker:",error));};
         const timer=setInterval(wake,intervalMs),initial=setTimeout(wake,0);
         timer.unref();initial.unref();
-        return ()=>{this.stopping=true;clearInterval(timer);clearTimeout(initial);};
+        return ()=>{this.stopping=true;clearInterval(timer);clearTimeout(initial);for(const id of this.queueHolds.keys())void this.releaseQueue(id);};
     }
 }

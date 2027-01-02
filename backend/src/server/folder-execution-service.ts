@@ -8,6 +8,7 @@ import type { Stores } from "../stores/types.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import type { RuntimeTask } from "../db.js";
 import {h3Defaults,H3_DEFAULT_SELECTED_VIDEO_MODEL} from "../canvas/h3-run-input.js";
+import { holdEngineBatchQueue } from "../canvas/engine-batch-lease.js";
 import { registerFolderBatch,folderBatchKey,reportFolderCapture,type FolderBatchEntry,type FolderBatchTarget } from "./folder-batch-journal.js";
 import { resolveChannelLimit } from "../canvas/channel-concurrency.js";
 import { CanvasEngineClient } from "../canvas/engine-client.js";
@@ -245,8 +246,9 @@ export class FolderExecutionService {
             const boundary=project.episodes[r.episodeId]?.boundaries?.find(b=>b.to===r.clipId&&b.tailFrame);
             return {...r,...(boundary?{predecessor:{episodeId:r.episodeId,clipId:boundary.from,mode:"selected" as const}}:{})};
         })).catch(()=>new Map<string,FolderBatchEntry>());
+        const lease=await holdEngineBatchQueue([...bindings.values()].filter(b=>b.registered));
         const rows=[];
-        for(const r of body.requests){
+        try{for(const r of body.requests){
             const target={episodeId:r.episodeId,clipId:r.clipId,attemptId:r.attemptId};
             try{rows.push({...target,result:await this.run(project,r,undefined,bindings.get(folderBatchKey(r.episodeId,r.clipId)),planId)});}
             catch(error){
@@ -258,7 +260,19 @@ export class FolderExecutionService {
                     await batch.client.reportCanvasBatch(batch.binding.id,{key:batch.binding.key,state:"blocked",error:message.slice(0,12000)}).catch(()=>false);
             }
         }
+        // run() records a durable child and returns before its gateway POST.
+        // Release only after all original children have been accepted/ended,
+        // otherwise an unrelated request could consume the next queue slot.
+        const ids=rows.flatMap(r=>"result" in r&&r.result?.attempt?.taskId?[r.result.attempt.taskId]:[]);
+        const check=()=>{
+            try{
+                if(ids.every(id=>{const task=this.stores.tasks.get(id);return !task||["succeeded","failed","cancelled","awaiting_confirmation"].includes(task.status)||this.stores.tasks.events(id).some(e=>e.type==="engine_submitted");})){void lease.release();return;}
+                const timer=setTimeout(check,500);timer.unref?.();
+            }catch{void lease.release();}
+        };
+        check();
         return {planId,rows};
+        }catch(error){await lease.release();throw error;}
     }
     private ownedTask(p:FolderProject,a:FolderAttempt){
         if(a.taskId!==taskIdOf(a.scope,a.id)||a.scope!==this.scopeOf(p))return null;
@@ -505,8 +519,8 @@ export class FolderExecutionService {
     flushBatchReports(limit=12):Promise<void>{
         if(this.journalFlight)return this.journalFlight;
         this.journalFlight=(async()=>{
-            const ids=this.stores.tasks.listPendingFolderBatchReportIds(this.journalCursor,limit);
-            this.journalCursor=ids.length===limit?ids.at(-1)!:"";
+            const {ids,cursor}=this.stores.tasks.listPendingFolderBatchReportIds(this.journalCursor,limit);
+            this.journalCursor=cursor;
             await Promise.allSettled(ids.map(id=>reportFolderCapture(this.stores,id)));
         })().finally(()=>{this.journalFlight=undefined;});
         return this.journalFlight;
