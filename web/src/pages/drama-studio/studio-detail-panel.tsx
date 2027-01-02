@@ -3061,7 +3061,9 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
             if (speechProject.kind === "folder") {
                 const folder = speechProject.folder;
                 if (!folder.snapshot || folder.loading || folder.error || folder.conflict) throw new Error("文件工程尚未就绪");
-                await folder.saveFile(folderContinuityDraft(folder.snapshot,ep.id,[op]));
+                const draft=folderContinuityDraft(folder.snapshot,ep.id,[op]);
+                if(draft.text===draft.baseline)return;
+                await folder.saveFile(draft);
             } else {
                 const saved = await editEpisodeProduction(ep.id, production.revision, [op]);
                 if (!saved.ok) throw new Error("设置未保存");
@@ -3357,7 +3359,6 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         if (!production || production.archivedAt || batchContinuityBusy || batchGenerating || batchModelBusy || Boolean(changingModel) || !selected.size) return;
         const boundaries = cards.filter(card => selected.has(card.id) && card.tailBoundary).map(card => card.tailBoundary!);
         if (!boundaries.length) return void message.warning("所选段没有可设置的上一段边界");
-        invalidateBatchApproval();
         setBatchContinuityBusy(true);
         try {
             const ops = batchContinuityOps(boundaries, mode as Exclude<typeof batchContinuity, "">);
@@ -3365,11 +3366,14 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
             if(speechProject.kind==="folder"){
                 const folder=speechProject.folder,snapshot=folder.snapshot;
                 if(!snapshot||folder.loading||folder.error||folder.conflict)throw Error("文件工程尚未就绪");
-                await folder.saveFile(folderContinuityDraft(snapshot,ep.id,ops));
+                const draft=folderContinuityDraft(snapshot,ep.id,ops);
+                if(draft.text===draft.baseline)return;
+                await folder.saveFile(draft);
             }else{
                 const saved = await editEpisodeProduction(ep.id, production.revision, ops);
                 if (!saved.ok) throw new Error("设置未保存");
             }
+            invalidateBatchApproval();
             await refreshPanelSnapshot();
         } catch (error) {
             message.error(error instanceof Error ? error.message : "保存承接方式失败");

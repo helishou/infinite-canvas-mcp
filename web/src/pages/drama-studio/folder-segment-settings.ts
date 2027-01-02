@@ -30,11 +30,19 @@ export function folderContinuityDraft(snapshot:FolderSnapshot,episodeId:string,o
     if(!episode||episode.archivedAt)throw Error("分集已归档或不存在");
     const clips=episode.scenes.flatMap(id=>episode.sceneRecords[id].clips);
     const manifest=JSON.parse(file.text);
+    let changed=false;
     for(const op of ops){
         if(op.type!=="set_director_boundary")throw Error("只允许承接设置");
         const b=op.boundary,idx=clips.findIndex(c=>c.id===b.from);
         if(idx<0||clips[idx+1]?.id!==b.to)throw Error("相邻段已变化，请刷新");
-        manifest.boundaries=[...(manifest.boundaries??[]).filter((edge:{from:string})=>edge.from!==b.from),b];
+        const edges:typeof b[]=manifest.boundaries??[];
+        const outgoing=edges.filter(edge=>edge.from===b.from);
+        const old=outgoing.length===1?outgoing[0]:undefined;
+        // Keep the authored reason and the legacy optional flag byte-identical
+        // when the effective mode is unchanged; both participate in take evidence.
+        if(old&&old.to===b.to&&old.tailFrame===b.tailFrame&&old.motionContext===b.motionContext&&Boolean(old.videoContinuation)===Boolean(b.videoContinuation))continue;
+        manifest.boundaries=[...edges.filter(edge=>edge.from!==b.from),b];
+        changed=true;
     }
-    return {file:file.file,baseline:file.text,baselineHash:file.sha256,text:JSON.stringify(manifest,null,2)+"\n"};
+    return {file:file.file,baseline:file.text,baselineHash:file.sha256,text:changed?JSON.stringify(manifest,null,2)+"\n":file.text};
 }
