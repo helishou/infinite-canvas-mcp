@@ -3245,7 +3245,7 @@ export class BackendDatabase {
                 OR coalesce(json_extract(stored_json_text(t.params_json),'$.folderBatchReportedTaskStatus'),'')<>t.status)`);
         const ids:string[]=[];
         for(const candidate of candidates){
-            const row=probe.get(candidate.id,candidate.state,candidate.state) as {id?:string}|undefined;
+            const row=probe.get(candidate.id,candidate.state) as {id?:string}|undefined;
             if(row?.id)ids.push(String(row.id));
         }
         return ids;
