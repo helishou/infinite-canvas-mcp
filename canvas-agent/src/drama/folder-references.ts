@@ -289,6 +289,8 @@ export function previewFolderLook(project:FolderProject,input:FolderLookRequest)
             const locked=visible.length>0&&visible.every(use=>episode?["shot","clip","scene"].includes(use.authority):use.authority!=="asset");
             unchanged.push({...key,reason:!uses.length?"unrelated":!visible.length?"offscreen":locked?"overridden":"unchanged"});
         }
+        if(signature(old.references)!==signature(next.references)&&project.episodes[old.episodeId].sceneRecords[old.sceneId].clips.find(c=>c.id===old.clipId)?.inputLocked===true)
+            blockers.push({...key,issues:[{code:"INPUT_LOCKED",assetId:asset.id,shotId:"",message:"段输入已锁定，请先解锁："+old.clipId}]});
         const newLookUses=next.uses.some(use=>use.assetId===asset.id&&use.presentation==="visible"&&use.lookId===input.lookId &&
             (episode?use.authority==="episode":use.authority==="asset"));
         const issues=next.issues.filter(issue=>issue.assetId===asset.id||issue.code==="PICTURE_ORDER_CONFLICT");
@@ -343,6 +345,8 @@ export function previewFolderScene(project:FolderProject,request:FolderSceneRequ
         const issues=current.issues.filter(issue=>issue.assetId===asset.id||issue.code==="PICTURE_ORDER_CONFLICT");
         if(issues.length)blockers.push({...key,issues});
         if(signature(old.references)===signature(current.references)&&!existing.clips.find(c=>c.id===old.clipId)?.shotIds.some(id=>changedShotIds.includes(id)))continue;
+        if(existing.clips.find(c=>c.id===old.clipId)?.inputLocked===true)
+            blockers.push({...key,issues:[{code:"INPUT_LOCKED",assetId:asset.id,shotId:"",message:"段输入已锁定，请先解锁："+old.clipId}]});
         const promptReviewReasons=["Environment reference changed; verify authored scene descriptions against the new picture."];
         try{
             promptReviewReasons.push(...compileResolvedFolderPrompt(next,episode.prompts[old.clipId],current).warnings);

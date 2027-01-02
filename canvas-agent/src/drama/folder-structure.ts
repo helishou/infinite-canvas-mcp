@@ -5,6 +5,7 @@ import {type FolderProject,type FolderClip,folderBoundarySchema,folderShotSchema
 import {readFolderHistory,folderClipInput} from "./folder-execution.js";
 import {parseFolderPrompt,renderFolderPromptTiming,resolveFolderSpeech} from "./folder-prompt-timing.js";
 import {canonicalProduction} from "./production-canonical.js";
+import {assertFolderInputLocks} from "./folder-input-lock.js";
 import {applyFolderStructuralTransaction,type FolderStructuralTransaction,type FolderStructuralChange} from "./folder-transactions.js";
 
 const sha=(value:string)=>createHash("sha256").update(value).digest("hex");
@@ -119,6 +120,7 @@ export function previewFolderSplitClip(root:string,request:FolderSplitClipReques
     const split=buildSplit(root,before,request);
     const overrides=Object.fromEntries(split.changes.filter(c=>c.after!==null).map(c=>[c.path,c.after as string]));
     const after=readFolderProject(root,{textOverrides:overrides,allowMissingPromptOverrides:split.changes.filter(c=>c.before===null).map(c=>c.path)});
+    assertFolderInputLocks(before,after);
     checkSuccessorDialogue(before,after,request);
     folderClipInput(after,request.episodeId,request.firstClipId);
     folderClipInput(after,request.episodeId,request.secondClipId);
@@ -372,6 +374,7 @@ function previewExtra(root:string,kind:ExtraStructureKind,request:ExtraStructure
     const before=readFolderProject(root,{includeSourceFiles:true});
     const split=buildExtra(root,before,kind,request);
     const after=readFolderProject(root,{textOverrides:Object.fromEntries(split.changes.filter(c=>c.after!==null).map(c=>[c.path,c.after as string])),allowMissingPromptOverrides:split.changes.filter(c=>c.before===null).map(c=>c.path)});
+    assertFolderInputLocks(before,after);
     checkExtraDialogue(before,after,kind,request);
     folderClipInput(after,request.episodeId,request.newClipId);
     const data={version:1 as const,kind,projectId:before.project.id,inputs:before.inputHashes,postHashes:after.inputHashes,...split,mediaSubmitted:false as const};
@@ -457,6 +460,7 @@ export function previewFolderRetireClip(root:string,request:FolderRetireClipRequ
     const before=readFolderProject(root,{includeSourceFiles:true});
     const retire=buildRetire(root,before,request);
     const after=readFolderProject(root,{textOverrides:Object.fromEntries(retire.changes.filter(c=>c.after!==null).map(c=>[c.path,c.after as string]))});
+    assertFolderInputLocks(before,after);
     if(Object.hasOwn(after.episodes[request.episodeId].prompts,request.clipId))throw Error("Retired Clip is still referenced by the poststate");
     const data={version:1 as const,kind:"retire-clip" as const,projectId:before.project.id,inputs:before.inputHashes,postHashes:after.inputHashes,...retire,mediaSubmitted:false as const};
     return {...data,id:digest(data)};

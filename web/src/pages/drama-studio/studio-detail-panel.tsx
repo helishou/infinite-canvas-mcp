@@ -1,6 +1,6 @@
 import { useWorkbenchCanvas } from "@/lib/canvas/canvas-host";
 import { FolderClipRefinement } from "./folder-clip-refinement";
-import { folderModels, setFolderSegmentArchive, type SourceFile } from "@/services/folder-project-api";
+import { folderModels, setFolderSegmentArchive, setFolderSegmentInputLock, type SourceFile } from "@/services/folder-project-api";
 import { CHAPTER_SOURCE_CHARS, EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { FolderBatchExecutionPanel } from "../folder-project/batch-execution-panel";
 import {parseFolderPrompt} from "@basketikun/canvas-agent/drama/folder-prompt-timing";
@@ -3216,15 +3216,15 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         if (!ids.length) { message.info("请先选择段落"); return; }
         if(speechProject.kind==="folder"){
             const folder=speechProject.folder,snapshot=folder.snapshot;
-            if(action==="lock"||action==="unlock"){message.warning("文件工程暂不支持输入锁定；未修改任何内容");return;}
+            const locking=action==="lock"||action==="unlock";
             if(!snapshot||folder.loading||folder.error||folder.conflict)return;
             setFlagBusy(action);
             try{
-                const expected=Object.fromEntries(cards.filter(c=>ids.includes(c.id)).map(c=>[c.id,c.archived]));
-                const next=await setFolderSegmentArchive(snapshot.sessionId,{episodeId:ep.id,segmentIds:ids,archived:action==="archive",expected});
+                const expected=Object.fromEntries(cards.filter(c=>ids.includes(c.id)).map(c=>[c.id,locking?c.inputLocked:c.archived]));
+                const next=locking?await setFolderSegmentInputLock(snapshot.sessionId,{episodeId:ep.id,segmentIds:ids,inputLocked:action==="lock",expected}):await setFolderSegmentArchive(snapshot.sessionId,{episodeId:ep.id,segmentIds:ids,archived:action==="archive",expected});
                 folder.acceptSnapshot(next);
                 setSelected(prev=>new Set([...prev].filter(id=>!ids.includes(id))));
-                message.success((action==="archive"?"已归档 ":"已恢复 ")+ids.length+" 段");
+                message.success(({lock:"已锁定 ",unlock:"已解锁 ",archive:"已归档 ",unarchive:"已恢复 "}[action])+ids.length+" 段");
             }catch(error){message.error(error instanceof Error?error.message:String(error));}
             finally{setFlagBusy("");}
             return;
@@ -3285,7 +3285,10 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
      */
     const ensureSegmentUnlockedForEdit = async (segmentId: string): Promise<void> => {
         const card = cards.find(c => c.id === segmentId);
-        if (!card?.inputLocked || !ep.canvasId) return;
+        if (!card?.inputLocked) return;
+        // File mode unlocks atomically with the explicit prompt save.
+        if(speechProject.kind==="folder")return;
+        if (!ep.canvasId) return;
         const resolved = await resolveSegmentCanvasTargetsForPanel(ep, [segmentId]);
         const target = resolved.targets.get(segmentId);
         if (!target) return; // 无画布绑定：后续写入链会给出自己的目标错误，这里不抢先失败
@@ -4373,7 +4376,11 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     };
     const handleWritePrompt = async (segmentId: string) => {
         if (editingSegmentId === segmentId && promptDirty) return void message.warning("请先保存或放弃未保存的正文。");
-        if(onFolderAuthorPrompt){onFolderAuthorPrompt([segmentId]);return;}
+        if(onFolderAuthorPrompt){
+            if(cards.find(c=>c.id===segmentId)?.inputLocked){message.warning("本段输入已锁定，请先解锁再准备创作任务");return;}
+            onFolderAuthorPrompt([segmentId]);
+            return;
+        }
         if (!onWriteSegmentPrompt) return void message.warning("撰写入口尚未就绪");
         markWriting(segmentId, "running");
         try {
@@ -4868,7 +4875,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                             </label>
                             <span className="grid h-[22px] min-w-[22px] shrink-0 place-items-center rounded-[8px] bg-primary/10 px-2 text-[11px] font-semibold tabular-nums text-primary" data-studio-seg-num>{c.index + 1}</span>
                             <button type="button" onClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index); }} style={{ fontSize: 11 }} className="min-w-0 flex-1 cursor-pointer truncate text-left text-[11px] font-semibold leading-[1.6] transition hover:text-primary" title={c.title} data-studio-open-segment-title>{c.title}</button>
-                            <Tooltip title={c.inputLocked ? "输入已锁定：后台同步/批量改写不会改动提示词、参考与参数，也不会自动标脏；点击解锁" : "锁定本段输入，防止后台同步或批量操作改动（不影响视频生成）"}>
+                            <Tooltip title={c.inputLocked ? (speechProject.kind==="folder"?"输入已锁定：正式编辑禁止改变本段输入；外部文件修改仍会检测，点击解锁":"输入已锁定：后台同步/批量改写不会改动提示词、参考与参数，也不会自动标脏；点击解锁") : "锁定本段输入，防止后台同步或批量操作改动（不影响视频生成）"}>
                                 <button type="button" aria-pressed={c.inputLocked}
                                     aria-label={c.inputLocked ? `解锁第 ${c.index + 1} 段输入` : `锁定第 ${c.index + 1} 段输入`}
                                     onClick={(e) => { e.stopPropagation(); setActive(c.id); void handleSetSegmentFlags(c.inputLocked ? "unlock" : "lock", [c.id]); }}
@@ -4940,7 +4947,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                         : c.state.tone === "review" ? <Info className="size-3 shrink-0" aria-hidden />
                                         : c.state.tone === "busy" ? (videoBusyPaused ? <Pause className="size-3" aria-hidden /> : <Loader2 className="size-3 animate-spin" />)
                                         : <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden />}
-                                    <span className="truncate">{videoBusy && c.state.tone === "busy" ? videoBusyLabel : c.videoInputOutdated && c.videoUrl && !c.inputLocked ? "输入有变化" : compactStateLabel(c.state.label)}</span>
+                                    <span className="truncate">{videoBusy && c.state.tone === "busy" ? videoBusyLabel : c.videoInputOutdated && c.videoUrl && (!c.inputLocked||speechProject.kind==="folder") ? "输入有变化" : compactStateLabel(c.state.label)}</span>
                                 </span>
                             </Tooltip>
                             {speechCounts.has(c.id) && <span className="truncate text-muted-foreground">{t("clipSpeech.title",{n:speechCounts.get(c.id)})}</span>}

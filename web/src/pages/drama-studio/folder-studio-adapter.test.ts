@@ -135,7 +135,9 @@ test("folder segment archive affects the original list only, retaining the actua
     const next=structuredClone(snapshot);
     next.episodes.ep1.sceneRecords.sc1.clips[0].archived=true;
     next.episodes.ep1.sceneRecords.sc1.clips[0].archivedAt="2027-01-01";
+    next.episodes.ep1.sceneRecords.sc1.clips[0].inputLocked=true;next.episodes.ep1.sceneRecords.sc1.clips[0].inputLockedAt="2027-01-02";
     const clip=folderStudioClipMedia(next,"ep1")[0];
+    assert.equal(clip.inputLocked,true);assert.equal(clip.inputLockedAt,"2027-01-02");
     assert.equal(clip.archived,true);assert.equal(clip.archivedAt,"2027-01-01");
     assert.equal(clip.storageKey,"video:media/videos/a.mp4");
     assert.equal(clip.inputOutdated,false);

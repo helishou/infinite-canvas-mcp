@@ -179,6 +179,22 @@ test("folder project routes open actual files, merge distinct shots, reject conf
     assert.deepEqual(packed.data.episodes[0].clips[0].shots.map((r:any)=>r.visual),["local","external"]);
     assert.equal((await call("/"+id+"/director-pack-preview",{episodeIds:["ep","other"],prompts:true})).status,400);
     assert.equal((await call("/"+id+"/director-pack-preview",{episodeIds:["ep"],prompts:false})).data.episodes[0].clips[0].prompt,"");
+    const lock={episodeId:"ep",segmentIds:["c"],inputLocked:true,expected:{c:false}};
+    const flags=await call("/"+id+"/segment-input-lock",lock);assert.equal(flags.status,200,JSON.stringify(flags.data));
+    assert.equal(flags.data.episodes.ep.sceneRecords.sc.clips[0].inputLocked,true);
+    assert.equal((await call("/"+id+"/segment-input-lock",lock)).data.receipt.writes,0);
+    assert.equal((await call("/open",{directory:root})).data.episodes.ep.sceneRecords.sc.clips[0].inputLocked,true);
+    const source=flags.data.files.find((row:any)=>row.file===prompt);
+    const patch={file:source.file,baseline:source.text,baselineHash:source.sha256,text:"manual new prompt"};
+    const denied=await call("/"+id+"/save",patch);assert.equal(denied.status,400);assert.match(denied.data.error,/输入已锁定/);
+    assert.equal(fs.readFileSync(path.join(root,prompt),"utf8"),"old");
+    const unlockConflict=await call("/"+id+"/save",{...patch,baseline:source.text+" stale",baselineHash:"0".repeat(64),unlockPrompt:true});
+    assert.equal(unlockConflict.status,400);assert.equal((await call("/"+id)).data.episodes.ep.sceneRecords.sc.clips[0].inputLocked,true);
+    const unlocked=await call("/"+id+"/save",{...patch,unlockPrompt:true});assert.equal(unlocked.status,200,JSON.stringify(unlocked.data));
+    assert.equal(unlocked.data.receipt.writes,2);assert.equal(unlocked.data.episodes.ep.prompts.c,patch.text);
+    assert.equal(unlocked.data.episodes.ep.sceneRecords.sc.clips[0].inputLocked,false);
+    assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),beforeSelections);
+
 });
 
 

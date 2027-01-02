@@ -177,6 +177,12 @@ try{
  const archivedScene=JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/scenes/sc.json"),"utf8"));
  assert.equal(archivedScene.clips[0].archived,false);
  assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),initialSelection);
+ await page.getByRole("button",{name:"锁定第 1 段输入",exact:true}).click();
+ await page.getByRole("button",{name:"解锁第 1 段输入",exact:true}).waitFor();
+ assert.equal(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/scenes/sc.json"),"utf8")).clips[0].inputLocked,true);
+ await page.getByRole("button",{name:"解锁第 1 段输入",exact:true}).click();
+ await page.getByRole("button",{name:"锁定第 1 段输入",exact:true}).waitFor();
+ assert.equal(JSON.parse(fs.readFileSync(path.join(root,"episodes/ep/scenes/sc.json"),"utf8")).clips[0].inputLocked,false);
  await page.locator("[data-studio-seg-checkbox]").first().check();
  await page.locator("[data-studio-segment-select-all]").click();
  assert.equal(await page.locator("[data-studio-seg-checkbox]:checked").count(),2);

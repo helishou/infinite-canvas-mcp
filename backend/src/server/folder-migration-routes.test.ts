@@ -61,7 +61,7 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
         if(i<24)refs.push({id:"reference-"+i,assetId:"asset-hero",subjectId:"hero",pictureBindingId:i===23?"pinned":"portrait",picturePurpose:["identity"],storageKey:i===23?"image:hero-night":"image:hero",role:"character_identity"});
         if(i===0)refs.push({id:"prop-0",assetId:"asset-prop",subjectId:"prop-sub",pictureBindingId:"prop-pic",picturePurpose:["prop"],storageKey:"image:prop",role:"prop"},{id:"visitor-0",assetId:"asset-visitor",subjectId:"visitor",pictureBindingId:"visitor-pic",picturePurpose:["identity"],storageKey:"image:visitor",role:"character_identity"});
         return {id:i===0?"physical":"physical-"+(i+1),duration:4,taskMode:"ref2va",productionClipProjection:{targetId:segment.id},
-            prompt:i<24?"The actor <Picture 2> enters.":"Room <Picture 1>.",...(i===0?{resultStorageKey:"video:current",status:"success",inputOutdated:true,archived:true,archivedAt:now,results:[{storageKey:"video:current"}]}:{}),
+            prompt:i<24?"The actor <Picture 2> enters.":"Room <Picture 1>.",...(i===0?{resultStorageKey:"video:current",status:"success",inputOutdated:true,archived:true,archivedAt:now,results:[{storageKey:"video:current"}]}:i===25?{inputLocked:true,inputLockedAt:now}:{}),
             referenceBindings:refs.map(r=>({...r,usage:"reference",mediaType:"image",enabled:true,label:r.subjectId,tags:[],mediaBinding:"fixed_archive"}))};
     });
     db.createCanvasProject({id:"canvas",title:"Fixture",nodes:[{id:"h3",type:"minimax-h3:video",metadata:{productionOwnerKind:"episode",productionOwnerId:"ep",productionSceneId:"scene",segments}}],connections:[]});
@@ -148,6 +148,7 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     assert.equal(ep.sceneRecords[sceneId].clips[0].pictureOrder?.length,4);
     assert.equal(ep.sceneRecords[sceneId].clips[0].archived,true);assert.equal(ep.sceneRecords[sceneId].clips[0].archivedAt,now);
     assert.ok(!ep.sceneRecords[sceneId].clips[1].pictureOrder);
+    const lastClip=Object.values(ep.sceneRecords).flatMap(s=>s.clips).find(c=>c.id==="clip-26")!;assert.equal(lastClip.inputLocked,true);assert.equal(lastClip.inputLockedAt,now);
     const hero=Object.values(folder.assets).find(a=>a.legacySubjectId==="hero")!;const nextLook=originalRefs[23].references[1].lookId;
     assert.equal(originalRefs[24].references.length,1);assert.equal(originalRefs[25].references.length,1);
     const look=previewFolderLook(folder,{assetId:hero.id,lookId:nextLook,episodeId:epId});

@@ -71,6 +71,11 @@ test("392 selected clips: repeated polling hashes and compiles changed sources o
         const afterArchive=await poll();assert.equal(afterArchive.diagnostics.compiledClips,0);assert.deepEqual(afterArchive.outdated,{});
         // Keep the flags in later fixture edits.
         Object.assign(scene.clips[0],{archived:true});Object.assign(scene.clips[1],{archived:true});
+        const lock=await fetch(url+"/"+opened.sessionId+"/segment-input-lock",{method:"POST",headers,
+            body:JSON.stringify({episodeId:"ep",segmentIds:["clip-1","clip-2"],inputLocked:true,expected:{"clip-1":false,"clip-2":false}})});
+        assert.equal(lock.status,200,await lock.text());
+        const afterLock=await poll();assert.equal(afterLock.diagnostics.compiledClips,0);assert.deepEqual(afterLock.outdated,{});
+        Object.assign(scene.clips[0],{inputLocked:true});Object.assign(scene.clips[1],{inputLocked:true});
         // Same file size, restore old mtime. ctimeNs must invalidate.
         const prompt="episodes/ep/prompts/clip-20.md",abs=path.join(root,prompt),st=fs.statSync(abs);
         put(prompt,"Edited clip-20");fs.utimesSync(abs,st.atime,st.mtime);

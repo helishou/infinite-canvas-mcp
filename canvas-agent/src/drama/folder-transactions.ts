@@ -7,6 +7,7 @@ import {folderIdPathRegExp,isFolderId} from "./folder-id.js";
 import {EPISODE_SOURCE_CHARS,MAX_CHAPTERS_PER_EPISODE,groupChaptersIntoEpisodes,episodeTitleForGroup} from "./chapter-episodes.js";
 import {recordFolderEditSnapshot,listFolderEditSnapshots} from "./folder-edit-history.js";
 import {canonicalProduction} from "./production-canonical.js";
+import {assertFolderInputLocks} from "./folder-input-lock.js";
 
 export type FolderFileChange = {path:string;beforeSha256:string;after:string};
 export type FolderEditPlan = {
@@ -329,6 +330,7 @@ function applyLockedFolderEditPlan(root:string,plan:FolderEditPlan,receiptFile?:
             // Check each media dependency on the side where it is referenced.
             if(image&&current.inputHashes[image.previousFile]!==image.previousSha256)throw new FolderEditConflict([image.previousFile]);
             if(image&&prospective.inputHashes[image.file]!==image.sha256)throw new FolderEditConflict([image.file]);
+            assertFolderInputLocks(current,prospective);
             recordFolderEditSnapshot(root,current,{kind:"before",operationId:plan.id});
             fs.mkdirSync(backupDir,{recursive:true,mode:0o700});
             for(const change of changes){
@@ -774,6 +776,7 @@ export function applyFolderStructuralTransaction(root:string,transaction:FolderS
         if(affected.length)throw new FolderEditConflict(affected);
         if(before.project.id!==transaction.projectId||after.project.id!==transaction.projectId)throw Error("Structural project identity mismatch");
         for(const change of changes)verifyRetireLineage(after,change);
+        assertFolderInputLocks(before,after);
         validate(before,after,!!existing||allDone);
         if(allDone&&!existing)return {planId:id,status:"already-applied" as const,writes:0,mediaSubmitted:false as const};
         let journal={...expectedJournal,completed:existing?.completed??[],createdAt:existing?.createdAt??new Date().toISOString()};

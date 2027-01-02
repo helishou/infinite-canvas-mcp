@@ -209,3 +209,17 @@ test("two archived looks of one asset in the same shots need a lookId-qualified 
     save([...head,slot("morning"),slot("special")]);
     assert.match(resolveFolderReferences(readFolderProject(root))[0].issues.map(i=>i.code).join(","),/PICTURE_ORDER_CONFLICT/);
 });
+
+
+test("locked reference edits surface the affected stable Clip in preview and preserve independent edits",t=>{
+    const f=fixture(t),sceneFile=f.base+"/scenes/scene1.json",scene=JSON.parse(readFileSync(path.join(f.root,sceneFile),"utf8"));
+    scene.clips[0].inputLocked=true;f.put(sceneFile,scene);
+    const before=readFolderProject(f.root),look=previewFolderLook(before,{assetId:"muli",lookId:"night"});
+    assert.equal(look.plan,null);assert.deepEqual(look.blockers.filter(b=>b.issues.some(i=>i.code==="INPUT_LOCKED")).map(b=>b.clipId),["clip1"]);
+    const other=previewFolderLook(before,{assetId:"luchen",lookId:"default"});assert.ok(other.plan);
+    f.put("assets/scenes/other-room/asset.json",{id:"other-room",kind:"scene",name:"Other",defaultLook:"main",looks:{main:{main:"room.png"}}});f.put("assets/scenes/other-room/room.png","other bytes");
+    const p=readFolderProject(f.root),request={episodeId:"episode-stable",sceneId:"scene1",assetId:"other-room"};
+    const blocked=previewFolderScene(p,{...request,targetIds:["clip1","clip2"]});assert.equal(blocked.plan,null);assert.equal(blocked.blockers[0].clipId,"clip1");
+    const independent=previewFolderScene(p,{...request,targetIds:["clip2"]});assert.ok(independent.plan);assert.equal(applyFolderEditPlan(f.root,independent.plan!).writes,1);
+    assert.equal(readFolderProject(f.root).episodes["episode-stable"].sceneRecords.scene1.shots[0].scene?.assetId,"bedroom");
+});

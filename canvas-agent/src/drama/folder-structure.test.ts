@@ -248,3 +248,13 @@ test("structure split works with Chinese episode/clip ids",t=>{
     assert.deepEqual(ep.sceneRecords["01-龙宫密室"].clips.map(c=>c.id),["clip-01a","clip-01b"]);
     assert.equal(ep.prompts["clip-01a"],"第一段");
 });
+
+
+test("a pending locked Clip or locked successor input cannot be structurally retired or rebound",t=>{
+    const f=fixture(t),scene=JSON.parse(f.read(f.scenePath));scene.clips[0].inputLocked=true;f.write(f.scenePath,json(scene));
+    assert.throws(()=>previewFolderSplitClip(f.root,f.request),/输入已锁定.*e\/c/);
+    scene.clips[0].inputLocked=false;scene.clips[1].inputLocked=true;f.write(f.scenePath,json(scene));
+    assert.throws(()=>previewFolderSplitClip(f.root,f.request),/输入已锁定.*e\/other/);
+    assert.equal(readFolderProject(f.root).episodes.e.prompts.c,"old source prompt");
+    assert.equal(pendingFolderJournals(f.root).length,0);
+});

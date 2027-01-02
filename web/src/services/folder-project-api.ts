@@ -8,13 +8,13 @@ export type FolderSnapshot = {
     sessionId:string; directory:string; revision:string; project:{id:string;title:string;episodes:string[];retiredEpisodes?:Array<{id:string;title:string;position:number;operationId:string;retiredAt:string}>;directingRules?:DirectingRules;videoModel?:string;videoSize?:string};
     assets:Record<string,{id:string;name:string;kind:string;defaultLook:string;looks:Record<string,unknown>}>;
     episodes:Record<string,{id:string;title:string;scenes:string[];script:string;sourceFormat?:"novel"|"script"|"storyboard";sourceText?:string;sourceChapterFiles?:Array<{file:string;no:number;title:string;sourceFormat:"novel"|"script"|"storyboard"}>;legacyEpisodeId?:string;directingRules?:DirectingRules;fps_num?:number;fps_den?:number;defaults?:{videoModel?:string};
-        sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[];videoModel?:string;videoSize?:string;archived?:boolean;archivedAt?:string}>}>;
+        sceneRecords:Record<string,{id:string;shots:Array<{id:string;duration:number;visual?:string;[key:string]:unknown}>;clips:Array<{id:string;shotIds:string[];videoModel?:string;videoSize?:string;archived?:boolean;archivedAt?:string;inputLocked?:boolean;inputLockedAt?:string}>}>;
         prompts:Record<string,string>;selections:Record<string,{file:string;sha256?:string;takeId?:string}>}>;
     references:Array<{episodeId:string;sceneId:string;clipId:string;references:Picture[];warnings:string[];issues:Array<{message:string}>}>;
     continuity?:Record<string,{rows:Array<{from:string;to:string;decision:{tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean;reason:string}|null;status:string;executionBlocked:boolean;findings:Array<{code:string;message:string}>}>;orphaned:Array<{code:string;message:string}>}>;
     files:SourceFile[];media:Array<{file:string;sha256:string}>;
 };
-export type FolderDraft={file:string;baseline:string;baselineHash:string;text:string;sourceEpisodeId?:string};
+export type FolderDraft={file:string;baseline:string;baselineHash:string;text:string;sourceEpisodeId?:string;unlockPrompt?:true};
 export type FolderConflict={file:string;baseline:string;local:string;remote:string;remoteHash:string;conflicts:Array<{path:string}>};
 const base="/folder-projects";
 export type FolderCatalogEntry={directory:string;id:string;title:string;formatVersion:number;episodeCount:number};
@@ -48,6 +48,7 @@ export type FolderPackEpisode={episodeId:string;title:string;fpsNum:number;fpsDe
     references:Array<Picture&{role:string}>;incomingBoundary?:{from:string;to:string;tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean};size?:string;
 }>};
 export const folderPackPreview=(sessionId:string,episodeIds:string[],prompts:boolean)=>request<{sessionId:string;projectId:string;revision:string;episodes:FolderPackEpisode[]}>("POST",route(sessionId,"director-pack-preview"),{episodeIds,prompts});
+export const setFolderSegmentInputLock=(sessionId:string,input:{episodeId:string;segmentIds:string[];inputLocked:boolean;expected:Record<string,boolean>})=>request<FolderSnapshot>("POST",route(sessionId,"segment-input-lock"),input);
 export const setFolderSegmentArchive=(sessionId:string,input:{episodeId:string;segmentIds:string[];archived:boolean;expected:Record<string,boolean>})=>request<FolderSnapshot>("POST",route(sessionId,"segment-archive"),input);
 export const folderSegmentModels=(sessionId:string,episodeId:string)=>request<import("./backend-api").StudioClipVideoModels>("GET",route(sessionId,"segment-video-models")+"?"+new URLSearchParams({episodeId}));
 export const saveFolderSegmentModels=(sessionId:string,input:{episodeId:string;segmentIds:string[];model:string|null;expected:Record<string,string|null>})=>request<FolderSnapshot & import("./backend-api").StudioClipVideoModelReceipt>("POST",route(sessionId,"segment-video-models"),input);

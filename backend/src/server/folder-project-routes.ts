@@ -32,7 +32,7 @@ import { listFolderProjects } from "./folder-catalog.js";
 const hash=(s:string)=>createHash("sha256").update(s).digest("hex");
 const key=z.string().min(1);
 const openInput=z.object({directory:key,title:key.optional()}).strict();
-const saveInput=z.object({file:key,baseline:z.string(),baselineHash:z.string().regex(/^[a-f0-9]{64}$/),text:z.string(),sourceEpisodeId:folderIdSchema.optional()}).strict();
+const saveInput=z.object({file:key,baseline:z.string(),baselineHash:z.string().regex(/^[a-f0-9]{64}$/),text:z.string(),sourceEpisodeId:folderIdSchema.optional(),unlockPrompt: z.literal(true).optional()}).strict();
 const mime:Record<string,string>={".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".mp4":"video/mp4",".webm":"video/webm",".wav":"audio/wav",".mp3":"audio/mpeg"};
 type Loaded=ReturnType<typeof readFolderProject>;
 type Session={root:string;projectId:string;token:string;cachedMedia:Map<string,{stat:string;digest:string}>;cachedSource:Map<string,FolderSourceText&{stat:string}>;cachedClipBasis:Map<string,{basis:string;inputHash?:string}>;viewedMedia:Map<string,string>;lastView?:Loaded};
@@ -292,7 +292,18 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             // prospective project is still validated by the transaction.
             const authoring=folderIdPathRegExp("episodes\\/{id}\\/(prompts\\/{id}\\.md|scenes\\/{id}\\.json)").test(input.file);
             const scope=authoring?{readPaths:[input.file,input.file.split("/").slice(0,2).join("/")+"/episode.json"]}:undefined;
-            const plan=buildFolderEditPlan(p.inputHashes,[{path:input.file,after:merged}],scope);
+            const changes=[{path:input.file,after:merged}];
+            if(input.unlockPrompt){
+                const ep=p.episodes[input.file.split("/")[1]],clipId=input.file.split("/").at(-1)?.slice(0,-3);
+                if(!ep||!clipId||input.file!==`episodes/${ep.id}/prompts/${clipId}.md`)throw Error("Explicit prompt unlock is only valid for the current Clip prompt");
+                const scene=Object.values(ep.sceneRecords).find(s=>s.clips.some(c=>c.id===clipId));
+                if(!scene)throw Error("Unknown folder Clip");
+                if(scene.clips.find(c=>c.id===clipId)?.inputLocked===true){
+                    const clips=scene.clips.map(c=>{if(c.id!==clipId)return c;const next={...c,inputLocked:false};delete next.inputLockedAt;return next;});
+                    changes.push({path:`episodes/${ep.id}/scenes/${scene.id}.json`,after:JSON.stringify({...scene,clips},null,2)+"\n"});
+                }
+            }
+            const plan=buildFolderEditPlan(p.inputHashes,changes,scope);
             const receipt=applyFolderEditPlan(s.root,plan);
             const next=load(s);
             res.json({ok:true,...snapshot(s,next),receipt,merged:merged!==input.text});
@@ -448,12 +459,14 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             res.json({ok:true,sessionId:s.token,projectId:p.project.id,revision:view.revision,episodes,mediaSubmitted:false});
         }catch(error){handle(res,error);}
     });
-    // Segment archive is a presentation flag only, just like ordinary
-    // Studio: no execution gate, media change, or change to the clip input.
-    app.post(base+"/:sessionId/segment-archive", (req,res)=>{
+    // Both flags are persisted on the same formal Clip. Archive is only a
+    // display flag; input-lock is enforced in the shared edit transaction.
+    const segmentFlag=(flag:"archived"|"inputLocked",stamp:"archivedAt"|"inputLockedAt")=>(req:Request,res:Response)=>{
         try{
-            const input=z.object({episodeId:folderIdSchema,segmentIds:z.array(folderIdSchema).min(1),archived:z.boolean(),
-                expected:z.record(folderIdSchema,z.boolean())}).strict().parse(req.body);
+            const basis={episodeId:folderIdSchema,segmentIds:z.array(folderIdSchema).min(1),expected:z.record(folderIdSchema,z.boolean())};
+            const input=flag==="archived"?z.object({...basis,archived:z.boolean()}).strict().parse(req.body)
+                :z.object({...basis,inputLocked:z.boolean()}).strict().parse(req.body);
+            const enabled="archived" in input?input.archived:input.inputLocked;
             const s=sessionOf(req),p=load(s,true),ep=p.episodes[input.episodeId];
             if(!ep)throw Error("Unknown folder episode");
             const ids=new Set(input.segmentIds),changes=[];
@@ -461,13 +474,13 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 const scene=ep.sceneRecords[sceneId];let changed=false;
                 const clips=scene.clips.map(c=>{
                     if(!ids.delete(c.id))return c;
-                    const current=c.archived===true;
-                    if(!Object.hasOwn(input.expected,c.id))throw Error("Missing segment archive edit basis: "+c.id);
-                    if(current!==input.expected[c.id]&&current!==input.archived)throw new FolderEditConflict(["Clip archive: "+c.id]);
-                    if(current===input.archived)return c;
+                    const current=c[flag]===true;
+                    if(!Object.hasOwn(input.expected,c.id))throw Error("Missing segment "+flag+" edit basis: "+c.id);
+                    if(current!==input.expected[c.id]&&current!==enabled)throw new FolderEditConflict(["Clip "+flag+": "+c.id]);
+                    if(current===enabled)return c;
                     changed=true;
-                    const next={...c,archived:input.archived};
-                    if(input.archived)next.archivedAt=new Date().toISOString();else delete next.archivedAt;
+                    const next={...c,[flag]:enabled};
+                    if(enabled)next[stamp]=new Date().toISOString();else delete next[stamp];
                     return next;
                 });
                 if(changed)changes.push({path:"episodes/"+ep.id+"/scenes/"+sceneId+".json",after:JSON.stringify({...scene,clips},null,2)+"\n"});
@@ -476,7 +489,9 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             const receipt=changes.length?applyFolderEditPlan(s.root,buildFolderEditPlan(p.inputHashes,changes,{readPaths:["episodes/"+ep.id+"/episode.json"]})):{writes:0};
             res.json({ok:true,...snapshot(s,load(s)),receipt,mediaSubmitted:false});
         }catch(error){handle(res,error);}
-    });
+    };
+    app.post(base+"/:sessionId/segment-archive",segmentFlag("archived","archivedAt"));
+    app.post(base+"/:sessionId/segment-input-lock",segmentFlag("inputLocked","inputLockedAt"));
     // Explicit production actions. The editor/poll/save paths never create a task.
     if(execution){
         app.get(base+"/:sessionId/models",(req,res)=>{
@@ -570,6 +585,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     return scene.clips.map(clip=>[clip.id,{sceneId,clip,shots:clip.shotIds.map(id=>shots.get(id))}] as const);
                 }));
                 let compiledClips=0;
+                const dialogueRule=resolveDirectingRules(p.project.directingRules,ep.directingRules).dialogue;
                 for(const cacheKey of s.cachedClipBasis.keys())if(cacheKey.startsWith(episodeId+"/")&&!Object.hasOwn(ep.prompts,cacheKey.slice(episodeId.length+1)))s.cachedClipBasis.delete(cacheKey);
                 for(const [clipId,selection] of Object.entries(ep.selections)){
                     const history=readFolderHistory(p,episodeId,clipId);
@@ -580,8 +596,8 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                     // ordered resolved Picture slots, formal shots, incoming edge,
                     // FPS and authored text. Cache only this advisory result.
                     const scoped=clips.get(clipId),row=rows.get(clipId),cacheKey=episodeId+"/"+clipId;
-                    const {archived:_archived,archivedAt:_archivedAt,...clipInputFields}=scoped?.clip??{};
-                    const basis=folderExecutionHash([scoped?{...scoped,clip:clipInputFields}:null,ep.prompts[clipId],ep.fps_num,ep.fps_den,ep.boundaries?.filter(b=>b.to===clipId),scoped?.clip.videoSize??ep.defaults?.videoSize??p.project.videoSize,row]);
+                    const {archived:_archived,archivedAt:_archivedAt,inputLocked:_inputLocked,inputLockedAt:_inputLockedAt,...clipInputFields}=scoped?.clip??{};
+                    const basis=folderExecutionHash([scoped?{...scoped,clip:clipInputFields}:null,ep.prompts[clipId],ep.fps_num,ep.fps_den,ep.boundaries?.filter(b=>b.to===clipId),scoped?.clip.videoSize??ep.defaults?.videoSize??p.project.videoSize,dialogueRule,row]);
                     let compiled=s.cachedClipBasis.get(cacheKey);
                     if(compiled?.basis!==basis){
                         compiledClips++;

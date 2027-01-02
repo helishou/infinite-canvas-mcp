@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {folderClipInput,folderExecutionHash} from "./folder-execution.js";
 import {initFolderProject,readFolderProject} from "./folder-project.js";
 import {applyFolderEditPlan,buildFolderEditPlan,FolderEditConflict,hashFolderFile} from "./folder-transactions.js";
 
@@ -332,4 +333,46 @@ test("persistent Windows lock-permission error does not run the edit or remove a
     injected.mock.restore();
     assert.equal(readFolderProject(f.root).assets.hero.defaultLook,"a");
     assert.equal(fs.existsSync(location),false);
+});
+
+
+test("formal input locks protect exact source, inherited pictures, model and structure without freezing unrelated work",t=>{
+    const f=fixture(t),sceneFile="episodes/episode-a/scenes/scene-a.json",prompt="episodes/episode-a/prompts/clip.md",episodeFile="episodes/episode-a/episode.json",selections="episodes/episode-a/selections.json";
+    const original=readFolderProject(f.root),hash=folderExecutionHash(folderClipInput(original,"episode-a","clip"));
+    const edit=(changes:{path:string;after:string}[])=>applyFolderEditPlan(f.root,buildFolderEditPlan(readFolderProject(f.root).inputHashes,changes));
+    const scene=()=>JSON.parse(f.read(sceneFile));
+    const setLock=(value:boolean)=>{const next=scene();next.clips[0].inputLocked=value;return edit([{path:sceneFile,after:json(next)}]);};
+    assert.equal(setLock(true).writes,1);
+    assert.equal(folderExecutionHash(folderClipInput(readFolderProject(f.root),"episode-a","clip")),hash);
+    const intact=readFolderProject(f.root).inputHashes;
+    assert.throws(()=>edit([{path:prompt,after:"replace prompt"}]),/输入已锁定.*episode-a\/clip/);
+    assert.throws(()=>applyFolderEditPlan(f.root,f.next()),/输入已锁定/);
+    const ep=JSON.parse(f.read(episodeFile));
+    assert.throws(()=>edit([{path:episodeFile,after:json({...ep,defaults:{videoModel:"new-fixed-model"}})}]),/输入已锁定/);
+    assert.throws(()=>edit([{path:episodeFile,after:json({...ep,defaults:{videoSize:"480x864"}})}]),/输入已锁定/);
+    const revised=scene();revised.shots[0].duration=6;
+    assert.throws(()=>edit([{path:sceneFile,after:json(revised)}]),/输入已锁定/);
+    const omitted=scene();delete omitted.clips[0].inputLocked;
+    assert.throws(()=>edit([{path:sceneFile,after:json(omitted)}]),/输入已锁定/);
+    assert.deepEqual(readFolderProject(f.root).inputHashes,intact);
+    // Ordinary project titles, unused look metadata, archive and selection changes remain legal.
+    const unused={...f.asset,looks:{...f.asset.looks,b:{...f.asset.looks.b,description:"unused revision"}}};
+    assert.equal(applyFolderEditPlan(f.root,f.plan(unused)).writes,1);
+    assert.equal(edit([{path:episodeFile,after:json({...ep,title:"New episode title"})}]).writes,1);
+    const archive=scene();archive.clips[0].archived=true;
+    assert.equal(edit([{path:sceneFile,after:json(archive)}]).writes,1);
+    assert.equal(applyFolderEditPlan(f.root,buildFolderEditPlan(readFolderProject(f.root).inputHashes,[{path:selections,after:"{}"}],{readPaths:[selections]})).writes,1);
+    assert.equal(folderExecutionHash(folderClipInput(readFolderProject(f.root),"episode-a","clip")),hash);
+    // A directly edited file cannot be intercepted; the next actual execution hash exposes the change.
+    f.write(prompt,"external editor new prompt");
+    assert.notEqual(folderExecutionHash(folderClipInput(readFolderProject(f.root),"episode-a","clip")),hash);
+    assert.equal(setLock(false).writes,1);
+    assert.equal(edit([{path:prompt,after:"explicit unlocked prompt"}]).writes,1);
+});
+
+test("a lock does not allow silent partial application of a shared image adoption",t=>{
+    const f=fixture(t),sceneFile="episodes/episode-a/scenes/scene-a.json",scene=JSON.parse(f.read(sceneFile));scene.clips[0].inputLocked=true;
+    f.write(sceneFile,json(scene));const p=readFolderProject(f.root),before=f.read(assetFile),bytes=Buffer.from("candidate image"),sha256=createHash("sha256").update(bytes).digest("hex");
+    assert.throws(()=>adoptFolderAssetImage(f.root,{projectId:"work",operationId:"lock-test",workspaceId:"workspace",nodeId:"node",assetId:"hero",lookId:"a",extension:"png",sha256,bytes,expectedSha256:p.inputHashes["assets/characters/hero/a.png"]}),/输入已锁定/);
+    assert.equal(f.read(assetFile),before);assert.equal(f.read("assets/characters/hero/a.png"),"fixture-a");
 });

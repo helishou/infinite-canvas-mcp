@@ -44,7 +44,8 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
         const row = snapshot.files.find(entry => entry.file === file);
         if (!row) throw new Error(`正式提示词文件不存在：${file}`);
         if (baseline !== undefined && baseline !== row.text) throw new Error("提示词文件已被外部修改，请先刷新并复核差异");
-        await folder.saveFile({ file, baseline: row.text, baselineHash: row.sha256, text });
+        const locked=Object.values(snapshot.episodes[ep]?.sceneRecords??{}).some(scene=>scene.clips.some(c=>c.id===segmentId&&c.inputLocked===true));
+        await folder.saveFile({ file, baseline: row.text, baselineHash: row.sha256, text,...(locked?{unlockPrompt:true as const}:{}) });
         await folder.refresh();
     }, [folder, snapshot]);
 
