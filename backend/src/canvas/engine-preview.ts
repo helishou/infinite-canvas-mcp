@@ -90,6 +90,13 @@ const defaultFetcher: PreviewFetcher = async (submission, token) => {
     if (submission.driver === "tela") return client.telaLivePreview(submission.engineTaskId);
     // Existing Comfy/KJ image and MP4 previews keep their existing contract.
     const detail = await client.taskDetail(submission.engineTaskId);
+    // A recovered dynamic submission has only its original gateway task ID,
+    // not an execution-route receipt. Resolve the driver from that exact task,
+    // rather than treating every unknown route as a ComfyUI preview.
+    if (!submission.driver && detail.id === submission.engineTaskId && detail.kind === "tela:video"
+        && ["queued", "running", "in_progress"].includes(String(detail.status))) {
+        return client.telaLivePreview(submission.engineTaskId);
+    }
     return isPreview(detail.preview) ? detail.preview : null;
 };
 

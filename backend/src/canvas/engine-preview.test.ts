@@ -115,7 +115,13 @@ test("actual Tela HTTP preview is read-only, same-channel authenticated, exact r
     const server = http.createServer((req,res) => {
         calls.push(req.method + " " + req.url);
         assert.equal(req.headers.authorization, "Bearer original-only");
-        if (req.url?.startsWith("/api/tasks/")) return res.end(JSON.stringify({ status: "running", preview: { source: "step", dataUrl: "data:video/mp4;base64,AAAA", mime: "video/mp4", nodeId: "engine-node" } }));
+        if (req.url?.startsWith("/api/tasks/")) {
+            if (mode === "recovered-tela" || mode === "wrong-recovered-tela") return res.end(JSON.stringify({
+                id: mode === "recovered-tela" ? req.url.split("/").at(-1) : "another-task",
+                kind: "tela:video", status: "running",
+            }));
+            return res.end(JSON.stringify({ status: "running", preview: { source: "step", dataUrl: "data:video/mp4;base64,AAAA", mime: "video/mp4", nodeId: "engine-node" } }));
+        }
         if (req.url?.endsWith("/preview")) {
             if (mode === "missing") return res.writeHead(404).end();
             if (mode === "redirect") return res.writeHead(302, { location: "http://127.0.0.1:1/foreign" }).end();
@@ -132,7 +138,7 @@ test("actual Tela HTTP preview is read-only, same-channel authenticated, exact r
     const baseUrl = "http://127.0.0.1:" + (server.address() as {port:number}).port;
     const settings = { "ai.config": { channels: [{ id: "foreign", kind: "api", baseUrl: "http://127.0.0.1:1", apiKey: "wrong", models: [] }, { id: "original", kind: "api", baseUrl, apiKey: "original-only", models: [{ name: "alias", engineModel: "tela-preset" }] }] } };
     let i = 0;
-    function fixture(driver: "tela" | "comfyui" = "tela", markerOnly = false, address = baseUrl) {
+    function fixture(driver: "tela" | "comfyui" | "pending_route" = "tela", markerOnly = false, address = baseUrl) {
         const id = "video-" + (++i), parent = "parent-" + i, remote = "native-" + i;
         const child = { id, parentTaskId: parent, kind: "canvas-video", status: "running", projectId: "p", nodeId: "mynode", segmentId: "clip" + i, input: { model: "original::alias" } };
         const config = fakeStores([child,{ id: parent, kind: "canvas-h3-run", status: "running", projectId: "p", result: { currentChildTaskId: id } }], {
@@ -170,6 +176,24 @@ test("actual Tela HTTP preview is read-only, same-channel authenticated, exact r
     mode = "active";
     const legacy = fixture("tela", true);
     assert.equal((await resolveTaskLivePreview(legacy.config, legacy.id))?.mime, "image/png", "old Tela marker identifies native task");
+    mode = "recovered-tela";
+    const recovered = fixture("pending_route");
+    assert.equal(engineSubmissionOf(recovered.config, recovered.parent)?.driver, undefined);
+    const start = calls.length;
+    const restored = await resolveTaskLivePreview(recovered.config, recovered.parent);
+    assert.equal(restored?.mime, "image/png");
+    assert.equal(restored?.sourceTaskId, recovered.id);
+    assert.deepEqual(calls.slice(start), [
+        "GET /api/tasks/" + recovered.remote,
+        "GET /v1/videos/" + recovered.remote,
+        "GET /v1/videos/" + recovered.remote + "/preview",
+    ]);
+    mode = "wrong-recovered-tela";
+    const wrong = fixture("pending_route");
+    const beforeWrong = calls.length;
+    assert.equal(await resolveTaskLivePreview(wrong.config, wrong.parent), null);
+    assert.deepEqual(calls.slice(beforeWrong), ["GET /api/tasks/" + wrong.remote]);
+    mode = "active";
     const comfy = fixture("comfyui");
     const old = await resolveTaskLivePreview(comfy.config, comfy.parent);
     assert.equal(old?.mime, "video/mp4");

@@ -495,8 +495,8 @@ export class CanvasEngineClient {
      * 任务详情（含生成态预览帧）。预览帧只在引擎内存里、随轮询现取，
      * 仅供画布节点生成态显示，绝不参与产物回写或归档。
      */
-    async taskDetail(taskId: string): Promise<{ status?: string; preview?: EngineTaskLivePreview | null }> {
-        return await this.request<{ status?: string; preview?: EngineTaskLivePreview | null }>(`/api/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error" });
+    async taskDetail(taskId: string): Promise<{ id?: string; kind?: string; status?: string; preview?: EngineTaskLivePreview | null }> {
+        return await this.request<{ id?: string; kind?: string; status?: string; preview?: EngineTaskLivePreview | null }>(`/api/tasks/${encodeURIComponent(taskId)}`, { cache: "no-store", redirect: "error" });
     }
 
     /** Tela has a separate binary preview endpoint. The advertised URL is only
