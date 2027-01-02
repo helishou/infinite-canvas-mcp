@@ -5,6 +5,8 @@ import type { AssetNode } from "@basketikun/canvas-agent/shared-asset-reference"
 export type CanvasCommandContext = {
     /** 仅限进程内任务执行器传入；HTTP/MCP 入参不得透传此权限。 */
     runtimeWrite?: boolean;
+    /** Explicit formal boundary edit only; never supplied by HTTP/MCP. */
+    archivedBoundaryEdit?: boolean;
     /** Internal completion receipt only. Dispatchers publish success after canvas writeback. */
     /** Trusted in-process canonical media version ledger insert; shares the exact source edit receipt/rollback. */
     persistSharedMediaVersion?: (sourceRevision:number)=>void;

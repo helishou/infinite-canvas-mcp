@@ -143,19 +143,20 @@ export async function checkStudioCovers(page, origin, theme) {
     await page.locator("[data-studio-segment-versions]").waitFor();
     assert.equal(await page.locator("[data-studio-seg-facts]").count(), 0);
     assert.ok(requests.some(x => !x.poster && x.key === "video:clip2"));
-    const tailToggle = page.getByRole("checkbox", { name: "接上一段尾帧" });
-    for (const enabled of [true, false]) {
+    const tailToggle = page.getByRole("radio", { name: "尾帧参考" });
+    for (const [name, tailFrame, videoContinuation, motionContext] of [["尾帧参考",true,false,false],["视频续写",false,true,false],["潜空间续写",false,false,true],["不承接",false,false,false]]) {
+        const choice=page.getByRole("radio", {name,exact:true});
         const [saved] = await Promise.all([
             page.waitForResponse(res => new URL(res.url()).pathname.endsWith("/production/ops")),
-            tailToggle.click({ timeout: 8_000 }),
+            choice.click({ timeout: 8_000 }),
         ]);
         assert.equal(saved.status(), 200);
-        await page.waitForFunction(checked => {
-            const box = document.querySelector("[data-studio-seg-tail-frame]");
-            return box?.checked === checked && !box.disabled;
-        }, enabled);
-        assert.deepEqual(tailWrites.at(-1).map(({ type, boundary: { from, to, tailFrame } }) => ({ type, from, to, tailFrame })),
-            [{ type: "set_director_boundary", from: "A1", to: "A2", tailFrame: enabled }]);
+        await page.waitForFunction(name => {
+            const box = document.querySelector(`[data-studio-seg-continuity] input[aria-label="${name}"]`);
+            return box?.checked && !box.matches(":disabled");
+        }, name);
+        assert.deepEqual(tailWrites.at(-1).map(({ type, boundary: { from, to, tailFrame,videoContinuation,motionContext } }) => ({ type, from, to, tailFrame,videoContinuation,motionContext })),
+            [{ type: "set_director_boundary", from: "A1", to: "A2", tailFrame,videoContinuation,motionContext }]);
     }
     // Simulate the backend publishing a replacement while keeping the mounted board/card.
     replacementKey = "video:clip1-new";
@@ -174,7 +175,7 @@ export async function checkStudioCovers(page, origin, theme) {
         decodedSizes: ["320 × 180", "240 × 320"] });
     // The editor follows the rendered filter, not consecutive formal numbers.
     const prev = page.locator("[data-studio-seg-prev]"), next = page.locator("[data-studio-seg-next]");
-    const editor = page.getByRole("dialog").filter({has:page.locator("[data-studio-seg-player]")});
+    const editor = page.getByRole("dialog").filter({has:page.locator("[data-studio-seg-continuity]")});
     const expectSegment = async n => editor.getByText(new RegExp("第 " + n + " / 30 段")).waitFor();
     const closeEditor = async () => { await editor.getByRole("button", {name:"关闭", exact:true}).last().click(); await editor.waitFor({state:"hidden"}); };
     await page.getByRole("button", {name:/输入有变化 2/}).click();
@@ -192,6 +193,11 @@ export async function checkStudioCovers(page, origin, theme) {
     assert.equal(await editor.locator("[data-studio-shot-edit]").first().isDisabled(),true);
     assert.equal(await editor.locator("[data-studio-seg-regenerate]").isDisabled(),true);
     assert.equal(await editor.locator("[data-studio-seg-save]").isDisabled(),true);
+    const archivedMode=editor.getByRole("radio",{name:"视频续写",exact:true});
+    assert.equal(await archivedMode.isDisabled(),false);
+    await Promise.all([page.waitForResponse(res=>new URL(res.url()).pathname.endsWith("/production/ops")),archivedMode.click()]);
+    await page.waitForFunction(()=>document.querySelector('[data-studio-seg-continuity] input[value="video-continuation"]')?.checked);
+    assert.equal(tailWrites.at(-1)[0].boundary.to,"A8");
     assert.equal(await editor.locator("[data-studio-seg-refine]").isDisabled(),true);
     await editor.locator('[data-studio-editor-tab="prompt"]').click();
     assert.equal(await editor.locator("[data-studio-seg-rewrite]").isDisabled(),true);

@@ -52,7 +52,7 @@ import { StudioDialogueAudit } from "./studio-dialogue-audit";
 import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-review";
 import type { CutpointReview } from "./studio-cutpoint";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
-import { batchContinuityLabel, batchContinuityMode, batchContinuityOps } from "./studio-batch-continuity";
+import { batchContinuityLabel, batchContinuityMode, batchContinuityOps, type BatchContinuityMode } from "./studio-batch-continuity";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage, type StudioSubmissionPreview, type StudioSubmissionReceipt } from "@/services/backend-api";
 import { StudioSubmissionDetail } from "./studio-submission-detail";
@@ -3049,22 +3049,28 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     };
     const [savingTailBoundary, setSavingTailBoundary] = useState(false);
     const tailBoundaryPending = useRef(false);
-    const saveTailBoundary = async (boundary: NonNullable<(typeof cards)[number]["tailBoundary"]>, enabled: boolean) => {
-        if (!production || production.archivedAt || tailBoundaryPending.current || boundary.enabled === enabled || (enabled && boundary.alternate)) return;
+    const saveTailBoundary = async (boundary: NonNullable<(typeof cards)[number]["tailBoundary"]>, mode: Exclude<BatchContinuityMode, "">) => {
+        if (!production || ep.archived || production.archivedAt || tailBoundaryPending.current) return;
         tailBoundaryPending.current = true;
         setSavingTailBoundary(true);
         try {
-            const saved = await editEpisodeProduction(ep.id, production.revision, [{
-                type: "set_director_boundary",
-                boundary: { from: boundary.from, to: boundary.to, tailFrame: enabled,
-                    motionContext: !enabled && boundary.alternate === "潜空间续写",
-                    videoContinuation: !enabled && boundary.alternate === "视频续写",
-                    reason: "制作台调整本段的上一段尾帧参考" },
-            }]);
-            if (!saved.ok) throw new Error("设置未保存");
+            const op = batchContinuityOps([boundary], mode)[0];
+            if (op.type !== "set_director_boundary") return;
+            if (speechProject.kind === "folder") {
+                const folder = speechProject.folder;
+                const file = folder.snapshot?.files.find(row => row.file === `episodes/${ep.id}/episode.json`);
+                if (!file || folder.loading || folder.error || folder.conflict) throw new Error("文件工程尚未就绪");
+                const manifest = JSON.parse(file.text);
+                manifest.boundaries = [...rows(manifest.boundaries).filter(row => row.from !== boundary.from), op.boundary];
+                await folder.saveFile({ file: file.file, baseline: file.text, baselineHash: file.sha256, text: JSON.stringify(manifest, null, 2) + "\n" });
+            } else {
+                const saved = await editEpisodeProduction(ep.id, production.revision, [op]);
+                if (!saved.ok) throw new Error("设置未保存");
+            }
+            invalidateBatchApproval();
             await refreshPanelSnapshot();
         } catch (error) {
-            message.error(error instanceof Error ? error.message : "保存尾帧设置失败");
+            message.error(error instanceof Error ? error.message : "保存承接方式失败");
         } finally {
             tailBoundaryPending.current = false;
             setSavingTailBoundary(false);
@@ -5611,14 +5617,26 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                         <span className="inline-flex h-[22px] items-center rounded border border-primary/30 bg-primary/10 px-2 text-[10px] font-semibold text-primary" title="已为这一段单独换模型，不影响其它段" data-studio-seg-model-override>本段换模型</span>
                                     ) : null}
                                     <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold tabular-nums text-muted-foreground" title={editingSegMaxSeconds ? `按本段镜头时长生成；模型单次最长 ${editingSegMaxSeconds} 秒` : "按本段镜头时长生成"}>{formatClipSec(c.sec)}</span>
-                                    <label className="inline-flex min-h-8 items-center gap-1.5 rounded border border-border bg-background px-2 text-muted-foreground"
-                                        title={editIdx === 0 ? "第一段没有上一段" : c.tailBoundary?.alternate ? `当前使用${c.tailBoundary.alternate}，到画布调整后可切换` : c.tailBoundary ? "仅影响本段下一次生成，不改已有成片" : "需要上一段和本段绑定同一 H3 节点上的相邻 Clip"}>
-                                        <input type="checkbox" aria-label="接上一段尾帧" data-studio-seg-tail-frame
-                                            checked={c.tailBoundary?.enabled ?? false}
-                                            disabled={editorReadOnly || !c.tailBoundary || Boolean(production?.archivedAt) || savingTailBoundary || Boolean(c.tailBoundary.alternate && !c.tailBoundary.enabled)}
-                                            onChange={event => { if (c.tailBoundary) void saveTailBoundary(c.tailBoundary, event.target.checked); }} />
-                                        接上一段尾帧
-                                    </label>
+                                    <fieldset className="inline-flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 rounded border border-border bg-background px-2 py-1 text-muted-foreground"
+                                        aria-label="段间承接方式" data-studio-seg-continuity
+                                        title={!c.tailBoundary ? "第一段没有上一段，或相邻段尚未就绪" : "仅设置本段与上一段的承接；保留已选视频，生成前核对模型能力"}
+                                        disabled={Boolean(ep.archived || production?.archivedAt || !c.tailBoundary || savingTailBoundary || (speechProject.kind === "folder" && (speechProject.folder.loading || speechProject.folder.error || speechProject.folder.conflict)))}>
+                                        {([
+                                            ["off", "不承接"],
+                                            ["tail-frame", "尾帧参考"],
+                                            ["video-continuation", "视频续写"],
+                                            ["motion-context", "潜空间续写"],
+                                        ] as const).map(([mode, label]) => (
+                                            <label key={mode} className="inline-flex items-center gap-1 whitespace-nowrap">
+                                                <input type="radio" name={`studio-continuity-${ep.id}-${c.id}`} value={mode} aria-label={label}
+                                                    checked={(batchContinuityMode([c]) || "off") === mode}
+                                                    onChange={() => { if (c.tailBoundary) void saveTailBoundary(c.tailBoundary, mode); }} />
+                                                {label}
+                                            </label>
+                                        ))}
+                                    </fieldset>
+                                    {speechProject.kind === "folder" && c.tailBoundary?.alternate && <span className="text-amber-600 dark:text-amber-400 text-[10px]">文件工程已保存续写方式；当前执行器尚不支持该方式，生成前需改用可执行的承接模式。</span>}
+                                    {c.tailBoundary?.enabled && modelVideoCapabilitiesOf(config, editingSegModel).tailFrameChain === false && <span className="text-amber-600 dark:text-amber-400 text-[10px]">当前模型不支持尾帧承接，生成前将核对。</span>}
                                     {studioGenSettings.videoAspectRatio ? <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="画幅随作品设置，开工后不能修改（剧目级 videoAspectRatio）">{studioGenSettings.videoAspectRatio}</span> : null}
                                     <StudioSegmentResolution key={`${ep.id}:${c.id}`} backendUrl={backendUrl} episodeId={ep.id} targetId={c.id}
                                         reloadKey={`${modelReload}:${panelSnapshot.target?.revision}:${production?.revision}:${editingSegModel}`} disabled={editorReadOnly || Boolean(changingModel) || batchModelBusy}

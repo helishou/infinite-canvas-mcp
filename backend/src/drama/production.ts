@@ -4224,7 +4224,7 @@ export class EpisodeProductionService {
             return canonicalProduction({membership:group?.shotIds,segment:creativeSegment,
                 shots:clipRows(source?.shots).filter(row=>ids.has(row.id)),shotInputs:[...ids].map(shot=>director?.shotInputs?.[shot]),
                 keyframes:[...ids].map(shot=>data.keyframes[shot]),legacyShots:data.shots.filter(shot=>ids.has(shot.id)),
-                incoming:(director?.boundaries??[]).filter(b=>b.to===id)});
+                incoming:input.ops.every(op=>op.type==="set_director_boundary") ? undefined : (director?.boundaries??[]).filter(b=>b.to===id)});
         };
         const archivedBases=new Map(archivedTargets.map(id=>[id,archiveBasis(record.draft,id)]));
         const draft = measure("candidate_draft_clone", () => structuredClone(record.draft));
@@ -5443,7 +5443,7 @@ export class EpisodeProductionService {
                     operations.push({ type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.segmentId, patch });
                 }
                 if (operations.length) this.db.applyCanvasProjectOperations(canvas.id, Number(canvas.revision || 0), operations, {
-                    operationId: projectionOperationId, runtimeWrite: true, withinTransaction: true, deferredCommits: scriptCommits,
+                    operationId: projectionOperationId, runtimeWrite: true, archivedBoundaryEdit: true, withinTransaction: true, deferredCommits: scriptCommits,
                     source: { kind: "system", clientId: "production:boundary", label: "同步接续边界" } });
             } else if (canvas) {
                 if (next.draft.director) {

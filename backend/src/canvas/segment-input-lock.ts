@@ -60,7 +60,8 @@ export const LOCKED_SEGMENT_INPUT_FIELDS: readonly string[] = Array.from(new Set
 
 const LOCKED_FIELD_SET = new Set(LOCKED_SEGMENT_INPUT_FIELDS);
 const ARCHIVED_SELECTION_FIELDS = ["result", "resultStorageKey", "generationLogId", "historySelectionId", "archivedResultOrigin", "outputConfirmation", "cacheFingerprint", "tailFrameAnchor", "inputOutdated"];
-const ARCHIVE_FROZEN = new Set([...LOCKED_SEGMENT_INPUT_FIELDS, ...ARCHIVED_SELECTION_FIELDS, "mode", "subjects", "subjectDefinitions", "inputLocked", "inputLockedAt", "archivedAt"]);
+const BOUNDARY_PROJECTION_FIELDS = new Set(["tailFrameContinuation", "motionContextEnabled", "videoContinuation", "productionClipProjection"]);
+const ARCHIVE_FROZEN = new Set([...LOCKED_SEGMENT_INPUT_FIELDS, ...ARCHIVED_SELECTION_FIELDS, "videoContinuation", "mode", "subjects", "subjectDefinitions", "inputLocked", "inputLockedAt", "archivedAt"]);
 export function archivedSegmentError(id:unknown) { return Object.assign(new Error("段已归档，只读；请先取消归档："+String(id)),{code:"CLIP_ARCHIVED"}); }
 export function assertArchivedSegmentEdit(old:Record<string,unknown>,patch:Record<string,unknown>,deleted:unknown=[]) {
     if(old.archived!==true)return;
@@ -104,13 +105,14 @@ export function enforceSegmentLockOnPatch(
     patch: Record<string, unknown>,
     patchDelete?: unknown[],
     protectArchive = true,
+    archivedBoundaryEdit = false,
 ): SegmentLockEnforcement {
     const stripped: string[] = [];
     if(protectArchive&&existing?.archived===true){
         const unarchive=patch.archived===false;
         // Explicit recovery is a separate operation. Internal projection keeps
         // existing creative and selected-media evidence, including stale state.
-        for(const key of Object.keys(patch))if(ARCHIVE_FROZEN.has(key)&&!(unarchive&&key==="archivedAt")){delete patch[key];stripped.push(key);}
+        for(const key of Object.keys(patch))if(ARCHIVE_FROZEN.has(key)&&!(unarchive&&key==="archivedAt")&&!(archivedBoundaryEdit&&(BOUNDARY_PROJECTION_FIELDS.has(key)||key==="inputOutdated"&&patch[key]===true))){delete patch[key];stripped.push(key);}
         if(patchDelete)for(let i=patchDelete.length-1;i>=0;i--)if((ARCHIVE_FROZEN.has(String(patchDelete[i]))&&!(unarchive&&patchDelete[i]==="archivedAt"))||patchDelete[i]==="archived")patchDelete.splice(i,1);
         return {locked:true,unlocked:false,stripped};
     }
@@ -128,7 +130,7 @@ export function enforceSegmentLockOnPatch(
     if (unlock) return { locked: true, unlocked: true, stripped };
 
     for (const key of Object.keys(patch)) {
-        if (LOCKED_FIELD_SET.has(key) || key === "inputOutdated") {
+        if ((LOCKED_FIELD_SET.has(key) || key === "inputOutdated") && !(archivedBoundaryEdit && (BOUNDARY_PROJECTION_FIELDS.has(key) || key === "inputOutdated" && patch[key] === true))) {
             delete patch[key];
             stripped.push(key);
         }

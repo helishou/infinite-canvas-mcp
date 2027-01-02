@@ -459,6 +459,7 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
 }
 
 export function setBoundary(draft: EpisodeProductionData, op: Op<"set_director_boundary">) {
+    if ([op.boundary.tailFrame, op.boundary.motionContext, op.boundary.videoContinuation].filter(Boolean).length > 1) throw new Error("段间承接方式必须互斥");
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
     const segments = Array.isArray(draft.director.source.segments) ? draft.director.source.segments.map(record) : [];
     const index = segments.findIndex(item => String(item.id || "") === op.boundary.from);

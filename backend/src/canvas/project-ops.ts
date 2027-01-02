@@ -121,7 +121,7 @@ function assertFullSegmentsReplacement(node: Record<string, unknown>, incomingSe
     }
 }
 
-export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean; trackDraftReferenceEdits?: boolean; protectedPictureBindingIds?: readonly string[] } = {}) {
+export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean; trackDraftReferenceEdits?: boolean; protectedPictureBindingIds?: readonly string[]; archivedBoundaryEdit?: boolean } = {}) {
     const nodes = nodesOf(project);
     const connections = connectionsOf(project);
     const results: CanvasOperationResult[] = [];
@@ -357,7 +357,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             if (index < 0) throw new Error(`节点 ${nodeId} 上找不到 segment ${segmentId}`);
             // 段输入锁：锁定段的创作输入与自动脏标在合并前剥离（显式解锁 op 放行全部字段）。
             const lockPatchDelete = Array.isArray(operation.patchDelete) ? operation.patchDelete as unknown[] : undefined;
-            enforceSegmentLockOnPatch(segments[index], patch, lockPatchDelete, !options.committedReplay);
+            enforceSegmentLockOnPatch(segments[index], patch, lockPatchDelete, !options.committedReplay, options.archivedBoundaryEdit === true);
             operation.patch = patch;
             if (Object.hasOwn(patch, "taskMode") || Object.hasOwn(patch, "mode")) {
                 const mode = canonicalH3TaskMode(Object.hasOwn(patch, "taskMode") ? patch.taskMode : patch.mode);

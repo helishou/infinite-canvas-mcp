@@ -12,6 +12,7 @@ import {resolveFolderReferences,compileFolderPrompt,type FolderClipReferences} f
 export function assertFolderInputLocks(before:FolderProject,after:FolderProject){
     const locked=Object.values(before.episodes).flatMap(ep=>ep.scenes.flatMap(sceneId=>ep.sceneRecords[sceneId].clips.filter(clip=>clip.inputLocked===true||clip.archived===true).map(clip=>({episodeId:ep.id,clipId:clip.id}))));
     if(!locked.length)return;
+    const archivedIds=new Set(Object.values(before.episodes).flatMap(ep=>ep.scenes.flatMap(sceneId=>ep.sceneRecords[sceneId].clips.filter(c=>c.archived===true).map(c=>JSON.stringify([ep.id,c.id])))));
     const beforeRefs=resolveFolderReferences(before),afterRefs=resolveFolderReferences(after);
     const inputs=(project:FolderProject,epId:string,clipId:string,refs:FolderClipReferences[])=>{
         const ep=project.episodes[epId],scene=ep&&Object.values(ep.sceneRecords).find(s=>s.clips.some(c=>c.id===clipId)),clip=scene?.clips.find(c=>c.id===clipId);
@@ -21,7 +22,7 @@ export function assertFolderInputLocks(before:FolderProject,after:FolderProject)
         let compiled:unknown;
         try{compiled=compileFolderPrompt(project,epId,clipId,row?[row]:[]);}catch(error){compiled={error:error instanceof Error?error.message:String(error)};}
         return {clip,signature:canonicalProduction({sceneId:scene.id,authored,shots:clip.shotIds.map(id=>scene.shots.find(s=>s.id===id)),prompt:ep.prompts[clipId],
-            incoming:ep.boundaries?.filter(b=>b.to===clipId)??[],fps:[ep.fps_num,ep.fps_den],model:folderSavedVideoModel(project,epId,clipId),size:folderSavedVideoSize(project,epId,clipId),
+            incoming:archivedIds.has(JSON.stringify([epId,clipId])) ? [] : ep.boundaries?.filter(b=>b.to===clipId)??[],fps:[ep.fps_num,ep.fps_den],model:folderSavedVideoModel(project,epId,clipId),size:folderSavedVideoSize(project,epId,clipId),
             references:row?.references,issues:row?.issues,compiled})};
     };
     const blocked:string[]=[];

@@ -381,6 +381,25 @@ test("a lock does not allow silent partial application of a shared image adoptio
     assert.equal(f.read(assetFile),before);assert.equal(f.read("assets/characters/hero/a.png"),"fixture-a");
 });
 
+test("archived folder clip permits incoming continuation edits without changing media or prompt",t=>{
+    const f=fixture(t),epFile="episodes/episode-a/episode.json",sceneFile="episodes/episode-a/scenes/scene-a.json";
+    const scene=JSON.parse(f.read(sceneFile));
+    scene.shots.unshift({id:"previous-shot",duration:5,characters:[]});scene.clips.unshift({id:"previous",shotIds:["previous-shot"]});
+    scene.clips[1].archived=true;
+    f.write(sceneFile,json(scene));f.write("episodes/episode-a/prompts/previous.md","Previous prompt");
+    const before=readFolderProject(f.root),ep=JSON.parse(f.read(epFile));
+    const sel=f.read("episodes/episode-a/selections.json");
+    for(const [tailFrame,videoContinuation] of [[true,false],[false,true],[false,false]]) {
+        const text=json({...ep,boundaries:[{from:"previous",to:"clip",tailFrame,videoContinuation,motionContext:false,reason:"Explicit user choice"}]});
+        assert.equal(applyFolderEditPlan(f.root,buildFolderEditPlan(readFolderProject(f.root).inputHashes,[{path:epFile,after:text}])).writes,1);
+        const current=readFolderProject(f.root);
+        assert.equal(current.episodes["episode-a"].boundaries?.[0].videoContinuation,videoContinuation);
+        assert.equal(current.episodes["episode-a"].sceneRecords["scene-a"].clips[1].archived,true);
+        assert.equal(current.episodes["episode-a"].prompts.clip,before.episodes["episode-a"].prompts.clip);
+        assert.equal(f.read("episodes/episode-a/selections.json"),sel);
+    }
+});
+
 test("episode archive is separate, stable, protects shared inputs and selected media without blocking independent edits",t=>{
     const f=fixture(t),epId="episode-a",file="episodes/"+epId+"/episode.json",prompt="episodes/"+epId+"/prompts/clip.md",sel="episodes/"+epId+"/selections.json";
     f.write("story/chapters/01.md","Original chapter");

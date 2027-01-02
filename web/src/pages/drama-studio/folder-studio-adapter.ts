@@ -102,7 +102,7 @@ export function folderStudioProduction(snapshot: FolderSnapshot, episodeId: stri
     const draft = {
         script: ep?.script ?? "",
         scenes, shots: sourceShots, clipGroups, segments,
-        director: { workflow: { finalCutpointReviews: [], finalReviewNotes: [] }, source: {
+        director: { boundaries: snapshot.continuity?.[episodeId]?.rows.flatMap(row => row.decision ? [{ from: row.from, to: row.to, ...row.decision }] : []) ?? [], workflow: { finalCutpointReviews: [], finalReviewNotes: [] }, source: {
             ...timingSource, segments, shots: sourceShots, shotInputs,
             scene_registry: [...sceneNames].map(([id, name]) => ({ id, name })),
             asset_plan: [...sceneNames].map(([id, name]) => ({ id, entity_id: id, asset_name: name, kind: "scene" })),

@@ -3033,6 +3033,37 @@ test("switching incoming tail-frame to video continuation only stales the consum
     assert.equal(getClip(groups[1]).inputOutdated,false);
 });
 
+test("formal continuity can change between archived Clips without changing their selected videos or authoring", async t => {
+    const f = referenceClipFixture(t);
+    const groups = f.episode.get("ep").draft.clipGroups.slice(0, 2);
+    const clip = (i:number) => (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(n=>n.id===groups[i].nodeId).metadata.segments.find((c:any)=>c.id===groups[i].segmentId);
+    for (const group of groups) {
+        let canvas=f.db.getCanvasProject(f.projectId)!;
+        f.stores.projects.applyOperations(f.projectId, Number(canvas.revision), [{type:"update_h3_segment", nodeId:group.nodeId!, segmentId:group.segmentId!,patch:{resultStorageKey:"video:"+group.id,status:"success",inputOutdated:false}}],{runtimeWrite:true});
+        canvas=f.db.getCanvasProject(f.projectId)!;
+        f.stores.projects.applyOperations(f.projectId,Number(canvas.revision),[{type:"update_h3_segment",nodeId:group.nodeId!,segmentId:group.segmentId!,patch:{archived:true}}]);
+    }
+    const before=groups.map((_,i)=>structuredClone(clip(i)));
+    const count=()=>Number((f.db.db.prepare("SELECT COUNT(*) AS n FROM tasks").get() as any).n);
+    const tasks=count();
+    for(const [tailFrame,videoContinuation,motionContext] of [[true,false,false],[false,true,false],[false,false,true],[false,false,false]]) {
+        await f.episode.edit("ep",{operationId:crypto.randomUUID(),expectedRevision:f.episode.get("ep").revision,ops:[{type:"set_director_boundary",boundary:{from:"seg1",to:"seg2",tailFrame,videoContinuation,motionContext,reason:"Explicit continuation edit"}}]});
+        assert.equal(clip(0).tailFrameContinuation,tailFrame);
+        assert.equal(clip(0).videoContinuation,videoContinuation);
+        assert.equal(clip(0).motionContextEnabled,motionContext);
+        assert.equal(clip(0).inputOutdated,false);
+        assert.equal(clip(1).inputOutdated,true);
+        for (let i=0;i<2;i++) {
+            assert.equal(clip(i).archived,true);
+            assert.equal(clip(i).resultStorageKey,before[i].resultStorageKey);
+            assert.equal(clip(i).prompt,before[i].prompt);
+            assert.deepEqual(clip(i).referenceBindings,before[i].referenceBindings);
+        }
+    }
+    assert.equal(count(),tasks);
+    await assert.rejects(async()=>f.episode.edit("ep",{operationId:crypto.randomUUID(),expectedRevision:f.episode.get("ep").revision,ops:[{type:"set_director_boundary",boundary:{from:"seg1",to:"seg2",tailFrame:true,motionContext:false,videoContinuation:true,reason:"invalid"}}]}),/互斥/);
+});
+
 test("removing a shared asset still used by Shots is rejected when its Subject is drama-owned", async t => {
     // Shared assets adopted from the drama canvas register their Subject against `drama`/`canvas`
     // instead of the episode. Matching the removal guard on the owner kind let those registrations
