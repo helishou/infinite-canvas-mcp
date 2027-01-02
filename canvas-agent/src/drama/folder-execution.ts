@@ -17,7 +17,8 @@ const clipInputSchema=z.object({episodeId:id,clipId:id,sceneId:id,sourcePrompt:z
 export const folderExecutionInputSchema=z.object({clip:clipInputSchema,model:z.string().min(1),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),workflowRevision:z.string().regex(/^v1:[a-f0-9]{64}$/),engineModel:z.string().min(1),channelId:z.string().min(1),routeHash:sha,tailFrame:z.object({fromClipId:id,sourceTakeId:uuid,sourceFile:file,sourceSha256:sha,sourceSelectionVersion:sha,sourceInputHash:sha,artifactSha256:sha,captureMethod:z.literal("last-decoded-v1"),slot:z.literal("first_frame")}).strict().optional()}).strict();
 export type FolderExecutionInput=z.infer<typeof folderExecutionInputSchema>;
 const attemptSchema=z.object({version:z.literal(1),kind:z.literal("attempt"),id:uuid,projectId:id,scope:sha,taskId:z.string().regex(/^folder-video-[a-f0-9]{64}$/),createdAt:z.string(),inputHash:sha,input:folderExecutionInputSchema,useSavedModel:z.literal(true).optional(),selectIfUnchanged:z.object({selectionVersion:sha}).strict().optional()}).strict();
-const takeSchema=z.object({version:z.literal(1),kind:z.literal("take"),id:uuid,projectId:id,episodeId:id,clipId:id,createdAt:z.string(),file,sha256:sha,source:z.enum(["local","execution"]),refinement:z.object({workspaceId:z.string().min(1),nodeId:z.string().min(1),segmentId:z.string().min(1),taskId:z.string().min(1),logId:z.string().min(1),storageKey:z.string().min(1),durationMs:z.number().positive(),model:z.string(),prompt:z.string().optional(),seedHash:sha,inputs:z.object({prompt:z.string().optional(),model:z.string(),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),references:z.array(z.object({id:z.string().optional(),sha256:sha,usage:z.string(),role:z.string().optional(),storageKey:z.string().optional()}).strict()).optional()}).strict().optional()}).strict().optional(),legacy:z.object({type:z.enum(["generation","take","release","selected"]),version:z.number().optional(),taskId:z.string().nullable().optional(),logId:z.string().nullable().optional(),generationLogId:z.unknown().optional(),createdAt:z.string().optional(),inputOutdated:z.boolean().optional(),folderBasis:sha.optional(),takeVersion:z.number().optional(),provenance:z.unknown().optional()}).optional(),taskId:z.string().optional(),attemptId:uuid.optional(),inputHash:sha.optional(),engineTaskId:z.string().optional(),requestId:z.string().optional(),actualReferences:z.array(z.object({sha256:sha,slot:z.string()}).strict()).optional()}).strict().superRefine((v,ctx)=>{
+const takeSchema=z.object({version:z.literal(1),kind:z.literal("take"),id:uuid,projectId:id,episodeId:id,clipId:id,createdAt:z.string(),file,sha256:sha,source:z.enum(["local","execution"]),inherited:z.object({episodeId:id,takeId:uuid,recordHash:sha,attemptId:uuid.optional(),taskId:z.string().optional()}).strict().optional(),refinement:z.object({workspaceId:z.string().min(1),nodeId:z.string().min(1),segmentId:z.string().min(1),taskId:z.string().min(1),logId:z.string().min(1),storageKey:z.string().min(1),durationMs:z.number().positive(),model:z.string(),prompt:z.string().optional(),seedHash:sha,inputs:z.object({prompt:z.string().optional(),model:z.string(),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/).optional(),references:z.array(z.object({id:z.string().optional(),sha256:sha,usage:z.string(),role:z.string().optional(),storageKey:z.string().optional()}).strict()).optional()}).strict().optional()}).strict().optional(),legacy:z.object({type:z.enum(["generation","take","release","selected"]),version:z.number().optional(),taskId:z.string().nullable().optional(),logId:z.string().nullable().optional(),generationLogId:z.unknown().optional(),createdAt:z.string().optional(),inputOutdated:z.boolean().optional(),folderBasis:sha.optional(),takeVersion:z.number().optional(),provenance:z.unknown().optional()}).optional(),taskId:z.string().optional(),attemptId:uuid.optional(),inputHash:sha.optional(),engineTaskId:z.string().optional(),requestId:z.string().optional(),actualReferences:z.array(z.object({sha256:sha,slot:z.string()}).strict()).optional()}).strict().superRefine((v,ctx)=>{
+    if(v.inherited&&(v.source!=="local"||v.refinement||v.legacy))ctx.addIssue({code:"custom",message:"Inherited evidence must keep its original receipt identity"});
     if(v.refinement&&(v.source!=="local"||v.legacy))ctx.addIssue({code:"custom",message:"Refinement provenance is separate from folder execution and legacy imports"});
     if(v.source==="execution"&&(v.legacy||!v.taskId||!v.attemptId||!v.inputHash||!v.engineTaskId||!v.requestId||!v.actualReferences))ctx.addIssue({code:"custom",message:"Execution take requires exact task evidence"});
     if(v.source==="local"&&(v.taskId||v.attemptId||v.inputHash||v.engineTaskId||v.requestId||v.actualReferences))ctx.addIssue({code:"custom",message:"Local media cannot claim execution evidence"});
@@ -61,10 +62,12 @@ export function readFolderHistory(project:FolderProject,episodeId:string,clipId:
     // History is also available when an edited prompt no longer compiles.
     const ep=Object.hasOwn(project.episodes,episodeId)?project.episodes[episodeId]:undefined;
     if(!ep||!Object.hasOwn(ep.prompts,clipId))throw Error("Unknown folder Clip");
+    return readFolderHistoryLocation(project,episodeId,clipId,ep.splitHistory?.[clipId]);
+}
+function readFolderHistoryLocation(project:FolderProject,episodeId:string,clipId:string,origin?:{episodeId:string;records:Record<string,string>}){
     const dir=historyDir(project.root,episodeId,clipId);
     const attempts:FolderAttempt[]=[],takes:FolderTake[]=[];
-    if(!dir)return {attempts,takes};
-    for(const entry of fs.readdirSync(dir,{withFileTypes:true})){
+    for(const entry of dir?fs.readdirSync(dir,{withFileTypes:true}):[]){
         const match=/^(attempt|take)-([a-f0-9-]{36})\.json$/.exec(entry.name);
         if(!match)continue;
         if(!entry.isFile()||entry.isSymbolicLink())throw Error("Unsafe folder history entry");
@@ -76,13 +79,28 @@ export function readFolderHistory(project:FolderProject,episodeId:string,clipId:
             attempts.push(row);
         }else{
             const row=takeSchema.parse(raw);
-            if(row.id!==match[2]||row.projectId!==project.project.id||row.episodeId!==episodeId||row.clipId!==clipId)throw Error("Folder take identity mismatch");
+            if(row.inherited||row.id!==match[2]||row.projectId!==project.project.id||row.episodeId!==episodeId||row.clipId!==clipId)throw Error("Folder take identity mismatch");
             takes.push(row);
         }
     }
     for(const take of takes)if(take.source==="execution"){
         const attempt=attempts.find(a=>a.id===take.attemptId);
         if(!attempt||attempt.taskId!==take.taskId||attempt.inputHash!==take.inputHash)throw Error("Folder take has no matching attempt");
+    }
+    if(origin){
+        if(origin.episodeId===episodeId)throw Error("Invalid inherited history origin");
+        const original=readFolderHistoryLocation(project,origin.episodeId,clipId);
+        const originalRows=[...original.attempts,...original.takes];
+        const pinned=originalRows.filter(row=>Object.hasOwn(origin.records,row.kind+"-"+row.id));
+        if(pinned.length!==Object.keys(origin.records).length||pinned.some(row=>folderExecutionHash(row)!==origin.records[row.kind+"-"+row.id]))throw Error("Original split history receipts changed");
+        for(const row of pinned.filter((row):row is FolderTake=>row.kind==="take")){
+            if(takes.some(t=>t.id===row.id))throw Error("Split history take identity collision");
+            // The original record remains immutable and is not a new engine
+            // submission. Expose its exact selected media as inherited local
+            // evidence; historical source/attempt identity is explicit.
+            takes.push(takeSchema.parse({version:1,kind:"take",id:row.id,projectId:row.projectId,episodeId,clipId,createdAt:row.createdAt,file:row.file,sha256:row.sha256,source:"local",
+                inherited:{episodeId:origin.episodeId,takeId:row.id,recordHash:origin.records["take-"+row.id],...(row.attemptId?{attemptId:row.attemptId}:{}),...(row.taskId?{taskId:row.taskId}:{})}}));
+        }
     }
     const order=(a:FolderHistoryRecord,b:FolderHistoryRecord)=>b.createdAt.localeCompare(a.createdAt)||a.id.localeCompare(b.id);
     return {attempts:attempts.sort(order),takes:takes.sort(order)};
@@ -121,7 +139,7 @@ function publishNew(temp:string,dest:string){
 }
 export function appendFolderHistory(project:FolderProject,record:FolderHistoryRecord){
     const row=record.kind==="attempt"?attemptSchema.parse(record):takeSchema.parse(record),ep=row.kind==="attempt"?row.input.clip.episodeId:row.episodeId,clip=row.kind==="attempt"?row.input.clip.clipId:row.clipId;
-    if(row.projectId!==project.project.id)throw Error("Folder history project mismatch");
+    if(row.projectId!==project.project.id||row.kind==="take"&&row.inherited)throw Error("Folder history project mismatch");
     readFolderHistory(project,ep,clip);
     const dir=historyDir(project.root,ep,clip,true)!;
     const dest=path.join(dir,row.kind+"-"+row.id+".json"),temp=path.join(dir,"."+randomUUID()+".tmp");

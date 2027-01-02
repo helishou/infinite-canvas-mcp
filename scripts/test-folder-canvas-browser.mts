@@ -29,7 +29,7 @@ const {registerFolderProjectRoutes}=await import("../backend/src/server/folder-p
 initFolderProject(root,{id:"show",title:"Folder canvas fixture"});
 const put=(file:string,content:unknown)=>{const p=path.join(root,file);fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,typeof content==="string"?content:JSON.stringify(content,null,2)+"\n");};
 put("project.json",{formatVersion:1,id:"show",title:"Folder canvas fixture",episodes:["ep"]});
-for(const id of ["room","other"]){put("assets/scenes/"+id+"/asset.json",{id,kind:"scene",name:id,defaultLook:"main",looks:{main:{main:"ref.png"}}});fs.writeFileSync(path.join(root,"assets/scenes",id,"ref.png"),Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRdIAAAAASUVORK5CYII=","base64"));}
+for(const id of ["room","other"]){put("assets/scenes/"+id+"/asset.json",{id,kind:"scene",name:id,defaultLook:"main",looks:{main:{main:"ref.png"}}});fs.writeFileSync(path.join(root,"assets/scenes",id,"ref.png"),await require("sharp")({create:{width:16,height:16,channels:3,background:id==="room"?"#315678":"#713456"}}).png().toBuffer());}
 put("episodes/ep/episode.json",{id:"ep",title:"Episode",scenes:["sc"]});
 put("episodes/ep/script.md","original");
 put("episodes/ep/scenes/sc.json",{id:"sc",shots:[{id:"s1",duration:4,visual:"original shot",characters:[],scene:{assetId:"room"}},{id:"s2",duration:4,characters:[],scene:{assetId:"room"}}],clips:[{id:"c1",shotIds:["s1"]},{id:"c2",shotIds:["s2"]}]});
@@ -232,7 +232,11 @@ try{
  await (await picker).setFiles({name:packDownload.suggestedFilename(),mimeType:"application/zip",buffer:fs.readFileSync(packFile)});
  const importDialog=page.getByRole("dialog",{name:"导入资产包",exact:true});
  await importDialog.waitFor();
+ const importResponse=page.waitForResponse(r=>r.url().includes("/director-pack-import")&&r.request().method()==="POST");
  await importDialog.getByRole("button",{name:"确认导入",exact:true}).click();
+ const importedResponse=await importResponse;
+ const importReceipt=await importedResponse.json();
+ assert.equal(importedResponse.status(),200,JSON.stringify({error:importReceipt.error,issues:importReceipt.issues}));
  await importDialog.waitFor({state:"hidden",timeout:30000});
  await page.locator("[data-studio-segment-generate]").first().waitFor();
  const importedEpisode=JSON.parse(fs.readFileSync(path.join(importedRoot,"episodes/empty/episode.json"),"utf8"));
@@ -243,6 +247,38 @@ try{
  assert.equal(Object.keys(JSON.parse(fs.readFileSync(path.join(importedRoot,"episodes/empty/selections.json"),"utf8"))).length,0);
  assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),initialSelection);
  console.log("Studio director pack import: independent local source, exact prompt, empty selections passed");
+ const splitRoot=path.join(path.dirname(root),"split-project");
+ initFolderProject(splitRoot,{id:"split-show",title:"Split fixture"});
+ createFolderEpisode(splitRoot,"split-show",{episodeId:"split-ep",title:"Split original",expectedManifestHash:hashFolderFile(splitRoot,"project.json"),sourceText:"甲进门。乙离开。",sourceFormat:"script"});
+ const splitPut=(file:string,v:unknown)=>fs.writeFileSync(path.join(splitRoot,file),typeof v==="string"?v:JSON.stringify(v,null,2)+"\n");
+ const splitEp="episodes/split-ep";
+ splitPut(splitEp+"/episode.json",{id:"split-ep",title:"Split original",sourceText:"甲进门。乙离开。",sourceFormat:"script",scenes:["scene1","scene2"]});
+ splitPut(splitEp+"/script.md","甲进门。乙离开。");
+ for(const [i,quote] of ["甲进门。","乙离开。"].entries()){
+    const n=i+1;
+    splitPut(splitEp+"/scenes/scene"+n+".json",{id:"scene"+n,shots:[{id:"shot"+n,duration:4,characters:[],sourceQuote:quote}],clips:[{id:"clip"+n,shotIds:["shot"+n]}]});
+    splitPut(splitEp+"/prompts/clip"+n+".md","Prompt "+n);
+ }
+ fs.copyFileSync(path.join(root,"media/videos/selected.webm"),path.join(splitRoot,"media/videos/selected.webm"));
+ splitPut(splitEp+"/selections.json",{clip2:{file:"media/videos/selected.webm"}});
+ await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(splitRoot)+"&episodeId=split-ep&workspace=shots",{waitUntil:"domcontentloaded"});
+ await page.getByRole("heading",{name:"Split original",exact:true}).waitFor();
+ await page.getByRole("button",{name:"第 1 集更多操作",exact:true}).click();
+ await page.getByText("拆分本集",{exact:true}).click();
+ const splitDialog=page.getByRole("dialog",{name:/拆分第 1 集/});
+ await splitDialog.getByLabel("拆分切点").fill("1");
+ await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).click();
+ await splitDialog.locator("[data-studio-episode-split-review]").waitFor();
+ const responseSplit=page.waitForResponse(r=>r.url().includes("/episodes/split-apply")&&r.request().method()==="POST");
+ await splitDialog.getByRole("button",{name:"确认拆分",exact:true}).click();
+ const splitResponse=await responseSplit,splitResult=await splitResponse.json();
+ assert.equal(splitResponse.status(),200,JSON.stringify(splitResult.error));
+ await splitDialog.waitFor({state:"hidden"});
+ const splitIds=JSON.parse(fs.readFileSync(path.join(splitRoot,"project.json"),"utf8")).episodes;
+ assert.equal(splitIds.length,2);assert.equal(splitIds[0],"split-ep");
+ assert.equal(JSON.parse(fs.readFileSync(path.join(splitRoot,"episodes",splitIds[1],"selections.json"),"utf8")).clip2.file,"media/videos/selected.webm");
+ assert.equal(fs.readFileSync(path.join(splitRoot,"episodes",splitIds[1],"prompts/clip2.md"),"utf8"),"Prompt 2");
+ console.log("Studio file episode split: original id, independent source and existing video preserved");
  await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(root)+"&episodeId=ep&workspace=shots",{waitUntil:"domcontentloaded"});
  await page.getByRole("button",{name:"项目资产",exact:true}).click();
  await page.locator("[data-folder-extract-assets]").click();

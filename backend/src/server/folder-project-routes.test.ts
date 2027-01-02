@@ -415,6 +415,9 @@ test("director pack imports into native empty episode without rewriting existing
     assert.equal((await post(endpoint,input,"bad")).status,403);
     assert.equal((await post(endpoint,{...input,episodeId:"b",expectedHash:basis("b")})).status,400);
     assert.equal((await post(endpoint,{...input,segments:[{...segments[0],pictures:[{...images[0],base64:images[1].base64}]}]})).status,400);
+    const corrupt=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRdIAAAAASUVORK5CYII=","base64");
+    const corruptPicture={...images[0],base64:corrupt.toString("base64"),sha256:createHash("sha256").update(corrupt).digest("hex")};
+    assert.equal((await post(endpoint,{...input,segments:[{...segments[0],pictures:[corruptPicture]}]})).status,400);
     assert.equal((await post(endpoint,{...input,segments:[{...segments[0],pictures:[{...images[0],role:"motion_reference"}]}]})).status,400);
     assert.equal(Object.keys(fs.readdirSync(path.join(root,"assets/props"))).length,0);
     const firstRefs=await post(endpoint,{...input,prompts:false});assert.equal(firstRefs.status,200,JSON.stringify(firstRefs.data));
@@ -452,4 +455,72 @@ test("director pack imports into native empty episode without rewriting existing
     assert.equal(fs.readFileSync(path.join(root,changedPrompt),"utf8"),"Later authored edit");
     const draft=await post(endpoint,{...input,episodeId:"c",expectedHash:basis("c"),segments:segments.map(s=>({...s,pictures:[]}))});
     assert.equal(draft.status,200,JSON.stringify(draft.data));assert.equal(draft.data.references.filter((r:any)=>r.episodeId==="c"&&r.issues.length).length,1);
+});
+
+test("file episode split preserves exact authored source, selections and original take receipts, with recoverable publication",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-split-")),root=path.join(tmp,"show");t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));initFolderProject(root,{id:"show",title:"Fixture"});
+    const put=(f:string,v:unknown)=>{const dest=path.join(root,f);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,typeof v==="string"?v:JSON.stringify(v));};
+    const {createHash,randomUUID}=await import("node:crypto");
+    const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
+    const source="甲进门。\n乙离开。",epBase="episodes/a";
+    put("project.json",{formatVersion:1,id:"show",title:"Fixture",episodes:["a","b"]});
+    put(epBase+"/episode.json",{id:"a",title:"A",scenes:["s1","s2"],sourceText:source,sourceFormat:"script",boundaries:[{from:"c1",to:"c2",tailFrame:false,motionContext:false,reason:"独立切换"}]});
+    put(epBase+"/script.md",source);
+    for(const [i,quote] of ["甲进门。","乙离开。"].entries()){
+        const n=i+1,begin=source.indexOf(quote);
+        put(epBase+"/scenes/s"+n+".json",{id:"s"+n,shots:[{id:"shot"+n,duration:4,characters:[],sourceQuote:quote,sourceAnchor:{unit:"utf16",start:begin,end:begin+quote.length,sourceDigest:hash(source)}}],clips:[{id:"c"+n,shotIds:["shot"+n]}]});
+        put(epBase+"/prompts/c"+n+".md","prompt "+n);
+    }
+    put("media/videos/selected.mp4","selected video");put("media/videos/old.mp4","older version");
+    const {readFolderProject}=await import("@basketikun/canvas-agent/drama/folder-project");
+    const {appendFolderHistory,readFolderHistory}=await import("@basketikun/canvas-agent/drama/folder-execution");
+    const selectedId=randomUUID(),oldId=randomUUID();
+    put(epBase+"/selections.json",{c2:{file:"media/videos/selected.mp4",sha256:hash("selected video"),takeId:selectedId}});
+    put("episodes/b/episode.json",{id:"b",title:"B",scenes:[],sourceText:"其他集"});
+    put("episodes/b/script.md","Other");put("episodes/b/selections.json",{});
+    for(const [id,file,text] of [[selectedId,"media/videos/selected.mp4","selected video"],[oldId,"media/videos/old.mp4","older version"]]){
+        appendFolderHistory(readFolderProject(root),{version:1,kind:"take",id,projectId:"show",episodeId:"a",clipId:"c2",createdAt:new Date().toISOString(),file,sha256:hash(text),source:"local"});
+    }
+    const preserved=[epBase+"/scenes/s2.json",epBase+"/prompts/c2.md","media/videos/selected.mp4","media/videos/old.mp4","episodes/b/episode.json",...fs.readdirSync(path.join(root,".canvas/history/a/c2")).map(f=>".canvas/history/a/c2/"+f)].map(f=>[f,fs.readFileSync(path.join(root,f),"utf8")] as const);
+    let active=false;
+    const production={status:()=>({runs:active?[{rows:[{episodeId:"a",state:"pending"}]}]:[]})};
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},undefined,undefined,undefined,production as never);
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const post=async(route:string,body:unknown)=>{const r=await fetch(url+route,{method:"POST",headers:{authorization:"Bearer test","content-type":"application/json","connection":"close"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
+    const opened=await post("/open",{directory:root});assert.equal(opened.status,200);
+    const base="/"+opened.data.sessionId,preview=base+"/episodes/split-preview",apply=base+"/episodes/split-apply",input={episodeId:"a",afterTargetIds:["c1"],titles:["A1","A2"]};
+    active=true;assert.equal((await post(preview,input)).status,400);active=false;
+    assert.equal((await post(preview,{...input,afterTargetIds:["c2"]})).status,400);
+    const originalEp=fs.readFileSync(path.join(root,epBase,"episode.json"),"utf8");
+    put(epBase+"/episode.json",{...JSON.parse(originalEp),boundaries:[{from:"c1",to:"c2",tailFrame:true,motionContext:false,reason:"依赖"}]});
+    assert.equal((await post(preview,input)).status,400);put(epBase+"/episode.json",originalEp);
+    const originalScene=fs.readFileSync(path.join(root,epBase,"scenes/s2.json"),"utf8");
+    const broken=JSON.parse(originalScene);broken.shots[0].sourceQuote="无法定位";delete broken.shots[0].sourceAnchor;
+    put(epBase+"/scenes/s2.json",broken);assert.equal((await post(preview,input)).status,400);put(epBase+"/scenes/s2.json",originalScene);
+    const planned=await post(preview,input);assert.equal(planned.status,200,JSON.stringify(planned.data));
+    assert.deepEqual(planned.data.groups.map((g:any)=>g.selectedVideos),[0,1]);assert.equal(planned.data.predictedNewVideoGenerations,0);
+    const next=planned.data.groups[1].episodeId;
+    assert.equal(fs.existsSync(path.join(root,"episodes",next)),false);
+    assert.equal((await post(apply,{...input,expectedPlanHash:"0".repeat(64)})).status,409);
+    active=true;assert.equal((await post(apply,{...input,expectedPlanHash:planned.data.planHash})).status,400);active=false;
+    // Interrupt the final project publication after the existing structural
+    // journal has committed the original manifest and selection partition.
+    const rename=fs.renameSync;let faulted=false;
+    t.mock.method(fs,"renameSync",((from:any,to:any)=>{
+        if(!faulted&&String(to)===path.join(root,"project.json")){faulted=true;throw Object.assign(Error("fixture power loss"),{code:"EPERM"});}
+        return rename(from,to);
+    }) as typeof fs.renameSync);
+    const interrupted=await post(apply,{...input,expectedPlanHash:planned.data.planHash});assert.equal(interrupted.status,400,JSON.stringify(interrupted.data));assert.equal(faulted,true);
+    t.mock.restoreAll();
+    const restored=await post("/open",{directory:root});assert.equal(restored.status,200,JSON.stringify(restored.data));
+    const p=readFolderProject(root,{includeSourceFiles:true});
+    assert.deepEqual(p.project.episodes,["a",next,"b"]);assert.equal(p.episodes.a.sourceText!+p.episodes[next].sourceText!,source);assert.equal(p.episodes.a.script+p.episodes[next].script,source);
+    assert.deepEqual(Object.keys(p.episodes.a.selections),[]);assert.equal(p.episodes[next].selections.c2.takeId,selectedId);
+    assert.equal(p.episodes[next].prompts.c2,"prompt 2");assert.equal(p.episodes[next].sceneRecords.s2.shots[0].sourceQuote,"乙离开。");
+    assert.deepEqual(readFolderHistory(p,next,"c2").takes.map(x=>x.id).sort(),[selectedId,oldId].sort());
+    assert.equal(readFolderHistory(p,next,"c2").takes.every(x=>x.source==="local"&&x.inherited?.episodeId==="a"),true);
+    for(const [f,text] of preserved)assert.equal(fs.readFileSync(path.join(root,f),"utf8"),text,f);
+    assert.equal((await post(apply,{...input,expectedPlanHash:planned.data.planHash})).data.receipt.writes,0);
+    assert.equal((await post(preview,{episodeId:next,afterTargetIds:["c2"]})).status,400);
 });

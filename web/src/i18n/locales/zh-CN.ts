@@ -559,6 +559,7 @@ export default {
         captureTake: "归档到工程",
         historyTakes: "历史选片",
         recordLocal: "登记当前本地视频",
+        inheritedSource: "拆集继承 · 原任务保留，输入待核验",
         localSource: "本地视频 · 无生成证明",
         verifiedSource: "已核验原任务",
         portableSource: "便携历史 · 原任务未核验",

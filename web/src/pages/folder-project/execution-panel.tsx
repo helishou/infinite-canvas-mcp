@@ -75,7 +75,7 @@ export function FolderExecutionPanel({snapshot,episodeId,clipId,hasDraft,selecte
         <div className="flex items-center justify-between gap-2"><h4 className="font-medium">{label("historyTakes")}</h4>
             {selected&&<Button size="small" disabled={!enabled||busy||!history} onClick={()=>act(async()=>{await recordFolderLocalTake(snapshot.sessionId,target);})}>{label("recordLocal")}</Button>}</div>
         {history?.takes.map(take=><div key={take.id} className="rounded border border-border p-2 text-xs">
-            <div className="flex flex-wrap gap-1"><Tag>{take.source==="local"?label("localSource"):label(take.verified?"verifiedSource":"portableSource")}</Tag>{take.selected&&<Tag color="green">{label("currentTake")}</Tag>}
+            <div className="flex flex-wrap gap-1"><Tag>{take.inherited?label("inheritedSource"):take.source==="local"?label("localSource"):label(take.verified?"verifiedSource":"portableSource")}</Tag>{take.selected&&<Tag color="green">{label("currentTake")}</Tag>}
                 {take.inputOutdated&&<Tag color="orange">{label("oldInputs")}</Tag>}{!take.available&&<Tag color="red">{label("unavailable")}</Tag>}</div>
             <p>{take.createdAt}</p><div className="flex gap-1 mt-1">
                 <Button size="small" disabled={!take.available} onClick={()=>showTake(take)}>{label("viewTake")}</Button>

@@ -348,7 +348,7 @@ export function deriveFinalStale(production: EpisodeProduction | undefined, clip
  * 版本来源真值（对齐影策 DramaTakeSource + 本地 restore 切版本）：
  * pipeline 流水线生成 / upload 制作台上传 / canvas 从精修画布采用 / restore 切版本设为当前。
  */
-export type StudioVersionSource = "pipeline" | "upload" | "canvas" | "restore";
+export type StudioVersionSource = "pipeline" | "upload" | "canvas" | "restore" | "inherited";
 
 /**
  * 段版本来源派生：优先读 generation_logs.source（生成回写真实写入）；
@@ -363,6 +363,7 @@ export function deriveGenerationSource(log: { source?: string }): StudioVersionS
 
 /** 版本来源展示文案（对齐影策 take-list.tsx SOURCE_LABEL + 本地 restore 切版本）。 */
 export const SOURCE_LABEL: Record<StudioVersionSource, string> = {
+    inherited: "拆集继承",
     pipeline: "生成",
     upload: "上传",
     canvas: "来自画布",

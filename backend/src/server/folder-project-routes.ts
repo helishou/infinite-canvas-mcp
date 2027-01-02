@@ -12,7 +12,7 @@ import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, folderIdSchema, folderIdPathRegExp, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
-import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode, batchCreateFolderEpisodes, changeFolderEpisodeMembership, setFolderEpisodeArchived, importFolderDirectorPack } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode, batchCreateFolderEpisodes, changeFolderEpisodeMembership, setFolderEpisodeArchived, importFolderDirectorPack, previewFolderEpisodeSplit, applyFolderEpisodeSplit, recoverFolderEpisodeSplit } from "@basketikun/canvas-agent/drama/folder-transactions";
 import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingRestore,applyFolderMissingRestore} from "@basketikun/canvas-agent/drama/folder-edit-history";
 import {listFolderQualityReviews,recordFolderQualityReview} from "@basketikun/canvas-agent/drama/folder-quality-review";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
@@ -197,6 +197,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
         try{
             const input=openInput.parse(req.body),root=directory(input.directory,!!input.title);
             if(input.title)initFolderProject(root,{title:input.title});
+            recoverFolderEpisodeSplit(root,assertEpisodeIdle);
             refinement?.recover(root);
             clipRefinement?.recover(root);
             const p=readFolderProject(root,{includeSourceFiles:true});
@@ -248,6 +249,18 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 if(h.attempts.some(a=>a.pending||["queued","running","registered","awaiting_confirmation","admitted_missing"].includes(a.status)||a.status==="relocated"&&!h.takes.some(t=>t.attemptId===a.id)||a.status==="succeeded"&&!h.takes.some(t=>t.attemptId===a.id)))throw Error("This episode contains an unresolved portable task receipt");}
         }
     };
+    const splitRequest=z.object({episodeId:folderIdSchema,afterTargetIds:z.array(folderIdSchema).min(1),titles:z.array(z.string().trim().min(1)).optional()}).strict();
+    app.post(base+"/:sessionId/episodes/split-preview",(req,res)=>{
+        try{const s=sessionOf(req),input=splitRequest.parse(req.body);res.json({ok:true,...previewFolderEpisodeSplit(s.root,s.projectId,input,assertEpisodeIdle)});}
+        catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/episodes/split-apply",(req,res)=>{
+        try{
+            const s=sessionOf(req),{expectedPlanHash,...input}=splitRequest.extend({expectedPlanHash:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(req.body);
+            const receipt=applyFolderEpisodeSplit(s.root,s.projectId,input,expectedPlanHash,assertEpisodeIdle);
+            res.json({ok:true,...snapshot(s,load(s,true)),receipt});
+        }catch(error){handle(res,error);}
+    });
     app.post(base+"/:sessionId/episodes/archive",(req,res)=>{
         try{
             const s=sessionOf(req),input=z.object({episodeId:folderIdSchema,expectedHash:z.string().regex(/^[a-f0-9]{64}$/),archived:z.boolean()}).strict().parse(req.body);

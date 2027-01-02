@@ -40,6 +40,10 @@ export function assertFolderInputLocks(before:FolderProject,after:FolderProject)
  * change an archived episode; unarchive is a separate atomic action. */
 export function assertFolderEpisodeArchives(before:FolderProject,after:FolderProject){
     for(const [id,ep] of Object.entries(before.episodes)){
+        const next=after.episodes[id];
+        if(next&&canonicalProduction(ep.splitHistory??{})!==canonicalProduction(next.splitHistory??{}))throw Error("拆集历史来源禁止直接修改："+id);
+        if(next&&ep.splitOperation&&canonicalProduction(ep.splitOperation)!==canonicalProduction(next.splitOperation))throw Error("拆集操作回执禁止直接修改："+id);
+        if(next&&ep.splitOrigin&&canonicalProduction(ep.splitOrigin)!==canonicalProduction(next.splitOrigin))throw Error("拆集来源禁止直接修改："+id);
         if(after.episodes[id]&&ep.archiveOperationId!==after.episodes[id].archiveOperationId)throw Error("请单独使用分集归档或恢复操作："+id);
     }
     const ids=Object.keys(before.episodes).filter(id=>before.episodes[id].archivedAt||after.episodes[id]?.archivedAt);

@@ -93,3 +93,27 @@ test("folder canvas layout is excluded from frozen execution input and selected 
     assert.deepEqual(after.episodes.ep.selections,before.episodes.ep.selections);
     assert.deepEqual(readFolderHistory(after,"ep","clip"),readFolderHistory(before,"ep","clip"));
 });
+
+test("split descendants expose pinned original execution takes as historical, never new attempts",t=>{
+    const f=fixture(t);const p=f.read(),attemptId=randomUUID(),sha=hashFolderFile(f.root,"media/videos/old.mp4");
+    const scope="a".repeat(64),taskId="folder-video-"+"b".repeat(64);
+    const input={clip:folderClipInput(p,"ep","clip"),model:"fixture",workflowRevision:"v1:"+"1".repeat(64),engineModel:"fixture",channelId:"fixture",routeHash:"c".repeat(64)};
+    const attempt={version:1 as const,kind:"attempt" as const,id:attemptId,projectId:"show",scope,taskId,createdAt:new Date().toISOString(),input,inputHash:folderExecutionHash(input)};
+    appendFolderHistory(p,attempt);
+    const take={version:1 as const,kind:"take" as const,id:attemptId,projectId:"show",episodeId:"ep",clipId:"clip",createdAt:attempt.createdAt,file:"media/videos/old.mp4",sha256:sha,source:"execution" as const,attemptId,taskId,inputHash:attempt.inputHash,engineTaskId:"engine-old",requestId:"original",actualReferences:[]};
+    appendFolderHistory(p,take);
+    const rawBefore=fs.readFileSync(path.join(f.root,".canvas/history/ep/clip/attempt-"+attemptId+".json"),"utf8");
+    // This fixture models the exact durable split mapping, not a new task.
+    f.put("project.json",{...p.project,episodes:["child"]});
+    f.put("episodes/child/episode.json",{id:"child",title:"Child",scenes:["scene"],splitHistory:{clip:{episodeId:"ep",records:{["attempt-"+attemptId]:folderExecutionHash(attempt),["take-"+attemptId]:folderExecutionHash(take)}}}});
+    f.put("episodes/child/script.md","Story");f.put("episodes/child/scenes/scene.json",p.episodes.ep.sceneRecords.scene);f.put("episodes/child/prompts/clip.md","Original");
+    f.put("episodes/child/selections.json",{clip:{file:take.file,sha256:take.sha256,takeId:take.id}});
+    const child=f.read(),history=readFolderHistory(child,"child","clip");
+    assert.equal(history.attempts.length,0);assert.equal(history.takes.length,1);
+    assert.equal(history.takes[0].source,"local");assert.equal(history.takes[0].inherited?.taskId,taskId);assert.equal(history.takes[0].inherited?.attemptId,attemptId);
+    assert.equal(history.takes[0].inputHash,undefined);assert.equal(history.takes[0].attemptId,undefined);
+    assert.throws(()=>appendFolderHistory(child,history.takes[0]),/project mismatch/);
+    assert.equal(fs.readFileSync(path.join(f.root,".canvas/history/ep/clip/attempt-"+attemptId+".json"),"utf8"),rawBefore);
+    f.put(".canvas/history/ep/clip/take-"+attemptId+".json",{...take,requestId:"changed"});
+    assert.throws(()=>readFolderHistory(child,"child","clip"),/receipts changed/);
+});

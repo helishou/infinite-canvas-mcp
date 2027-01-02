@@ -558,6 +558,7 @@ export default {
         captureTake: "Archive to folder",
         historyTakes: "Video takes",
         recordLocal: "Record current local video",
+        inheritedSource: "Split inheritance · original receipt retained, input unverified",
         localSource: "Local video · unverified provenance",
         verifiedSource: "Original task verified",
         portableSource: "Portable history · original task unverified",

@@ -8,6 +8,7 @@ import {EPISODE_SOURCE_CHARS,MAX_CHAPTERS_PER_EPISODE,groupChaptersIntoEpisodes,
 import {recordFolderEditSnapshot,listFolderEditSnapshots} from "./folder-edit-history.js";
 import {canonicalProduction} from "./production-canonical.js";
 import {resolveFolderReferences,validateFolderReferences} from "./folder-references.js";
+import {folderExecutionHash,readFolderHistory} from "./folder-execution.js";
 import {assertFolderInputLocks,assertFolderEpisodeArchives} from "./folder-input-lock.js";
 
 export type FolderFileChange = {path:string;beforeSha256:string;after:string};
@@ -454,11 +455,13 @@ function stageFolderEpisode(root:string,episodeId:string,files:Record<string,str
     if(!sameName){
         // An incomplete stage is never part of the active manifest.
         const stage=fs.mkdtempSync(path.join(episodesDir,".episode-stage-"));
+        fs.mkdirSync(path.join(stage,"scenes"));fs.mkdirSync(path.join(stage,"prompts"));
         for(const [name,value] of Object.entries(files)){
+            if(!["episode.json","script.md","selections.json"].includes(name)&&!folderIdPathRegExp("(scenes/{id}\\.json|prompts/{id}\\.md)").test(name))throw Error("Unsafe staged episode path");
             const fd=fs.openSync(path.join(stage,name),"wx",0o600);
             try{fs.writeFileSync(fd,value,"utf8");fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
         }
-        fs.mkdirSync(path.join(stage,"scenes"));fs.mkdirSync(path.join(stage,"prompts"));fsyncDirectory(stage);
+        fsyncDirectory(path.join(stage,"scenes"));fsyncDirectory(path.join(stage,"prompts"));fsyncDirectory(stage);
         if(fs.lstatSync(dest,{throwIfNoEntry:false}))throw new FolderEditConflict(["episodes/"+episodeId]);
         fs.renameSync(stage,dest);fsyncDirectory(episodesDir);
     }
@@ -467,7 +470,7 @@ function stageFolderEpisode(root:string,episodeId:string,files:Record<string,str
     const stat=fs.lstatSync(dest);
     if(!stat.isDirectory()||stat.isSymbolicLink()||
         Object.entries(files).some(([name,value])=>hashFolderFile(root,"episodes/"+episodeId+"/"+name)!==sha(value))||
-        ["scenes","prompts"].some(name=>{const dir=path.join(dest,name),entry=fs.lstatSync(dir,{throwIfNoEntry:false});return !entry||!entry.isDirectory()||entry.isSymbolicLink()||fs.readdirSync(dir).length>0;})||
+        ["scenes","prompts"].some(name=>{const dir=path.join(dest,name),entry=fs.lstatSync(dir,{throwIfNoEntry:false});return !entry||!entry.isDirectory()||entry.isSymbolicLink()||canonicalProduction(fs.readdirSync(dir).sort())!==canonicalProduction(Object.keys(files).filter(f=>f.startsWith(name+"/")).map(f=>f.slice(name.length+1)).sort());})||
         fs.readdirSync(dest).some(name=>!Object.hasOwn(files,name)&&!["scenes","prompts"].includes(name)))
         throw new FolderEditConflict(["episodes/"+episodeId]);
 }
@@ -761,9 +764,12 @@ function publishStructuralPrompt(root:string,change:FolderStructuralChange){
     }finally{fs.unlinkSync(temp);}
 }
 export function applyFolderStructuralTransaction(root:string,transaction:FolderStructuralTransaction,validate:(before:FolderProject,after:FolderProject,replayOrResume:boolean)=>void){
+    return withFolderLock(root,transaction.id,()=>applyLockedFolderStructuralTransaction(root,transaction,validate));
+}
+function applyLockedFolderStructuralTransaction(root:string,transaction:FolderStructuralTransaction,validate:(before:FolderProject,after:FolderProject,replayOrResume:boolean)=>void){
     const {id,inputs,postHashes,changes}=transaction;
     if(!hex(id)||!changes.length)throw Error("Invalid structural transaction");
-    return withFolderLock(root,id,()=>{
+    {
         const pending=pendingFolderJournals(root).filter(p=>p!==id);
         if(pending.length)throw Error("Another unfinished folder transaction exists");
         const dir=checkedTransactionDir(root),file=journalPath(root,id),existing=readJournal(root,id);
@@ -840,7 +846,7 @@ export function applyFolderStructuralTransaction(root:string,transaction:FolderS
         recordFolderEditSnapshot(root,final,{kind:"after",operationId:id});
         fs.rmSync(file);fsyncDirectory(dir);
         return {planId:id,status:"applied" as const,writes,mediaSubmitted:false as const};
-    });
+    }
 }
 
 export type FolderAssetImageSlot = "portrait"|"main"|"fullbody";
@@ -1135,4 +1141,202 @@ export function importFolderDirectorPack(root:string,projectId:string,r:FolderPa
         if(writes||!snapshotHistory.some(x=>x.kind==="after"))recordFolderEditSnapshot(root,final,{kind:"after",operationId:op});
         return {clips:r.prompts?r.segments.length:0,shots:r.prompts?r.segments.reduce((n,s)=>n+s.shots.length,0):0,uploaded:assets.length,writes,mediaSubmitted:false as const};
     });
+}
+
+export type FolderEpisodeSplitRequest={episodeId:string;afterTargetIds:string[];titles?:string[]};
+type SplitGroup={episodeId:string;episodeNumber:number;title:string;targetIds:string[];selectedVideos:number};
+type SplitStage={episodeId:string;files:Record<string,string>};
+type FolderEpisodeSplitPlan={version:1;kind:"episode-split";id:string;projectId:string;request:FolderEpisodeSplitRequest;groups:SplitGroup[];inputs:Record<string,string>;postHashes?:Record<string,string>;changes:FolderStructuralChange[];stages:SplitStage[];historyPins:Record<string,string>};
+const splitJson=(x:unknown)=>JSON.stringify(x,null,2)+"\n";
+
+/** Only exact source anchors are accepted. An unanchored group may not
+ * substitute a guessed proportional cut, chapter number, or rewritten text. */
+function splitAuthoredText(text:string,groups:Array<Array<unknown>>){
+    if(!text.trim())return {parts:groups.map((_,i)=>i===0?text:""),starts:groups.map(()=>0)};
+    const starts=[0];let end=0;
+    for(const [i,rows] of groups.entries()){
+        const spans=rows.flatMap(raw=>{
+            const shot=raw as {sourceQuote?:unknown;sourceAnchor?:{unit?:string;start?:number;end?:number;sourceDigest?:string}};
+            const q=shot.sourceQuote;
+            if(typeof q!=="string"||!q.trim())return [];
+            const a=shot.sourceAnchor;
+            if(a?.unit==="utf16"&&a.sourceDigest===sha(text)&&Number.isSafeInteger(a.start)&&Number.isSafeInteger(a.end)&&a.start!>=0&&a.end!<=text.length&&text.slice(a.start,a.end)===q)return [{start:a.start!,end:a.end!}];
+            const at=text.indexOf(q);
+            if(at<0||text.indexOf(q,at+1)>=0)return [];
+            return [{start:at,end:at+q.length}];
+        });
+        if(!spans.length||spans.some((s,n)=>n>0&&s.start<spans[n-1].start))throw Error("无法核验原文切点：分组缺少唯一顺序原文锚点");
+        if(i){if(spans[0].start<end||spans[0].start<=starts.at(-1)!)throw Error("原文锚点跨拆集边界或重叠");starts.push(spans[0].start);}
+        end=Math.max(end,...spans.map(s=>s.end));
+    }
+    return {parts:starts.map((at,i)=>text.slice(at,starts[i+1]??text.length)),starts};
+}
+
+function buildFolderEpisodeSplit(root:string,before:FolderProject,r:FolderEpisodeSplitRequest):FolderEpisodeSplitPlan{
+    const ep=before.episodes[r.episodeId],source=before.sourceFiles;
+    if(!ep||!source||!isFolderId(r.episodeId))throw Error("未知分集");
+    if(ep.archivedAt)throw Error("分集已归档，请先取消归档");
+    if(ep.splitOrigin||ep.splitOperation||ep.splitHistory&&Object.keys(ep.splitHistory).length)throw Error("该集已有拆集继承历史，暂不支持再次拆分");
+    if(ep.sourceText===undefined||ep.sourceChapterFiles?.length)throw Error("拆集需要明确的本集独立原文；暂不自动切分绑定章节");
+    if(Object.keys(source).some(file=>/^story\/chapters\/[0-9]+.*\.md$/.test(file))&&Object.values(before.episodes).some(row=>!row.legacyEpisodeId&&row.sourceText===undefined&&row.sourceChapterFiles===undefined))throw Error("其他分集仍依赖按位置关联原文，请先确认章节归属");
+    if(Object.keys(ep).some(k=>["packImportOperationId","packImportReceipt"].includes(k)))throw Error("该集带有导演包导入回执，暂不拆分");
+    const all=ep.scenes.flatMap(id=>ep.sceneRecords[id].clips.map(c=>({clip:c,sceneId:id})));
+    if(ep.scenes.some(id=>!ep.sceneRecords[id].clips.length))throw Error("分集存在空场次，先分配或确认其归属后再拆集");
+    if(!r.afterTargetIds.length||new Set(r.afterTargetIds).size!==r.afterTargetIds.length)throw Error("请选择有效剧情段切点");
+    const cuts=r.afterTargetIds.map(id=>all.findIndex(c=>c.clip.id===id)+1);
+    if(cuts.some((n,i)=>n<=0||n>=all.length||i>0&&n<=cuts[i-1]))throw Error("切点必须按正式段顺序排列且不是末段");
+    if(r.titles&&(r.titles.length!==cuts.length+1||r.titles.some(x=>!x.trim())))throw Error("标题数与拆分组数不一致");
+    for(const n of cuts){
+        const from=all[n-1],to=all[n];
+        if(from.sceneId===to.sceneId)throw Error("切点必须位于完整场次之间："+from.clip.id);
+        if(ep.boundaries?.some(b=>b.from===from.clip.id&&b.to===to.clip.id&&(b.tailFrame||b.motionContext||b.videoContinuation)))throw Error("切点存在视频接续依赖，请先核对并明确改为独立切换");
+    }
+    const adj=new Map(all.slice(1).map((c,i)=>[all[i].clip.id,c.clip.id]));
+    if(ep.boundaries?.some(b=>adj.get(b.from)!==b.to)||new Set((ep.boundaries??[]).map(b=>b.from)).size!==(ep.boundaries??[]).length)throw Error("分集存在不明确的接续边界");
+    const lists=[0,...cuts].map((at,i)=>all.slice(at,cuts[i]??all.length));
+    const scenes=lists.map(rows=>[...new Set(rows.map(row=>row.sceneId))]);
+    const shotGroups=scenes.map(ids=>ids.flatMap(id=>ep.sceneRecords[id].shots));
+    if(lists.slice(1).some(rows=>rows.some(row=>row.clip.inputLocked)))throw Error("移动的剧情段输入已锁定，请先解锁");
+    for(const id of ep.scenes)if(Array.isArray(ep.sceneRecords[id].clipLineage)&&ep.sceneRecords[id].clipLineage.length)throw Error("该集存在既有分段结构历史，暂不自动跨集归属");
+    // Preserve text verbatim. If an independently edited production script
+    // does not have these same exact anchors, the preview is blocked.
+    const original=splitAuthoredText(ep.sourceText,shotGroups),script=ep.script===ep.sourceText?original:splitAuthoredText(ep.script,shotGroups);
+    const historyPins:Record<string,string>={},historyByClip:Record<string,NonNullable<FolderProject["episodes"][string]["splitHistory"]>[string]>=Object.create(null);
+    for(const row of all){
+        const clipId=row.clip.id,h=readFolderHistory(before,ep.id,clipId),records=Object.fromEntries([...h.attempts,...h.takes].map(item=>[item.kind+"-"+item.id,folderExecutionHash(item)]));
+        for(const take of h.takes)if(hashFolderFile(root,take.file)!==take.sha256)throw Error("历史视频摘要不匹配："+clipId);
+        const selection=ep.selections[clipId];
+        if(selection?.takeId&&!h.takes.some(t=>t.id===selection.takeId&&t.file===selection.file&&t.sha256===before.inputHashes[selection.file]))throw Error("当前选片的历史归属未核实："+clipId);
+        historyByClip[clipId]={episodeId:ep.id,records};
+        historyPins[clipId]=folderExecutionHash(records);
+    }
+    const identity=sha(canonicalProduction([before.project.id,r,before.inputHashes,historyPins]));
+    const sourceIndex=before.project.episodes.indexOf(ep.id);
+    const groups=lists.map((rows,i)=>({episodeId:i===0?ep.id:"episode-"+sha(canonicalProduction([identity,i])).slice(0,32),
+        episodeNumber:sourceIndex+i+1,title:r.titles?.[i]?.trim()??(i===0?ep.title:ep.title+"（"+(i+1)+"）"),
+        targetIds:rows.map(row=>row.clip.id),selectedVideos:rows.filter(row=>!!ep.selections[row.clip.id]).length}));
+    const raw=JSON.parse(source["episodes/"+ep.id+"/episode.json"]);
+    const supported=new Set(["id","title","scenes","sourceText","sourceFormat","sourceChapterFiles","boundaries","fps_num","fps_den","defaults","directingRules","canvasLayout","creationOperationId","archiveOperationId","legacyEpisodeId","legacyEpisodeNumber","legacyRevision","legacyCheckout"]);
+    if(Object.keys(raw).some(k=>!supported.has(k)&&raw[k]!=null))throw Error("分集存在尚未核对的扩展数据，不能安全拆分");
+    const changes:FolderStructuralChange[]=[],stages:SplitStage[]=[];
+    const change=(file:string,after:string)=>{if(source[file]!==after)changes.push({path:file,before:source[file],after});};
+    for(const [i,g] of groups.entries()){
+        const member=new Set(g.targetIds),files:Record<string,string>={};
+        const selection=Object.fromEntries(Object.entries(ep.selections).filter(([id])=>member.has(id)));
+        const boundaries=(ep.boundaries??[]).filter(b=>member.has(b.from)&&member.has(b.to));
+        const movedHistory=Object.fromEntries(g.targetIds.filter(id=>Object.keys(historyByClip[id].records).length).map(id=>[id,historyByClip[id]]));
+        const manifest={...raw,id:g.episodeId,title:g.title,scenes:scenes[i],sourceText:original.parts[i],sourceChapterFiles:undefined,boundaries,
+            ...(i>0?{legacyEpisodeId:undefined,legacyEpisodeNumber:undefined,legacyRevision:undefined,legacyCheckout:undefined,archiveOperationId:undefined,creationOperationId:undefined,splitOperation:undefined,splitHistory:movedHistory,splitOrigin:{episodeId:ep.id,operation:identity}}:{splitOperation:{id:identity,destinations:groups.map(x=>x.episodeId)}})};
+        // Layout remains a view hint only. Keep the original layout in the
+        // original episode (and all exact original bytes in edit history).
+        if(i>0)delete manifest.canvasLayout;
+        files["episode.json"]=splitJson(folderEpisodeSchema.parse(manifest));
+        files["script.md"]=script.parts[i];files["selections.json"]=splitJson(selection);
+        for(const sceneId of scenes[i]){
+            const rel="scenes/"+sceneId+".json",scene=ep.sceneRecords[sceneId];
+            // The original anchor remains in immutable edit history. Rebase
+            // only anchors with exact UTF-16 source evidence for the new text.
+            const shots=scene.shots.map(shot=>{
+                if(shot.sourceAnchor===undefined)return shot;
+                const a=shot.sourceAnchor as {unit?:string;start?:number;end?:number;sourceDigest?:string};
+                if(a.unit!=="utf16"||a.sourceDigest!==sha(ep.sourceText!)||!Number.isSafeInteger(a.start)||!Number.isSafeInteger(a.end)||
+                    a.start!<original.starts[i]||a.end!<=a.start!||a.end!>original.starts[i]+original.parts[i].length||original.parts[i].slice(a.start!-original.starts[i],a.end!-original.starts[i])!==shot.sourceQuote)throw Error("镜头原文锚点无法重定位："+shot.id);
+                return {...shot,sourceAnchor:{...a,start:a.start!-original.starts[i],end:a.end!-original.starts[i],sourceDigest:sha(original.parts[i])}};
+            });
+            files[rel]=canonicalProduction(shots)===canonicalProduction(scene.shots)?source["episodes/"+ep.id+"/"+rel]:splitJson(folderSceneSchema.parse({...scene,shots}));
+            for(const c of scene.clips)files["prompts/"+c.id+".md"]=ep.prompts[c.id];
+        }
+        if(i===0){
+            for(const [rel,text] of Object.entries(files))change("episodes/"+ep.id+"/"+rel,text);
+        }else stages.push({episodeId:g.episodeId,files});
+    }
+    const manifest={...before.project,episodes:[...before.project.episodes.slice(0,sourceIndex),...groups.map(g=>g.episodeId),...before.project.episodes.slice(sourceIndex+1)]};
+    change("project.json",splitJson(folderProjectSchema.parse(manifest)));
+    return {version:1,kind:"episode-split",id:identity,projectId:before.project.id,request:r,groups,inputs:before.inputHashes,changes,stages,historyPins};
+}
+
+export function previewFolderEpisodeSplit(root:string,projectId:string,r:FolderEpisodeSplitRequest,assertIdle:(p:FolderProject,id:string)=>void){
+    const p=readFolderProject(root,{includeSourceFiles:true});
+    if(p.project.id!==projectId)throw Error("Project identity changed");
+    assertIdle(p,r.episodeId);
+    const plan=buildFolderEpisodeSplit(root,p,r);
+    return {sourceEpisodeId:r.episodeId,planHash:plan.id,groups:plan.groups,blockedIssues:[],predictedNewVideoGenerations:0 as const};
+}
+
+const splitPlanName=(id:string)=>"episode-split-"+id+".json";
+function readEpisodeSplitPlan(root:string,id:string):FolderEpisodeSplitPlan|null{
+    if(!hex(id))throw Error("Invalid episode split plan");
+    const file=path.join(checkedTransactionDir(root),splitPlanName(id)),st=fs.lstatSync(file,{throwIfNoEntry:false});
+    if(!st)return null;
+    if(!st.isFile()||st.isSymbolicLink()||st.nlink!==1)throw Error("Unsafe episode split plan");
+    const plan=JSON.parse(fs.readFileSync(file,"utf8")) as FolderEpisodeSplitPlan;
+    if(plan.id!==id||plan.version!==1||plan.kind!=="episode-split")throw Error("Invalid episode split receipt");
+    return plan;
+}
+
+function publishEpisodeSplit(root:string,plan:FolderEpisodeSplitPlan,assertIdle:(p:FolderProject,id:string)=>void){
+    const {id}=plan;
+    const journal=readJournal(root,id);
+    for(const change of plan.changes){
+        const actual=hashFolderFile(root,change.path),prior=sha(change.before!),next=sha(change.after!);
+        if(actual!==prior&&(!journal||actual!==next))throw new FolderEditConflict([change.path]);
+    }
+    // During recovery the exact preimage is available through the existing
+    // structural journal. No original task is moved, cloned or resubmitted.
+    const oldOverrides=Object.fromEntries(plan.changes.map(c=>[c.path,c.before!]));
+    const before=readFolderProject(root,{includeSourceFiles:true,structuralRecoveryId:id,textOverrides:oldOverrides});
+    const expected=buildFolderEpisodeSplit(root,before,plan.request);
+    const {postHashes:_,...basis}=plan;
+    if(canonicalProduction(expected)!==canonicalProduction(basis))throw Error("拆集源稿、选片或历史回执已经变化");
+    if(!readJournal(root,id))assertIdle(before,plan.request.episodeId);
+    for(const stage of plan.stages)stageFolderEpisode(root,stage.episodeId,stage.files);
+    const overrides=Object.fromEntries(plan.changes.map(c=>[c.path,c.after!]));
+    const after=readFolderProject(root,{includeSourceFiles:true,structuralRecoveryId:id,textOverrides:overrides});
+    assertFolderEpisodeArchives(before,after);assertFolderInputLocks(before,after);
+    const preRefs=resolveFolderReferences(before),postRefs=resolveFolderReferences(after);
+    for(const g of plan.groups)for(const clipId of g.targetIds){
+        const origin=before.episodes[plan.request.episodeId],dest=after.episodes[g.episodeId];
+        if(origin.prompts[clipId]!==dest.prompts[clipId]||canonicalProduction(origin.selections[clipId])!==canonicalProduction(dest.selections[clipId]))throw Error("拆集输入或选片不一致："+clipId);
+        const old=preRefs.find(r=>r.episodeId===origin.id&&r.clipId===clipId),next=postRefs.find(r=>r.episodeId===dest.id&&r.clipId===clipId);
+        if(!old||!next||canonicalProduction(old.references)!==canonicalProduction(next.references)||canonicalProduction(old.issues)!==canonicalProduction(next.issues))throw Error("拆集参考图变更："+clipId);
+        const expectedHistory=readFolderHistory(before,origin.id,clipId),newHistory=readFolderHistory(after,dest.id,clipId);
+        if(expectedHistory.takes.some(t=>!newHistory.takes.some(n=>n.id===t.id&&n.file===t.file&&n.sha256===t.sha256)))throw Error("拆集历史归属无法核对："+clipId);
+    }
+    const transaction={id,projectId:plan.projectId,inputs:plan.inputs,postHashes:after.inputHashes,changes:plan.changes};
+    if(plan.postHashes&&canonicalProduction(plan.postHashes)!==canonicalProduction(transaction.postHashes))throw new FolderEditConflict(["拆集预览"]);
+    if(!plan.postHashes)writeAtomicFile(checkedTransactionDir(root),splitPlanName(id),splitJson({...plan,postHashes:transaction.postHashes}));
+    return applyLockedFolderStructuralTransaction(root,transaction,()=>{});
+}
+
+export function applyFolderEpisodeSplit(root:string,projectId:string,r:FolderEpisodeSplitRequest,expectedPlanHash:string,assertIdle:(p:FolderProject,id:string)=>void){
+    if(!hex(expectedPlanHash))throw Error("Invalid split preview");
+    return withFolderLock(root,expectedPlanHash,()=>{
+        const saved=readEpisodeSplitPlan(root,expectedPlanHash);
+        if(saved){
+            if(saved.projectId!==projectId||canonicalProduction(saved.request)!==canonicalProduction(r))throw Error("拆集请求与原回执不一致");
+            if(!readJournal(root,saved.id)){
+                const current=readFolderProject(root);
+                const marker=current.episodes[r.episodeId]?.splitOperation as {id:string}|undefined;
+                if(marker?.id===saved.id&&saved.groups.every(g=>current.project.episodes.includes(g.episodeId)))return {planId:saved.id,writes:0,mediaSubmitted:false as const};
+            }
+            return publishEpisodeSplit(root,saved,assertIdle);
+        }
+        if(pendingFolderJournals(root).length)throw Error("An unfinished folder transaction exists");
+        const p=readFolderProject(root,{includeSourceFiles:true});
+        if(p.project.id!==projectId)throw Error("Project identity changed");
+        assertIdle(p,r.episodeId);
+        const plan=buildFolderEpisodeSplit(root,p,r);
+        if(plan.id!==expectedPlanHash)throw new FolderEditConflict(["拆集预览"]);
+        writeAtomicFile(checkedTransactionDir(root),splitPlanName(plan.id),splitJson(plan));
+        return publishEpisodeSplit(root,plan,assertIdle);
+    });
+}
+
+/** Only resume an already-started structural publication on open. A preview
+ * or a staged-but-uncommitted request is never automatically applied. */
+export function recoverFolderEpisodeSplit(root:string,assertIdle:(p:FolderProject,id:string)=>void){
+    for(const id of pendingFolderJournals(root)){
+        const plan=readEpisodeSplitPlan(root,id);
+        if(plan)withFolderLock(root,id,()=>publishEpisodeSplit(root,plan,assertIdle));
+    }
 }

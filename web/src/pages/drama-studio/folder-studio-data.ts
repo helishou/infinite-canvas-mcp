@@ -154,7 +154,7 @@ export function useFolderStudioData(folder: FolderStudioContextValue, episodeId:
                 const attempt=take.attemptId?attempts.get(take.attemptId):undefined;
                 const durationMs=take.refinement?.durationMs;
                 return {id:take.id,version:i+1,startedAt:take.createdAt,model:attempt?.input.model??take.refinement?.model??"",taskMode:"",
-                    status:"success",error:"",source:take.refinement?"canvas":take.source==="execution"?"pipeline":"upload",
+                    status:"success",error:"",source:take.inherited?"inherited":take.refinement?"canvas":take.source==="execution"?"pipeline":"upload",
                     storageKey:"video:"+take.file,url:take.available?folderHistoryMedia(snapshot.sessionId,target,take):"",
                     current:take.selected,durationSec:durationMs?durationMs/1000:null,durationSource:durationMs?"media-file":null,
                     folderSelectionVersion:history.selectionVersion,folderSha256:take.sha256,
