@@ -58,7 +58,7 @@ import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPro
 import { StudioSubmissionDetail } from "./studio-submission-detail";
 import { StudioVisualReview } from "./studio-visual-review";
 import { StudioQualityReview, type QualityCue, type QualitySlot } from "./studio-quality-review";
-import { studioEditorVisibleSegments } from "./studio-editor-filter";
+import { studioEditorNeighbors, studioEditorVisibleSegments } from "./studio-editor-filter";
 import { studioPromptDrafts } from "./studio-prompt-drafts";
 import { SegmentEditorSplit } from "./studio-segment-editor-layout";
 import { nextPlayablePreviewIndex, previewSourceReady, readPreviewPlayback, restorePreviewPlayback, resumePreviewPlayback, usePreviewVideoDeck, type PreviewPlayback } from "./studio-preview-playback";
@@ -2835,7 +2835,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         const allowed = new Set(visibleCards.map(c => c.id));
         setSelected(prev => [...prev].some(id => !allowed.has(id)) ? new Set([...prev].filter(id => allowed.has(id))) : prev);
         if (active && !allowed.has(active)) setActive(visibleCards[0]?.id ?? null);
-    }, [effectiveFilter, cards, active]);
+    }, [effectiveFilter, showArchived, cards, active]);
     const [includeCompleted, setIncludeCompleted] = useState(false);
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
     const [batchReceipt, setBatchReceipt] = useState<{ owner: string; rows: Array<{ targetId: string; outcome: CanvasGenerationBatchOutcome }> } | null>(null);
@@ -2874,6 +2874,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     const [promptConflict, setPromptConflict] = useState<StudioPromptConflict | null>(null);
     const promptDirty = editIdx !== null && editPrompt !== promptBaseline;
     const editingCard = editIdx !== null ? cards[editIdx] : undefined;
+    const editorNeighbors = studioEditorNeighbors(visibleCards, editingCard);
     // 影策 referenceUsage 的本地对齐：正文 <Picture N> 必须落在本段 thumbnails[].ordinal 内，缺失时提示生成前补齐，允许先保存正文。
     // 只把图片引用的编号算进来：视频/音频不占 Picture 号（ordinal = 0）。
     const promptRefUsage = pictureReferenceUsage(editPrompt, editingCard ? editingCard.thumbnails.filter(t => t.media !== "video" && t.media !== "audio" && t.ordinal > 0).map(t => t.ordinal) : []);
@@ -3692,8 +3693,8 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
     };
     const navigateEditor = (delta: number) => {
         if (editIdx === null || savingPrompt) return;
-        const next = cards[editIdx + delta];
-        if (next) guardPromptDiscard(() => openPromptSegment(next.index));
+        const next = delta < 0 ? editorNeighbors.previous : editorNeighbors.next;
+        if (next) guardPromptDiscard(() => { setActive(next.id); openPromptSegment(next.index); });
     };
 
     // Keep the editor focused until this action owns saving; blur would start another save before click.
@@ -4277,7 +4278,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         };
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
-    }, [cards, effectiveFilter, active, editIdx, previewVersion]);
+    }, [cards, effectiveFilter, showArchived, active, editIdx, previewVersion]);
     useEffect(() => {
         if (!active) return;
         cardsRef.current?.querySelector<HTMLElement>(`[data-segment="${CSS.escape(active)}"]`)?.scrollIntoView({ block: "nearest" });
@@ -5249,10 +5250,10 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                 style={{ fontSize: 13 }} className="flex h-[34px] items-center gap-[6px] rounded-[8px] border border-border px-2 text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-seg-refine>
                                 <Wand2 className="size-4" /> 精修镜头
                             </button>}
-                            <button type="button" aria-label="上一段" disabled={editIdx === null || editIdx <= 0}
+                            <button type="button" aria-label="上一段" disabled={savingPrompt || !editorNeighbors.previous}
                                 onClick={() => navigateEditor(-1)}
                                 className="grid size-[34px] place-items-center rounded-[8px] border border-border text-muted-foreground transition hover:border-foreground/25 hover:text-foreground disabled:opacity-40" data-studio-seg-prev>‹</button>
-                            <button type="button" aria-label="下一段" disabled={editIdx === null || editIdx >= cards.length - 1}
+                            <button type="button" aria-label="下一段" disabled={savingPrompt || !editorNeighbors.next}
                                 onClick={() => navigateEditor(1)}
                                 className="grid size-[34px] place-items-center rounded-[8px] border border-border text-muted-foreground transition hover:border-foreground/25 hover:text-foreground disabled:opacity-40" data-studio-seg-next>›</button>
                         </span>

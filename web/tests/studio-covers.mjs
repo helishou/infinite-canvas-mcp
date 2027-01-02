@@ -25,7 +25,7 @@ export async function checkStudioCovers(page, origin, theme) {
     };
     const clips = ids.map(n => ({
         id: "clip" + n, productionClipProjection: { targetId: "A" + n }, duration: 2,
-        resultStorageKey: "video:clip" + n, status: n === 5 || n === 6 ? "error" : "success", prompt: "已准备好",
+        resultStorageKey: "video:clip" + n, inputOutdated: n === 7 || n === 9, archived: n === 8 || n === 10, status: n === 5 || n === 6 ? "error" : "success", prompt: "已准备好",
     }));
     const requests = [];
     let modelResponse = "complete", revision = 1, tailEnabled = false;
@@ -172,6 +172,31 @@ export async function checkStudioCovers(page, origin, theme) {
     await waitForSize("240 × 320");
     console.log(theme, { mediaRequestsBeforeClick: beforeClick, posterBytes: image.length, videoBytes: media.length,
         decodedSizes: ["320 × 180", "240 × 320"] });
+    // The editor follows the rendered filter, not consecutive formal numbers.
+    const prev = page.locator("[data-studio-seg-prev]"), next = page.locator("[data-studio-seg-next]");
+    const editor = page.getByRole("dialog").filter({has:page.locator("[data-studio-seg-player]")});
+    const expectSegment = async n => editor.getByText(new RegExp("第 " + n + " / 30 段")).waitFor();
+    const closeEditor = async () => { await editor.getByRole("button", {name:"关闭", exact:true}).last().click(); await editor.waitFor({state:"hidden"}); };
+    await page.getByRole("button", {name:/输入有变化 2/}).click();
+    await card(7).click(); await expectSegment(7);
+    assert.equal(await prev.isDisabled(),true);
+    await next.click(); await expectSegment(9);
+    assert.equal(await next.isDisabled(),true);
+    // Keyboard navigation uses precisely the same filtered order.
+    await page.locator('[data-studio-editor-tab="shots"]').focus();
+    await page.keyboard.press("Alt+ArrowLeft"); await expectSegment(7);
+    await closeEditor();
+    await page.locator("[data-studio-segment-filter-archived]").click();
+    await card(8).click(); await expectSegment(8);
+    assert.equal(await prev.isDisabled(),true);
+    await next.click(); await expectSegment(10);
+    assert.equal(await next.isDisabled(),true);
+    await prev.click(); await expectSegment(8);
+    await closeEditor();
+    await page.getByRole("button", {name:/全部 28/}).click();
+    await card(7).click(); await expectSegment(7);
+    await next.click(); await expectSegment(9); // skips archived segment 8
+    await closeEditor();
     for (const variant of ["missing", "unsupported"]) {
         modelResponse = variant;
         await page.goto(entry);
