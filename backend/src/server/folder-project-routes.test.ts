@@ -458,7 +458,14 @@ test("director pack imports into native empty episode without rewriting existing
 });
 
 test("file episode split preserves exact authored source, selections and original take receipts, with recoverable publication",async t=>{
-    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-split-")),root=path.join(tmp,"show");t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));initFolderProject(root,{id:"show",title:"Fixture"});
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-split-")),root=path.join(tmp,"show");
+    // Node test hooks run in registration order and a failed hook skips the
+    // remaining cleanup. Close HTTP and SQLite *before* removing the fixture,
+    // otherwise Windows may reject the open DB's deletion and leave the server
+    // alive indefinitely. Register one cleanup that also covers setup failure.
+    let closeDatabase:(()=>void)|undefined,closeServer:(()=>Promise<void>)|undefined;
+    t.after(async()=>{try{await closeServer?.();}finally{try{closeDatabase?.();}finally{fs.rmSync(tmp,{recursive:true,force:true,maxRetries:5,retryDelay:100});}}});
+    initFolderProject(root,{id:"show",title:"Fixture"});
     const put=(f:string,v:unknown)=>{const dest=path.join(root,f);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,typeof v==="string"?v:JSON.stringify(v));};
     const {createHash,randomUUID}=await import("node:crypto");
     const hash=(v:string)=>createHash("sha256").update(v).digest("hex");
@@ -485,11 +492,13 @@ test("file episode split preserves exact authored source, selections and origina
     let active=false;
     const production={status:()=>({runs:active?[{rows:[{episodeId:"a",state:"pending"}]}]:[]})};
     const {BackendDatabase}=await import("../db.js"),{createStores}=await import("../stores/index.js"),{FolderExecutionService}=await import("./folder-execution-service.js");
-    const db=new BackendDatabase(path.join(tmp,"tasks.sqlite"));t.after(()=>db.close());
+    const db=new BackendDatabase(path.join(tmp,"tasks.sqlite"));closeDatabase=()=>db.close();
     let generated=0;
     const execution=new FolderExecutionService(createStores(db),{start:async()=>{generated++;throw Error("unexpected generation");}} as never);
     const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"},execution,undefined,undefined,production as never);
-    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const server=app.listen(0,"127.0.0.1");
+    closeServer=()=>new Promise<void>(resolve=>{server.closeAllConnections();server.close(()=>resolve());});
+    await once(server,"listening");
     const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
     const post=async(route:string,body:unknown)=>{const r=await fetch(url+route,{method:"POST",headers:{authorization:"Bearer test","content-type":"application/json","connection":"close"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
     const opened=await post("/open",{directory:root});assert.equal(opened.status,200);

@@ -102,6 +102,18 @@ try {
     const app = express();
     app.use(express.json());
     const productionPath = standalone ? "/canvas/projects/" + canvasId + "/production" : "/drama/episodes/" + episodeId + "/production";
+    // Observe the real durable revision at the HTTP response boundary. A
+    // separate browser canvas write (e.g. a loaded image's layout) may commit
+    // while Playwright forwards/decodes that response; it is not part of this
+    // owner edit and must not change which revision its notice acknowledges.
+    app.post(productionPath + "/ops", (_req, res, next) => {
+        const json = res.json.bind(res);
+        res.json = body => {
+            res.setHeader("x-fixture-canvas-revision", String(project().revision));
+            return json(body);
+        };
+        next();
+    });
     let oldValidator = false;
     app.post(productionPath + "/ops", (req, res, next) => {
         if (!oldValidator || !req.body?.ops?.[0]?.canvasEdit) return next();
@@ -118,7 +130,7 @@ try {
     const writes = [];
     // Inject a genuine competing SQLite commit between the editor's GET and
     // the first production POST; neither response nor revision is mocked.
-    let interfereWithStoryboard;
+    let interfereWithStoryboard, advanceCanvasAfterOwnerResponse;
     {
         const loaded = new Set();
         await checkCanvasSurface(project(), async ({ page, canvas, theme, reopen }) => {
@@ -137,7 +149,18 @@ try {
                 assert.equal(writes.at(-1).status, 200, JSON.stringify(writes.at(-1)?.body));
                 const notice = canvasNotices.findLast(commit => commit.source.clientId === source);
                 assert.equal(notice.projectId, canvasId);
-                assert.equal(notice.revision, project().revision);
+                assert.equal(notice.revision, writes.at(-1).canvasRevision,
+                    "owner notice must match the actual canvas revision at its HTTP response");
+                assert.ok(notice.revision > writes.at(-1).request.ops[0].canvasEdit.expectedCanvasRevision,
+                    "the notice must come from this edit, not an earlier edit with the same client ID");
+                const persisted = db.readCanvasChanges(canvasId, notice.baseRevision);
+                assert.equal(persisted.reset, false);
+                assert.equal(persisted.revision, project().revision);
+                assert.deepEqual(persisted.commits[0], JSON.parse(JSON.stringify({
+                    projectId: notice.projectId, operationId: notice.operationId, baseRevision: notice.baseRevision,
+                    revision: notice.revision, source: notice.source, operations: notice.operations,
+                    operationResults: notice.operationResults, updatedAt: notice.updatedAt,
+                })), "the notification is the durable commit, even if an independent edit advances the canvas");
                 assert.ok(notice.operations.length > 0 && notice.operations.every(op => op.nodeId === destination.nodeId && op.segmentId === destination.segmentId));
                 const sourceNotice = sourceNotices.at(-1);
                 assert.equal(sourceNotice.entityId, productionOwner);
@@ -186,8 +209,19 @@ try {
             const rebuiltNode = canvas.locator('[data-node-id="' + left.nodeId + '"]').first();
             await rebuiltNode.click({ position: { x: 35, y: 15 } });
             const rightGrid = rebuiltNode.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]');
+            // Deterministic response/delta interleaving: an independent node
+            // move can finish after this owner edit and before its receipt
+            // arrives in the browser. Both commits must be retained.
+            const independentNode = project().nodes.find(node => node.id === "extra");
+            const movedPosition = { ...independentNode.position, x: independentNode.position.x + 1 };
+            advanceCanvasAfterOwnerResponse = () => db.applyCanvasProjectOperations(canvasId, Number(project().revision), [
+                { type: "update_node", id: independentNode.id, patch: { position: movedPosition } },
+            ], { operationId: "post-reorder-layout-" + theme, source: { kind: "system", clientId: "fixture:independent-layout" } });
             await rightGrid.locator(".minimax-ref-clip.has-ref").nth(1).dragTo(rightGrid.locator(".minimax-ref-clip.has-ref").first());
             await waitForWrite(start + 2);
+            assert.equal(advanceCanvasAfterOwnerResponse, undefined);
+            assert.ok(project().revision > writes.at(-1).canvasRevision);
+            assert.deepEqual(project().nodes.find(node => node.id === independentNode.id).position, movedPosition);
             assert.deepEqual(row(right).referenceOrder, ["prop", "mountain", newId]);
             assert.equal(writes.at(-1).request.ops[0].additionsMode, undefined, "reorder only changes source order");
             assert.match(row(right).prompt, /山景在 <Picture 2>，蓝色道具在 <Picture 1>/);
@@ -588,7 +622,15 @@ try {
                     const res = await fetch(base + pathname + url.search, { method: req.method(),
                         ...(req.method() === "GET" ? {} : { headers: { "Content-Type": "application/json" }, body: req.postData() }) });
                     const json = await res.json();
-                    if (pathname === productionPath + "/ops") writes.push({ status: res.status, body: json, request: req.postDataJSON() });
+                    if (pathname === productionPath + "/ops") {
+                        const write = { status: res.status, body: json, request: req.postDataJSON(), canvasRevision: Number(res.headers.get("x-fixture-canvas-revision")) };
+                        if (advanceCanvasAfterOwnerResponse && res.ok && write.request.ops[0]?.type === "set_segment_reference_policy") {
+                            const advance = advanceCanvasAfterOwnerResponse;
+                            advanceCanvasAfterOwnerResponse = undefined;
+                            advance();
+                        }
+                        writes.push(write);
+                    }
                     return done(json, res.status);
                 }
                 return false;
