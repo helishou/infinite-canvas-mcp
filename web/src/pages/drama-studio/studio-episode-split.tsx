@@ -63,7 +63,7 @@ export function StudioEpisodeSplit({episode,onClose,onChanged}:{episode:{id:stri
     return <Modal title={`拆分第 ${episode.no} 集 · ${episode.title}`} open onCancel={()=>{if(!inFlight.current)onClose();}} onOk={()=>void act()} confirmLoading={busy} okText={review?"确认拆分":"预览拆分"} cancelText="取消" width={640} okButtonProps={{disabled:!numbers||!cuts.trim()||Boolean(review?.plan.blockedIssues.length)}}>
         <div className="space-y-3">
             <p>按正式剧情段切分，同一剧目的已有视频、引用、生成日志及历史版本将保留。不会重新生成视频。</p>
-            {folder&&<p className="text-muted-foreground">文件工程须按完整场次切分，并有唯一可核对的独立原文锚点。已有选片和历史媒体保留，跨集旧任务只作为历史来源，不能冒充当前输入验证。</p>}
+            {folder&&<p className="text-muted-foreground">文件工程须按完整场次切分，原文须有唯一可核对的锚点；绑定章节只能按完整章节拆分。已有选片和历史媒体保留，跨集旧任务只作为历史来源，不能冒充当前输入验证。</p>}
             <div>当前正式剧情段：{count===null?"读取中…":count}</div>
             <label className="block">在哪些剧情段之后拆分<Input aria-label="拆分切点" disabled={busy} value={cuts} placeholder="例如 12,26" onChange={e=>change(setCuts,e.target.value)} /></label>
             <label className="block">分集标题（可选，用 | 分隔）<Input aria-label="拆分后标题" disabled={busy} value={titles} placeholder="保留当前标题或输入每集标题" onChange={e=>change(setTitles,e.target.value)} /></label>

@@ -1172,12 +1172,52 @@ function splitAuthoredText(text:string,groups:Array<Array<unknown>>){
     return {parts:starts.map((at,i)=>text.slice(at,starts[i+1]??text.length)),starts};
 }
 
+/** Map whole chapters to groups from exact source evidence, not their ordinal
+ * or a proportional text split. Every bound chapter must be accounted for
+ * and appear in exactly one contiguous group. The source text format follows
+ * the existing pipeline's chapter bodies joined by two newlines. */
+function splitBoundChapters(project:FolderProject,episode:FolderProject["episodes"][string],groups:Array<Array<unknown>>){
+    const chapters=episode.sourceChapterFiles!;
+    if(chapters.length<groups.length||chapters.some((chapter,i)=>i>0&&chapter.no<=chapters[i-1].no))throw Error("拆集需要按明确顺序绑定的完整章节");
+    const bodies=chapters.map(c=>project.sourceFiles?.[c.file]);
+    if(bodies.some(body=>!body?.trim()))throw Error("绑定章节正文缺失或为空，不能拆集");
+    const texts=bodies as string[],text=texts.join("\n\n"),digest=sha(text),starts:number[]=[];
+    let at=0;for(const body of texts){starts.push(at);at+=body.length+2;}
+    const owners=new Map<number,number>();
+    for(const [group,shots] of groups.entries()){
+        let previousStart=-1;
+        for(const raw of shots){
+            const shot=raw as {sourceQuote?:unknown;sourceAnchor?:{unit?:string;start?:number;end?:number;sourceDigest?:string}};
+            const q=shot.sourceQuote;
+            if(typeof q!=="string"||!q.trim())continue;
+            const a=shot.sourceAnchor;
+            let start:number;
+            if(a?.unit==="utf16"&&a.sourceDigest===digest&&Number.isSafeInteger(a.start)&&Number.isSafeInteger(a.end)&&a.start!>=0&&a.end!<=text.length&&text.slice(a.start,a.end)===q)start=a.start!;
+            else{
+                start=text.indexOf(q);
+                if(start<0||text.indexOf(q,start+1)>=0)throw Error("章节镜头引用无法唯一定位："+q.slice(0,40));
+            }
+            if(start<previousStart)throw Error("章节镜头引用顺序与原文不一致");
+            previousStart=start;
+            const index=starts.findIndex((offset,n)=>start>=offset&&start+q.length<=offset+texts[n].length);
+            if(index<0)throw Error("镜头引用跨越章节边界，不能按整章拆集");
+            if(owners.has(index)&&owners.get(index)!==group)throw Error("同一章节跨拆集切点，请选择其他切点");
+            owners.set(index,group);
+        }
+    }
+    const grouped=groups.map((_,i)=>chapters.filter((_c,n)=>owners.get(n)===i));
+    if(owners.size!==chapters.length||grouped.some(c=>!c.length)||canonicalProduction(grouped.flat())!==canonicalProduction(chapters))throw Error("无法证明所有章节按顺序完整归属到新分集");
+    const offsets=grouped.map(c=>starts[chapters.indexOf(c[0])]);
+    const parts=grouped.map(c=>c.map(ch=>texts[chapters.indexOf(ch)]).join("\n\n"));
+    return {text,grouped,parts,starts:offsets,scriptParts:offsets.map((start,i)=>text.slice(start,offsets[i+1]??text.length))};
+}
+
 function buildFolderEpisodeSplit(root:string,before:FolderProject,r:FolderEpisodeSplitRequest):FolderEpisodeSplitPlan{
     const ep=before.episodes[r.episodeId],source=before.sourceFiles;
     if(!ep||!source||!isFolderId(r.episodeId))throw Error("未知分集");
     if(ep.archivedAt)throw Error("分集已归档，请先取消归档");
     if(ep.splitOrigin||ep.splitOperation||ep.splitHistory&&Object.keys(ep.splitHistory).length)throw Error("该集已有拆集继承历史，暂不支持再次拆分");
-    if(ep.sourceText===undefined||ep.sourceChapterFiles?.length)throw Error("拆集需要明确的本集独立原文；暂不自动切分绑定章节");
+    if(ep.sourceText===undefined&&!ep.sourceChapterFiles?.length)throw Error("拆集需要明确的本集独立原文或绑定章节");
     if(Object.keys(source).some(file=>/^story\/chapters\/[0-9]+.*\.md$/.test(file))&&Object.values(before.episodes).some(row=>!row.legacyEpisodeId&&row.sourceText===undefined&&row.sourceChapterFiles===undefined))throw Error("其他分集仍依赖按位置关联原文，请先确认章节归属");
     if(Object.keys(ep).some(k=>["packImportOperationId","packImportReceipt"].includes(k)))throw Error("该集带有导演包导入回执，暂不拆分");
     const all=ep.scenes.flatMap(id=>ep.sceneRecords[id].clips.map(c=>({clip:c,sceneId:id})));
@@ -1200,7 +1240,10 @@ function buildFolderEpisodeSplit(root:string,before:FolderProject,r:FolderEpisod
     for(const id of ep.scenes)if(Array.isArray(ep.sceneRecords[id].clipLineage)&&ep.sceneRecords[id].clipLineage.length)throw Error("该集存在既有分段结构历史，暂不自动跨集归属");
     // Preserve text verbatim. If an independently edited production script
     // does not have these same exact anchors, the preview is blocked.
-    const original=splitAuthoredText(ep.sourceText,shotGroups),script=ep.script===ep.sourceText?original:splitAuthoredText(ep.script,shotGroups);
+    const chapterSplit=ep.sourceChapterFiles?.length?splitBoundChapters(before,ep,shotGroups):undefined;
+    const originalText=chapterSplit?.text??ep.sourceText!;
+    const original=chapterSplit??splitAuthoredText(originalText,shotGroups);
+    const script=ep.script===originalText&&chapterSplit?{parts:chapterSplit.scriptParts,starts:chapterSplit.starts}:ep.script===originalText?original:splitAuthoredText(ep.script,shotGroups);
     const historyPins:Record<string,string>={},historyByClip:Record<string,NonNullable<FolderProject["episodes"][string]["splitHistory"]>[string]>=Object.create(null);
     for(const row of all){
         const clipId=row.clip.id,h=readFolderHistory(before,ep.id,clipId),records=Object.fromEntries([...h.attempts,...h.takes].map(item=>[item.kind+"-"+item.id,folderExecutionHash(item)]));
@@ -1225,7 +1268,7 @@ function buildFolderEpisodeSplit(root:string,before:FolderProject,r:FolderEpisod
         const selection=Object.fromEntries(Object.entries(ep.selections).filter(([id])=>member.has(id)));
         const boundaries=(ep.boundaries??[]).filter(b=>member.has(b.from)&&member.has(b.to));
         const movedHistory=Object.fromEntries(g.targetIds.filter(id=>Object.keys(historyByClip[id].records).length).map(id=>[id,historyByClip[id]]));
-        const manifest={...raw,id:g.episodeId,title:g.title,scenes:scenes[i],sourceText:original.parts[i],sourceChapterFiles:undefined,boundaries,
+        const manifest={...raw,id:g.episodeId,title:g.title,scenes:scenes[i],sourceText:chapterSplit?undefined:original.parts[i],sourceChapterFiles:chapterSplit?.grouped[i],boundaries,
             ...(i>0?{legacyEpisodeId:undefined,legacyEpisodeNumber:undefined,legacyRevision:undefined,legacyCheckout:undefined,archiveOperationId:undefined,creationOperationId:undefined,splitOperation:undefined,splitHistory:movedHistory,splitOrigin:{episodeId:ep.id,operation:identity}}:{splitOperation:{id:identity,destinations:groups.map(x=>x.episodeId)}})};
         // Layout remains a view hint only. Keep the original layout in the
         // original episode (and all exact original bytes in edit history).
@@ -1239,7 +1282,7 @@ function buildFolderEpisodeSplit(root:string,before:FolderProject,r:FolderEpisod
             const shots=scene.shots.map(shot=>{
                 if(shot.sourceAnchor===undefined)return shot;
                 const a=shot.sourceAnchor as {unit?:string;start?:number;end?:number;sourceDigest?:string};
-                if(a.unit!=="utf16"||a.sourceDigest!==sha(ep.sourceText!)||!Number.isSafeInteger(a.start)||!Number.isSafeInteger(a.end)||
+                if(a.unit!=="utf16"||a.sourceDigest!==sha(originalText)||!Number.isSafeInteger(a.start)||!Number.isSafeInteger(a.end)||
                     a.start!<original.starts[i]||a.end!<=a.start!||a.end!>original.starts[i]+original.parts[i].length||original.parts[i].slice(a.start!-original.starts[i],a.end!-original.starts[i])!==shot.sourceQuote)throw Error("镜头原文锚点无法重定位："+shot.id);
                 return {...shot,sourceAnchor:{...a,start:a.start!-original.starts[i],end:a.end!-original.starts[i],sourceDigest:sha(original.parts[i])}};
             });
