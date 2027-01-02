@@ -1086,7 +1086,7 @@ async function executeDirectCanvasTool(
       const promptText = String(toolInput.prompt ?? nodeMeta.prompt ?? "");
       if (isTurnaroundAsset(`${String(node?.title || "")} ${String(nodeMeta.role || "")} ${promptText}`)) {
         const missing = turnaroundLayoutIssues(promptText || String(node?.title || ""));
-        if (missing.length) throw new Error(`角色四视图不合技能规范：缺 ${missing.join("、")}。按 .agents/runtime/acheng-director/references/60-assets-and-keyframes.md，四视图要 2×2、等宽双列、顶行占 1/3 高：「正面脸及肩部」「右侧脸及肩部」；底行占 2/3：「无头正面全身」「完整背面全身」；双手空手下垂，先补提示词再提交。`);
+        if (missing.length) throw new Error(`角色四视图不合技能规范：缺 ${missing.join("、")}。按角色资产四视图规范，四视图要 2×2、等宽双列、顶行占 1/3 高：「正面脸及肩部」「右侧脸及肩部」；底行占 2/3：「无头正面全身」「完整背面全身」；双手空手下垂，先补提示词再提交。`);
         const params = recordOf(toolInput.params);
         const aspectIssue = turnaroundAspectIssue(Number(params.width || 0), Number(params.height || 0));
         if (aspectIssue) throw new Error(aspectIssue);

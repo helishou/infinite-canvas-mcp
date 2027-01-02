@@ -4,7 +4,6 @@ import fs from "node:fs";
 import { canonicalProduction, productionSceneEntries, type DirectorProduction, type DirectorEngine, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../db.js";
 import { resolveCanvasCharacterImageReferences, resolveCanvasImageReferenceNode } from "../canvas/image-references.js";
-import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { isSubjectPromptAssembly, resolveSubjectPictureBindingIds } from "@basketikun/canvas-agent/drama/production-contract";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import { ref2vaPromptDiagnostics, ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
@@ -12,8 +11,12 @@ import { assertImageReferenceCoverage } from "./image-inputs.js";
 import { productionCanvasContext } from "./production-canvas.js";
 import { isArchivedStoryboardKeyframeBinding, storyboardImageEnabled } from "./storyboard-media.js";
 
-export function assertDirectorEngine(_engine: DirectorEngine) {
-    return resolveAchengEngine();
+/**
+ * 旧外部 Acheng 引擎已移除：导演制作的源稿校验由随包原生校验器在 production 层完成。
+ * 保留这个注入位仅为兼容 EpisodeProductionService 的测试替身与既有调用形状，不再解析任何运行包。
+ */
+export function assertDirectorEngine(_engine?: DirectorEngine | null): undefined {
+    return undefined;
 }
 
 export const directorHash = (value: unknown) => crypto.createHash("sha256").update(canonicalProduction(value)).digest("hex");
@@ -132,10 +135,10 @@ export function projectDirector(data: EpisodeProductionData, validate = true) {
         if (artifact.status === "ready" && (!compilationArtifactFreshness(d, artifact).current || artifact.receipt.promptHash !== artifact.sha256)) throw new Error(`产物 ${artifact.id} 回执版本不一致`);
 
     }
-    // V2 geometry/receipt projection must not depend on which external compiler is currently installed.
-    // Its bundled source contract has no maximum; each archived receipt still retains its actual compiler minimum.
-    const sourceContract = !subjectAssembly && d.engine && /^[a-f0-9]{40}-[a-f0-9]{16}$/.test(d.engine.runtimeId) ? resolveAchengEngine().sourceContract : null;
-    const promptIssues = ref2vaPromptDiagnostics(d, subjectAssembly || !d.engine ? null : sourceContract ? sourceContract.ref2vaMaximumWords : 2900);
+    // V2 geometry/receipt projection must not depend on an external compiler package.
+    // 旧外部运行包的源合同已移除；历史非原生稿的提示词体检统一使用保守的 2900 字上限，
+    // 原生 Subject Prompt 稿不受该上限约束（传 null）。
+    const promptIssues = ref2vaPromptDiagnostics(d, subjectAssembly || !d.engine ? null : 2900);
     if (promptIssues.length) throw new ProductionValidationError(promptIssues);
 }
 

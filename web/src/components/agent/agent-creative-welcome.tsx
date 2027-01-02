@@ -3,9 +3,7 @@ import { App, Button } from "antd";
 import { ArrowLeft, ArrowUp, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useAgentStore } from "@/stores/use-agent-store";
-import { useAgentSkillStore } from "@/stores/use-agent-skill-store";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
-import { findProjectAchengDirectorSkill } from "@/lib/agent/creative-launch";
 
 /** Kept mounted with the director runtime so closing the popup retains the creative draft. */
 export function AgentCreativeWelcome({ active, onShowChat, onClose, headerAction }: { active: boolean; onShowChat: () => void; onClose: () => void; headerAction?: ReactNode }) {
@@ -69,19 +67,6 @@ export function AgentCreativeWelcome({ active, onShowChat, onClose, headerAction
         if (agent.sending || agent.waiting || agent.loadingThreads || !["ready", "warning"].includes(agent.conversation.status)) {
             message.info(t("productionHub.creative.agentBusy"));
             return;
-        }
-        const skillStore = useAgentSkillStore.getState();
-        if (!findProjectAchengDirectorSkill(skillStore.skills)) {
-            await skillStore.loadSkills(agent.url, agent.token, true);
-            if (!findProjectAchengDirectorSkill(useAgentSkillStore.getState().skills)) {
-                message.warning(t("productionHub.creative.skillUnavailable"));
-                return;
-            }
-            agent = useAgentStore.getState();
-            if (!agent.connected || agent.creativeLaunch || agent.sending || agent.waiting || agent.loadingThreads || !["ready", "warning"].includes(agent.conversation.status)) {
-                message.info(t("productionHub.creative.agentBusy"));
-                return;
-            }
         }
         queueCreativeLaunch(text, true);
     };

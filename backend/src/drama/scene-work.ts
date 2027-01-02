@@ -5,7 +5,6 @@ import { z } from "zod";
 import { ProductionAgentPool, type ProductionAgentRequest } from "@basketikun/canvas-agent/agent/production";
 import { compilationHash, compilationScopeInput, currentCompilationArtifact, productionReviewHash } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { directorProductionSchema, directorSceneWorkSchema, directorSharedReviewWorkSchema, productionSceneEntries, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
-import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
 import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { effectiveTargetInput } from "./canvas-inputs.js";

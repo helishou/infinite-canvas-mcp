@@ -66,7 +66,7 @@
         "./drama/chapter-episodes": "./dist/drama/chapter-episodes.js",
         "./drama/demand-beats": "./dist/drama/demand-beats.js",
         "./drama/field-authority": "./dist/drama/field-authority.js",
-        "./skills/acheng": "./dist/skills/acheng.js",
+        "./skills/production-runtime": "./dist/skills/production-runtime.js",
         "./rules/store": "./dist/rules/store.js",
         "./rules/learn": "./dist/rules/learn.js",
         "./rules/auto-learn": "./dist/rules/auto-learn.js",

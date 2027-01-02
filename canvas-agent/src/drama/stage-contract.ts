@@ -16,9 +16,9 @@ export type DramaStageName = (typeof dramaStageNames)[number];
 
 /** 每段对应的技能文件：agent 读它再动手，不凭记忆编流程。 */
 export const DRAMA_STAGE_SKILLS: Record<DramaStageName, { skill: string; path: string; hint: string }> = {
-    topic: { skill: "acheng-director", path: ".agents/skills/acheng-director/references/10-scriptwriter-engine.md", hint: "定题材、受众、调性、体量与画风" },
-    outline: { skill: "acheng-director", path: ".agents/skills/acheng-director/references/11-story-architecture.md", hint: "写故事线、时空背景、角色、三幕与结局" },
-    script: { skill: "acheng-director", path: ".agents/skills/acheng-director/references/10-scriptwriter-engine.md", hint: "按集写分场剧本大纲，集间承接" },
+    topic: { skill: "director-assistant", path: ".agents/skills/director-assistant/references/art-direction.md", hint: "定题材、受众、调性、体量与画风" },
+    outline: { skill: "director-assistant", path: ".agents/skills/director-assistant/SKILL.md", hint: "写故事线、时空背景、角色、三幕与结局" },
+    script: { skill: "director-assistant", path: ".agents/skills/director-assistant/references/scene-playbooks.md", hint: "按集写分场剧本大纲，集间承接" },
     assets: { skill: "canvas-video-production-sop", path: ".agents/skills/canvas-video-production-sop/references/60-assets-and-keyframes.md", hint: "角色/场景资产图与引用绑定" },
     shots: { skill: "canvas-video-production-sop", path: ".agents/skills/canvas-video-production-sop/references/120-precompile-shot-visibility-audit.md", hint: "拆分镜、分镜图提示词与可见性核对" },
     video: { skill: "canvas-video-production-sop", path: ".agents/skills/canvas-video-production-sop/references/canvas-clip-production.md", hint: "逐段生成 H3 视频并核对产出" },

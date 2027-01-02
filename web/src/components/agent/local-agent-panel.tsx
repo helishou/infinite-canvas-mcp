@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 
 import i18n from "@/i18n";
 import { readAgentUrlBootstrap } from "@/lib/agent/agent-url-bootstrap";
-import { ACHENG_DIRECTOR_SKILL_NAME, findProjectAchengDirectorSkill, creativeLaunchPrompt } from "@/lib/agent/creative-launch";
+import { creativeLaunchPrompt } from "@/lib/agent/creative-launch";
 import { selectAvailableAgentModel } from "@/lib/agent/agent-model-selection";
 import { engineMismatch, modelEngine, rememberModelByEngine, rememberedModelForEngine, type AgentEngine } from "@/lib/agent/agent-engine-memory";
 import { subscribeUseMarketSkill } from "@/lib/market-skill-bus";
@@ -244,9 +244,9 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
     const skillCount = useAgentSkillStore((state) => state.skills.length);
     const skillsLoaded = useAgentSkillStore((state) => state.loaded);
     const chatVisible = visible && !headless && activeTab === "chat";
-    const inheritsDirectorSkill = useAgentStore(state => chatVisible && state.messages.some(item => item.role === "user" && item.skill?.name === ACHENG_DIRECTOR_SKILL_NAME));
     const selectedSkillInChat = useAgentSkillStore(state => chatVisible && Boolean(state.selectedSkill));
-    const skillDemand = Boolean((visible && !headless && activeTab === "skills") || creativeLaunch || scopedTask || inheritsDirectorSkill || selectedSkillInChat);
+    // 旧会话消息里的 acheng-director 绑定只作历史只读信息，不再触发技能加载或强制选择。
+    const skillDemand = Boolean((visible && !headless && activeTab === "skills") || creativeLaunch || scopedTask || selectedSkillInChat);
     const skillDemandRef = useRef(skillDemand);
     useLayoutEffect(() => { skillDemandRef.current = skillDemand; }, [skillDemand]);
     const messageCount = useAgentStore((state) => state.messages.length);
@@ -910,14 +910,12 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
         const text = queuedPayload ? queuedPayload.text.trim() : scopedTaskInput?.text.trim() || launch?.text.trim() || prompt.trim();
         const files = queuedPayload?.attachments || (scopedTaskInput ? [] : attachments);
         const skillState = useAgentSkillStore.getState();
-        const inheritedSkill = useAgentStore.getState().messages.some((item) => item.role === "user" && item.skill?.name === ACHENG_DIRECTOR_SKILL_NAME)
-            ? findProjectAchengDirectorSkill(skillState.skills)
-            : null;
-        const selectedSkill = queuedPayload?.skill ? { name: queuedPayload.skill.name, path: queuedPayload.skill.path, interface: { displayName: queuedPayload.skill.displayName } } : queuedItem ? null : scopedTaskInput
-            ? findProjectAchengDirectorSkill(skillState.skills)
-            : launch
-                ? findProjectAchengDirectorSkill(skillState.skills)
-                : skillState.selectedSkill || inheritedSkill;
+        // 发送只认用户显式选中的技能（或队列项自带的技能快照）；创作/Scoped 入口不再强制绑定导演技能。
+        const selectedSkill = queuedPayload?.skill
+            ? { name: queuedPayload.skill.name, path: queuedPayload.skill.path, interface: { displayName: queuedPayload.skill.displayName } }
+            : queuedItem
+                ? null
+                : skillState.selectedSkill;
         const selectedSkillRevision = skillState.selectionRevision;
         const currentState = useAgentStore.getState();
         const canvasNodeIds = new Set(currentState.canvasContext?.snapshot.nodes.map((node) => node.id) || []);
@@ -940,7 +938,7 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
             ? promptWithCanvasReferences(promptWithAttachments(text, files), canvasReferences)
             : scopedTaskInput ? text : promptWithCanvasReferences(promptWithAttachments(launch ? creativeLaunchPrompt(launch) : text, files), canvasReferences);
         const requestPrompt = object ? `${basePrompt}\n\n${productionObjectPrompt(object)}` : basePrompt;
-        const canSend = currentState.connected && Boolean(requestPrompt) && !currentState.sending && !currentState.waiting && !currentState.codexRuntime.busy && !currentState.loadingThreads && ["ready", "warning"].includes(currentState.conversation.status) && !((launch || scopedTaskInput) && !selectedSkill);
+        const canSend = currentState.connected && Boolean(requestPrompt) && !currentState.sending && !currentState.waiting && !currentState.codexRuntime.busy && !currentState.loadingThreads && ["ready", "warning"].includes(currentState.conversation.status);
         if (!canSend) return queuedItem ? currentState.codexRuntime.busy || currentState.waiting || currentState.conversation.status === "running" ? { status: "busy" } : { status: "failed", error: t("agent.queue.sendFailed") } : false;
         // Recover an already-selected incompatible model before consuming the draft.
         // Queued and scoped tasks remain bound to their original conversation.
@@ -1113,12 +1111,6 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
             });
             return;
         }
-        if (creativeLaunch.phase === "send" && !skillsLoaded) return;
-        if (creativeLaunch.phase === "send" && skillsLoaded && !findProjectAchengDirectorSkill(useAgentSkillStore.getState().skills)) {
-            setAgentState({ creativeLaunch: null, loadingThreads: false, prompt: useAgentStore.getState().prompt || creativeLaunch.text });
-            message.warning(i18n.t("productionHub.creative.skillUnavailable"));
-            return;
-        }
         if (creativeLaunch.phase === "send" && conversationReady && !loadingThreads && !sending && !waiting) {
             if (useAgentStore.getState().creativeLaunch?.phase !== "send") return;
             setAgentState({ creativeLaunch: { ...creativeLaunch, phase: "sending" } });
@@ -1131,7 +1123,7 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
                 message.error(error instanceof Error ? error.message : rt("sendFailed"));
             });
         }
-    }, [applyConversationState, clearSkillSelection, clientReady, connected, conversationReady, creativeLaunch, endpoint, loadingThreads, message, permissionMode, sending, setAgentState, skillsLoaded, token, waiting]);
+    }, [applyConversationState, clearSkillSelection, clientReady, connected, conversationReady, creativeLaunch, endpoint, loadingThreads, message, permissionMode, sending, setAgentState, token, waiting]);
 
     useEffect(() => {
         if (connected || enabled || !creativeLaunch || creativeLaunch.phase === "sending") return;
@@ -1210,10 +1202,7 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
         }
         if (!text && !files.length && !canvasReferences.length) return;
         const skillState = useAgentSkillStore.getState();
-        const inheritedSkill = current.messages.some((item) => item.role === "user" && item.skill?.name === ACHENG_DIRECTOR_SKILL_NAME)
-            ? findProjectAchengDirectorSkill(skillState.skills)
-            : null;
-        const selectedSkill = skillState.selectedSkill || inheritedSkill;
+        const selectedSkill = skillState.selectedSkill;
         const workspace = useProductionWorkspaceStore.getState();
         const hasDraft = Boolean(text || files.length || current.canvasReferences.length);
         const productionObject = current.productionDraftObject || (!hasDraft ? workspace.selectedObject || (workspace.readiness?.presentation ? productionObjectForPresentation(workspace.readiness.presentation, workspace.production) : null) : null);
@@ -1689,8 +1678,7 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
         const current = useAgentStore.getState();
         const reject = (error: string) => setAgentState({ scopedTask: null, scopedTaskResult: { id: scopedTask.id, status: "failed", error } });
         if (!current.enabled || !current.connected) { reject(current.connectError || rt("connectionRequired")); return; }
-        if (!clientReady || !useAgentSkillStore.getState().loaded) return;
-        if (!findProjectAchengDirectorSkill(useAgentSkillStore.getState().skills)) { reject(i18n.t("productionHub.creative.skillUnavailable")); return; }
+        if (!clientReady) return;
         if (scopedTask.newThread && current.loadingThreads) return;
         if (current.sending || current.waiting || current.loadingThreads || !["ready", "warning"].includes(current.conversation.status)) { reject(rt("codexRunning")); return; }
         scopedTaskOperationRef.current = scopedTask.id;

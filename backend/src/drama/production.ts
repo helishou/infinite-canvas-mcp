@@ -88,7 +88,7 @@ import { segmentLookBaselines } from "./shot-outfits.js";
 import { derivedStoryboardTracks, deriveStoryboardTrack } from "./storyboard-track.js";
 import { restoredH3Output } from "../canvas/h3-task-writeback.js";
 import { findVerifiedInheritedClipCandidate } from "./clip-inheritance.js";
-import { auditProductionContinuity, auditAchengContinuity, bundledSourceValidatorIdentity, nativeContinuityRuntimeId, validateProductionSource, validateAchengSource, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
+import { auditProductionContinuity, bundledSourceValidatorIdentity, nativeContinuityRuntimeId, validateProductionSource } from "@basketikun/canvas-agent/skills/production-runtime";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
 import { promptWithoutOwnedStoryboardCues, authoredReferenceIssues, compileReferenceSubmission, noDialogue, selectSmartImageResult, type ReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 
@@ -1209,7 +1209,7 @@ export class EpisodeProductionService {
     async autoRecordContinuityForDirector(id: string, director: NonNullable<EpisodeProductionData["director"]>, snapshot: "draft" | "published" = "draft"): Promise<Record<string, any>> {
         const current = this.get(id);
         const owner = { kind: this.ownerKind, id };
-        const engineReport = await auditAchengContinuity(director, undefined, false);
+        const engineReport = await auditProductionContinuity(director, undefined, false);
         const bindingIssues = auditContinuityFactBindings(director.source);
         const operationId = `compile-auto:${crypto.randomUUID()}`;
         const segments = [...new Set(((director.source.segments || []) as any[]).map(item => String(item.id || "")))];
@@ -2530,12 +2530,13 @@ export class EpisodeProductionService {
     private async sourceDiagnostics(director: NonNullable<EpisodeProductionData["director"]>, stage: "edit" | "publish" | "generate", scope?: { shotIds: string[] }, canvasInput = false) {
         // The existing injected engine checker is also used by temporary-data tests.
         // Production instances always verify the immutable runtime.
-        const checkedEngine = this.checkDirector(director);
+        this.checkDirector(director);
         if (this.checkEngine !== assertDirectorEngine) return [] as ProductionDiagnostic[];
         // Native live-canvas generation validates its actual prompt/references through the frozen CanvasExecutionSnapshot.
         // Old compiler artifacts are unrelated to that selected input and remain validated by the explicit published path.
         const candidate = (stage === "edit" || canvasInput) && isSubjectPromptAssembly(director.source) ? { ...director, artifacts: [] } : director;
-        return isSubjectPromptAssembly(candidate.source) ? validateProductionSource(candidate, stage, scope) : validateAchengSource(candidate, stage, checkedEngine as AchengRuntime, scope);
+        // 原生校验器同时负责非原生历史稿的格式拒绝诊断；外部 Acheng 校验分支已移除。
+        return validateProductionSource(candidate, stage, scope);
     }
 
     private async validateSource(director: NonNullable<EpisodeProductionData["director"]>, stage: "edit" | "publish" | "generate", scope?: { shotIds: string[] }, canvasInput = false): Promise<void> {
@@ -5019,7 +5020,7 @@ export class EpisodeProductionService {
             return validation.catch(error => {
                 if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return [] as ProductionDiagnostic[];
                 throw error;
-            }).finally(() => onStage?.("acheng_source_validation", Math.round(performance.now() - validationStarted))).then(advisory => {
+            }).finally(() => onStage?.("production_source_validation", Math.round(performance.now() - validationStarted))).then(advisory => {
                 try { return commitPrepared(advisory); }
                 catch (error) {
                     if (!retryScopedSceneValidation || retry !== 0 || (error as { code?: string }).code !== "SOURCE_CHANGED_DURING_VALIDATION") throw error;

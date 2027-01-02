@@ -17,7 +17,7 @@ import { PRODUCTION_OWNER_ROUTES, PRODUCTION_EDIT_SUFFIX, PRODUCTION_PUBLISH_SUF
 import { productionRestoreSchema } from "@basketikun/canvas-agent/drama/production-contract";
 import { resolveProductionTarget } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionRunner } from "../drama/production-runner.js";
-import { getProductionContract } from "@basketikun/canvas-agent/skills/acheng";
+import { getProductionContract } from "@basketikun/canvas-agent/skills/production-runtime";
 import { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionContractQuerySchema, validateProductionContractQuery } from "@basketikun/canvas-agent/drama/production-contract";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { productionPreflightSchema, productionReadSchema, projectProductionRead, projectProductionVersion, validateProductionSourceFields } from "@basketikun/canvas-agent/drama/production-contract";

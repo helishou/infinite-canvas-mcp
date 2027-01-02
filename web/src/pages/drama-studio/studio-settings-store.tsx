@@ -130,7 +130,7 @@ export type StudioProductionSettings = {
     bibleModel: string;
     scriptModel: string;
     textThinking: { plan: ReasoningEffort; extract: ReasoningEffort; storyboard: ReasoningEffort; prompt: ReasoningEffort };
-    // 写作技能（来自本地技能库，真值引用 {name,title,path}；plan 用 acheng/story 作默认，其余按槽位映射）
+    // 写作技能（来自本地技能库，真值引用 {name,title,path}；留空时 plan 走内置 story 槽，其余按槽位映射）
     textSkills: { plan: SkillRef | null; extract: SkillRef | null; storyboard: SkillRef | null; prompt: SkillRef | null };
     // 参考图设定版式（用真实 imageKind 值，"auto" = 跟随资产类型）
     referenceLayout: "auto" | string;

@@ -236,10 +236,10 @@ export class HermesAuthoring {
 
     /** 提示词：原生加载技能 + 影策步骤目标 + 写回约定（不拼 SKILL.md 正文）。 */
     private buildPrompt(input: AuthorInput, previous?: Round): string {
-        // 方法论用 acheng-shots 的多切镜规范，输出 JSON 仍走 drama-05-board 的 shots schema（写回依赖它）。
-        const skill = input.step === "storyboard" ? "acheng-shots（多切镜分镜模块）/ drama-05-board（JSON 输出格式）" : "drama-01-outline（创作大纲）";
+        // 方法论使用 director-assistant 的分镜/连续性规则，输出 JSON 仍走 drama-05-board 的 shots schema（写回依赖它）。
+        const skill = input.step === "storyboard" ? "director-assistant（分镜、运镜与连续性方法）/ drama-05-board（JSON 输出格式）" : "drama-01-outline（创作大纲）";
         const base = input.step === "storyboard"
-            ? `为分集写出正式分镜表。原生加载并使用 ${skill}，按 acheng-shots 的多切镜方法穷尽思考，只按 drama-05-board 的 JSON 结构输出。
+            ? `为分集写出正式分镜表。原生加载并使用 ${skill}，按 director-assistant 的多切镜、机位与连续性方法穷尽思考，只按 drama-05-board 的 JSON 结构输出。
 【切镜密度·硬要求】多切镜，不要少切镜：换景、换机位、换视点、景别意图变化、正反打才是硬切镜，各登记独立一镜；一集按剧情密度拆出足够镜头（通常二十镜以上），禁止全靠几个十秒长镜堆完。
 【避免过度切碎】同一场景、同一机位下前后连贯的一串小动作（如「挑布→披上肩→指尖摩挲」「商客叹气→放碗」）合成一镜，按时间顺序写进同一个 action，不要每个小动作都切成独立的 4 秒镜；只有观看对象或机位真正变化才另起一镜。相邻镜头的视点/距离/景别/运动/停顿必须有叙事原因的变化，禁止同一种中景推进复制全段；默认中近景/近景/特写，用全景/大远景必须交代空间的具体理由。
 【时长分配·硬要求】每镜 durationSec 按剧情分量分配，不要全切 4 秒：过场/简单动作 3–5 秒，含对白或情绪的镜 5–9 秒，关键场面可到 10–15 秒；一集镜头时长相加要贴近该场大约秒数，不要明显更长或更短。

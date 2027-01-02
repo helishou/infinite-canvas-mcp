@@ -1,4 +1,4 @@
-// From repo root with the pinned Acheng runtime:
+// From repo root:
 // CHROMIUM_PATH=/path/to/chromium node --import ./backend/node_modules/tsx/dist/loader.mjs web/tests/continuity-sqlite-check.mjs
 import assert from "node:assert/strict";
 import { once } from "node:events";
@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
 import { createServer } from "vite";
-import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { directorModules } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase } from "../../backend/src/db.ts";
 import { EpisodeProductionService } from "../../backend/src/drama/production.ts";
@@ -15,7 +14,6 @@ import { directorHash } from "../../backend/src/drama/director.ts";
 import { startServer } from "../../backend/src/server.ts";
 import { registerDramaProductionRoutes } from "../../backend/src/server/drama-production-routes.ts";
 
-const { commit, patchVersion, runtimeId, version } = resolveAchengEngine();
 const directory = mkdtempSync(join(tmpdir(), "studio-continuity-"));
 const file = join(directory, "production.sqlite");
 const db = new BackendDatabase(file);
@@ -50,7 +48,7 @@ try {
     db.createCanvasProject({ id: "canvas", title: "庭院", nodes: [], connections: [] });
     db.upsertDramaEpisode(episode);
     const director = {
-        schemaVersion: 1, engine: { commit, patchVersion, runtimeId, version }, source, sourceHash: directorHash(source),
+        schemaVersion: 1, source, sourceHash: directorHash(source),
         modules: Object.fromEntries(directorModules.map(module => [module, { status: "planned", evidence: [], unresolved: [] }])),
         artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {},
     };

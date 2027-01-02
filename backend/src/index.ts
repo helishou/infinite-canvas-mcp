@@ -450,7 +450,7 @@ async function startBackendHttpServer() {
     const msg = error instanceof Error ? error.message : String(error);
     return /超时|timeout|internal error|not[_ ]?found|未连接|launch_credentials|acp_mcp_policy|会话失效|RETRY_EXHAUSTED|fetch failed|socket hang up/i.test(msg);
   };
-  // 收尾硬约束：放在 prompt 末尾，压过 acheng-director 等技能里"逐字节校验/排版微调/分块打印"的指令。
+  // 收尾硬约束：放在 prompt 末尾，压过导演技能里"逐字节校验/排版微调/分块打印"的指令。
   // 实测：正文写完后模型反复做字节级复核、字数补足、格式微调，把会话拖到看门狗超时断连，
   // 每个任务白烧 10 万+ token，且完成信号迟迟不回填、作业卡住。所有落盘由后端完成，模型只负责产出正文。
   const OUTPUT_FINISH_RULE = [

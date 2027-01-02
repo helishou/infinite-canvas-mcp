@@ -13,10 +13,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      # Main-repo checks consume the pinned public compiler, not the private,
-      # separately deployed ComfyUI engine. Keep private credentials out of PR jobs.
-      - name: Fetch pinned Acheng test source
-        run: git submodule update --init --depth=1 -- .agents/runtime/acheng-director
       - uses: pnpm/action-setup@v4
         with:
           run_install: false
@@ -33,8 +29,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: pnpm --filter @basketikun/canvas-agent run build
-      - name: Build pinned Acheng test runtime
-        run: pnpm run acheng:vendor
       - run: pnpm --filter @basketikun/media-engine run build
       - name: Test Media Engine
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/media-engine run test

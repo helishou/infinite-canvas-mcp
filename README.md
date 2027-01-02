@@ -164,14 +164,14 @@ docker compose exec backend node -e 'const fs=require("node:fs"); console.log(JS
 - **API 模型**：在设置中添加渠道地址、Key 与模型。渠道 Key 保存在 Backend SQLite，实际调用位置取决于执行器；自定义浏览器脚本需要网页保持打开。
 - **ComfyUI / comfyui2api**：把 ComfyUI、模型与工作流交给独立执行引擎，在画布添加引擎渠道。实际模型由引擎的 /v1/models 发布；宿主服务可用 host.docker.internal，地址必须能从 Backend 容器访问。
 - **MiniMax H3**：模型、LoRA、VAE、TRT/DLSS 与自定义节点以自己的 ComfyUI 能力为准；本地潜变量续跑需要 Backend 能访问同一安装目录。视频工具与 Motion Context 需要 FFmpeg/FFprobe，Backend 镜像已包含它们。
-- **Acheng Director**：七模块覆盖剧情、资产、表演/动作、视效、镜头、模型提示词与连续性。源代码由 Git 子模块提供，首次使用按[快速开始](docs/content/docs/overview/quick-start.zh-CN.mdx#可选-python-环境)校验并激活运行包，再用 `corepack pnpm run acheng:status` 检查。运行版本默认保存在 `.canvas-runtime`，可通过 `INFINITE_CANVAS_ACHENG_HOME` 指定持久目录；运行包与 Codex 登录目录分开管理。
+- **导演助手**：剧本拆集、分镜、表演/动作、视效、镜头、模型提示词与连续性方法统一由仓库内 [`.agents/skills/director-assistant`](.agents/skills/director-assistant/SKILL.md) 提供；制作台的原生 Source Validator 与连续性校验随 `@basketikun/canvas-agent` 构建，不再需要初始化 Acheng Director 子模块或 `acheng:*` 运行时命令。
 - **插件**：Markdown、SVG、HTML、3D 全景等通过节点插件扩展，开发方式见[插件 SDK](plugins/canvas/README.md)。
 
 ## 数据与部署边界
 
 Backend 的 SQLite 与媒体目录是业务数据的权威，WebDAV 是可选同步副本。原生部署默认使用 `~/.infinite-canvas`，也可显式指定数据/媒体目录。浏览器保存的未确认编辑与冲突草稿也是用户数据。
 
-升级前先等待生成任务、Agent 回合和编译结束，正常停止 Backend，并备份实际数据目录、独立媒体目录及 Acheng 运行目录。不要只复制正在写入的 `runtime.sqlite`；SQLite WAL 也可能包含已提交编辑。浏览器未确认编辑与冲突草稿需要保留。
+升级前先等待生成任务、Agent 回合和编译结束，正常停止 Backend，并备份实际数据目录与独立媒体目录。不要只复制正在写入的 `runtime.sqlite`；SQLite WAL 也可能包含已提交编辑。浏览器未确认编辑与冲突草稿需要保留。
 
 当前存储版本为 **schema 54**，支持从 **52 或 53** 直接升级；更早的库或备份先由上一版 Backend 升到 52。支持的迁移会先生成并校验一致性快照；无法识别或比代码更新的版本拒绝打开。迁移快照不包含媒体，不能代替完整备份；已有新编辑后不能直接恢复旧备份覆盖。切换数据目录不会自动搬迁资料。详细布局与容量维护见[存储说明](docs/canvas-storage-capacity.md)。
 

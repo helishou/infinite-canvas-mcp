@@ -32,6 +32,7 @@ import { scenePaletteBlocksForReferences } from "../canvas/scene-generation-cont
 import { randomUUID, createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
     buildChapterDemandPrompt,
     parseChapterDemand, restoreMissingChapterDemandText, normalizeChapterDemandTrailingCommas,
@@ -1373,43 +1374,37 @@ export class DramaPipeline {
      * structured 用 silent 会话时 Hermes 不会自动加载技能，必须在这里把技能正文拼进提示词。
      */
     /**
-     * 分镜槽默认使用项目自带的 Acheng Director 方法文件，而不是技能市场的 drama-05-board。
-     * 关键：不用 modules/shots/SKILL.md——它只是路由入口（讲回包协议与字段白名单），
-     * 真正的方法在它引用的 references 里。若只注入入口，模型拿到的是空壳，分镜会退化为少切镜。
-     * 这里按影策验证过的方式，直接注入含具体方法的深层文件全文：多切镜偏好、分镜编译器、剪辑法。
+     * 分镜槽默认注入仓库内置 director-assistant 的分镜方法文件，而不是技能市场的 drama-05-board。
+     * 旧 .agents/runtime/acheng-director 深层方法包已移除；director-assistant 的 references
+     * 承载等价的摄影语法、节奏运镜、机位控制、连续性台账与场次 playbook。
+     * 只注入实际存在且非空的文件；技能是增强而不是生成前置条件，任何缺失都安静回退到市场技能。
      * 只有显式在设置里选了别的技能（ref.name）才尊重用户选择。
      */
-    private achengShotsSkill(): { skillName: string; skillContent: string } | undefined {
+    private directorAssistantShotsSkill(): { skillName: string; skillContent: string } | undefined {
         const methodFiles = [
-            "121-user-shot-preferences.md",       // 多切镜、景别密度、焦外风格（防镜头变少的核心）
-            "20-storyboard-compiler.md",          // 每镜必答的摄影问题、事件切分
-            "22-movie-storyboard-shot-cutting.md",// 影视分镜剪辑与镜头排布实例
+            "film-grammar.md",       // 每镜必答的摄影问题、事件切分与镜头语法
+            "rhythm-camera.md",      // 多切镜偏好、景别密度与节奏运镜
+            "camera-controls.md",    // 镜数/角度档位与机位控制
+            "continuity-ledger.md",  // 跨镜连续性与切点交接
+            "scene-playbooks.md",    // 影视分镜场次调度实例
         ];
-        const homes = [
-            path.resolve(process.cwd(), "..", ".agents", "runtime", "acheng-director"),
-            path.resolve(process.cwd(), ".agents", "runtime", "acheng-director"),
-        ];
-        for (const home of homes) {
-            const parts: string[] = [];
-            let ok = true;
-            for (const file of methodFiles) {
-                try {
-                    const content = fs.readFileSync(path.join(home, "references", file), "utf8").trim();
-                    if (!content) { ok = false; break; }
-                    parts.push(`<skill name="acheng-director/${file}">\n${content}\n</skill>`);
-                } catch { ok = false; break; }
-            }
-            if (ok && parts.length) {
-                return { skillName: "Acheng Director · shots 方法", skillContent: parts.join("\n\n") };
-            }
+        // src/drama 与 dist/drama 到仓库根的相对深度相同（均上溯三级）。
+        const skillRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../.agents/skills/director-assistant");
+        const parts: string[] = [];
+        for (const file of methodFiles) {
+            try {
+                const content = fs.readFileSync(path.join(skillRoot, "references", file), "utf8").trim();
+                if (content) parts.push(`<skill name="director-assistant/references/${file}">\n${content}\n</skill>`);
+            } catch { /* 单个引用缺失时跳过，其余方法文件仍可注入。 */ }
         }
-        return undefined;
+        if (!parts.length) return undefined;
+        return { skillName: "导演助理 · 分镜方法（director-assistant）", skillContent: parts.join("\n\n") };
     }
 
     private async resolveSlotSkill(ref: DramaPipelineTextSkill | null | undefined, slot: "plan" | "extract" | "storyboard" | "prompt", dramaId: string): Promise<{ skillName?: string; skillPath?: string; skillContent?: string }> {
         if (slot === "storyboard" && !ref?.name) {
-            const acheng = this.achengShotsSkill();
-            if (acheng) return acheng;
+            const directorAssistant = this.directorAssistantShotsSkill();
+            if (directorAssistant) return directorAssistant;
         }
         const fallback: Record<typeof slot, string> = { plan: "drama-01-outline", extract: "drama-02-character", storyboard: "drama-05-board", prompt: "drama-06-h3-prompt" };
         const picked = ref?.name ? ref : { name: fallback[slot] };
@@ -4517,9 +4512,8 @@ export class DramaPipeline {
         // Explicit custom skills still contribute creative methodology.
         const promptSkill = promptOpts.textSkills?.prompt?.name
             ? await this.resolveSlotSkill(promptOpts.textSkills.prompt, "prompt", dramaId) : {};
-        const methodResult = await this.request("GET", "/api/skill-market/director-prompt-methods").then(result => result?.data).catch(() => undefined);
-        const directorMethods = methodResult?.modules as SegmentWriterInput["directorMethods"];
-        if (!methodResult || methodResult.missing?.length) this.store.log(dramaId, "部分导演专业指南暂不可用，本次采用内置多镜导演方法；未声称已加载缺失技能", "warn");
+        // 旧 /api/skill-market/director-prompt-methods（读取已删除的 acheng-director 包）已下线；
+        // 导演方法统一由分镜槽 director-assistant 技能正文与 segment-writer 内置规则承载。
         // 提示词类、连续性类、视频生成类长期规则进提示词撰写；分镜/资产规则不进这里。
         const writerRules = await learnedRulesCompact(["prompt", "continuity", "video"], 1800);
         const writerRuleNote = writerRules ? `【用户长期规则·提示词与视频生成】${writerRules}。` : "";
@@ -4696,7 +4690,6 @@ export class DramaPipeline {
                 title: String(segment.title || `第${index + 1}段`),
                 totalSec: writerShots[writerShots.length - 1].endSec,
                 shots: writerShots,
-                directorMethods,
                 maxChars: this.resolveVideoPromptMaxChars?.(String(effectiveWriterVideoParams(segmentId).selectedVideoModel || promptOpts.videoModel || "")),
                 ...(index > 0 && !independent ? { previousEnding: String(segments[index - 1]?.ending || "") } : {}),
                 style: styleParts.join("，"),
@@ -7129,7 +7122,7 @@ export class DramaPipeline {
     }
 
     /** 段级队列行缓存：轮询很频繁，5 秒内复用同一份派生结果，避免每次拉 5 集制作稿。 */
-    private segmentQueueCache = new Map<string, { at: number; rows: Array<Record<string, unknown>> }>();
+    private segmentQueueCache = new Map<string, { at: number; signature: string; rows: Array<Record<string, unknown>> }>();
     private segmentQueueInflight = new Map<string, Promise<Array<Record<string, unknown>>>>();
 
     /** 只读缓存快照（不触发派生）：状态接口先返回主体+缓存行，派生在后台填充。 */
@@ -7150,7 +7143,11 @@ export class DramaPipeline {
         if (cached && Date.now() - cached.at < 5_000) return cached.rows;
         const inflight = this.segmentQueueInflight.get(dramaId);
         if (inflight) return inflight;
-        const run = this.computeSegmentQueue(dramaId).finally(() => this.segmentQueueInflight.delete(dramaId));
+        // 状态轮询每 15s 会再次触发这里：数据库状态没变时复用缓存行，不再重读各集
+        // 制作稿、画布与生成日志。5s TTL 只用于并发读者去重，不是新鲜度承诺。
+        const signature = this.store.segmentQueueFingerprint(dramaId);
+        if (cached && cached.signature === signature) return cached.rows;
+        const run = this.computeSegmentQueue(dramaId, signature).finally(() => this.segmentQueueInflight.delete(dramaId));
         this.segmentQueueInflight.set(dramaId, run);
         return run;
     }
@@ -7172,7 +7169,7 @@ export class DramaPipeline {
             needsReview(mode, episodeNumber, approvals, episodeId, sampleMode, sampleApproved);
     }
 
-    private async computeSegmentQueue(dramaId: string): Promise<Array<Record<string, unknown>>> {
+    private async computeSegmentQueue(dramaId: string, signature?: string): Promise<Array<Record<string, unknown>>> {
         // 影策 listDramaJobs(projectId, 120) 同量级，但它是「每段一条 job」，本地一集就有 ~20 段 × 2 行，
         // 按 120 截会把前面几集整段丢掉（实测 160 就把第 1 集前 11 段截没了）。给到 400 只做兜底保护。
         const MAX_ROWS = 400;
@@ -7449,7 +7446,7 @@ export class DramaPipeline {
             this.store.log(dramaId, `段级队列派生失败（不影响主队列）：${errText(error)}`, "warn");
         }
         const trimmed = rows.length > MAX_ROWS ? rows.slice(-MAX_ROWS) : rows;
-        this.segmentQueueCache.set(dramaId, { at: Date.now(), rows: trimmed });
+        this.segmentQueueCache.set(dramaId, { at: Date.now(), signature: signature ?? this.store.segmentQueueFingerprint(dramaId), rows: trimmed });
         return trimmed;
     }
 

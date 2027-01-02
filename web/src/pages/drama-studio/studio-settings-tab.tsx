@@ -1085,7 +1085,7 @@ export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSav
                                         ) : null}
                                     </Section>}
 
-                    <Section marker="text-steps" icon={<Wand2 className="size-4" />} title="文字步骤" shortDesc="每步可单独设置思考意图、文本模型和写作技能；对之后执行的步骤生效。" desc="每步可选文本模型 + 思考等级 + 技能。文字模型优先列出本地 Hermes 引擎，其余模型保留作回退。技能留空则默认用 Acheng 导演对应模块（分集规划→story、资产提取→assets、分镜拆分→shots、视频提示词→model，后两步叠加 continuity 连续性约束）；选中技能后其方法要点会注入改编请求。">
+                    <Section marker="text-steps" icon={<Wand2 className="size-4" />} title="文字步骤" shortDesc="每步可单独设置思考意图、文本模型和写作技能；对之后执行的步骤生效。" desc="每步可选文本模型 + 思考等级 + 技能。文字模型优先列出本地 Hermes 引擎，其余模型保留作回退。技能留空则使用各环节内置导演方法（分集规划→story、资产提取→assets、分镜拆分→shots、视频提示词→model，后两步叠加 continuity 连续性约束）；选中技能后其方法要点会注入改编请求。">
                                         {([
                                             { key: "plan", label: "分集规划", hint: "小说自动分集时把章节组织为连续剧集", modelKey: "planModel" as const, thinkKey: "plan" as const, skillKey: "plan" as const },
                                             { key: "extract", label: "资产提取", hint: "从原文提取角色、道具、场景与全剧画面规则", modelKey: "assetExtractModel" as const, thinkKey: "extract" as const, skillKey: "extract" as const },
@@ -1108,7 +1108,7 @@ export function StudioSettingsTab({ dramaId, editWork, settings, onChange, onSav
                                                 </Field>
                                                 { row.skillKey ? (
                                                     <div className="mt-2 flex items-start gap-2">
-                                                        <span className="w-11 shrink-0 pt-0.5 text-[11px] font-semibold text-foreground/55 @xl:w-28" title={`留空默认：acheng/${ { plan: "story", extract: "assets", storyboard: "shots", prompt: "model" }[row.skillKey] }`}>技能</span>
+                                                        <span className="w-11 shrink-0 pt-0.5 text-[11px] font-semibold text-foreground/55 @xl:w-28" title={`留空使用内置技能槽：${ { plan: "story", extract: "assets", storyboard: "shots", prompt: "model" }[row.skillKey] }`}>技能</span>
                                                         <SkillPickerField step={row.skillKey}
                                                             value={settings.textSkills[row.skillKey]}
                                                             onChange={(ref) => patch("textSkills", { ...settings.textSkills, [row.skillKey]: ref })} />

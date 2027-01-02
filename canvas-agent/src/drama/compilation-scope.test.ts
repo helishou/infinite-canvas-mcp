@@ -4,7 +4,6 @@ import test from "node:test";
 import { compilationArtifactFreshness, compilationHash, compilationScopeInput, currentCompilationArtifact, preserveCompilationProvenance, scopedCompilerInput } from "./compilation-scope.js";
 import type { DirectorProduction } from "./production-contract.js";
 import { directorProductionSchema } from "./production-contract.js";
-import { auditAchengContinuity, resolveAchengEngine } from "../skills/acheng.js";
 
 export function scopedDirector(): DirectorProduction {
     const source = { brief: "confirmed", script_scenes: [{ id: "A", scene_id: "ROOM", beat_ids: ["a"] }, { id: "B", scene_id: "ROOM", beat_ids: ["b"] }], shots: [{ id: "SA", source_scene_id: "A", scene_id: "ROOM", visual: "A", required_assets: ["ROLE"] }, { id: "SB", source_scene_id: "B", scene_id: "ROOM", visual: "B", required_assets: ["ROLE"] }], segments: [{ id: "GA", shot_ids: ["SA"] }, { id: "GB", shot_ids: ["SB"] }], asset_plan: [{ id: "ROLE", canvas_scope: "shared" }, { id: "KA", canvas_scope: "episode", shot_ids: ["SA"], depends_on: ["ROLE"] }, { id: "KB", canvas_scope: "episode", shot_ids: ["SB"], depends_on: ["ROLE"] }], asset_cards: [{ id: "KA", references: [{ asset_id: "ROLE" }] }, { id: "KB", references: [{ asset_id: "ROLE" }] }] };
@@ -249,8 +248,7 @@ test("scoped replay retains genuine foreign asset identities without expanding o
 });
 
 test("one Clip keeps shared-block coverage, event references and replay context without compiling sibling Clips", async () => {
-    const d = scopedDirector(), runtime = resolveAchengEngine();
-    d.engine = { commit: runtime.commit, patchVersion: runtime.patchVersion, runtimeId: runtime.runtimeId, version: runtime.version };
+    const d = scopedDirector();
     const block = { id: "BLOCK", kind: "action", text: "The door opens and then closes." };
     d.source.script_scenes = [{ id: "A", scene_id: "ROOM", blocks: [block] }];
     d.source.character_registry = [{ id: "CHAR", name: "Alex" }];
@@ -265,10 +263,8 @@ test("one Clip keeps shared-block coverage, event references and replay context 
     assert.ok(!projected.targetIds.includes("GA"));
     assert.ok(!projected.targetIds.includes("KA"));
     assert.deepEqual((projected.director.source.ledger as any).events.map((event: any) => event.id), ["E0", "E1"]);
-    const normalized = scopedCompilerInput(projected.director, { targetIds: ["GB"] });
-    const checked = await auditAchengContinuity(normalized, ["GB"]);
-    assert.equal(checked.status, "passed", JSON.stringify(checked.diagnostics));
-    assert.equal(checked.trajectories.SB.start.F, "open");
+    // 旧外部 continuity_v2 运行时已移除；这里只验证作用域投影不改动原稿，
+    // 连续性报告的原生路径由 backend native-first-split 集成测试覆盖。
     assert.deepEqual(d, before);
     assert.throws(() => compilationScopeInput(d, { targetIds: ["MISSING"] }), /UNKNOWN_TARGET/);
 });

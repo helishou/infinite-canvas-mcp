@@ -185,9 +185,9 @@ const chapterCommitLabel = (format: string): string => format === "storyboard" ?
 /** 取素材类型对应的真值；未知类型一律回落小说原文，不伪造。 */
 export const formatTruthOf = (format: string) => SOURCE_FORMAT_LABEL[format] || SOURCE_FORMAT_LABEL.novel;
 /**
- * 运镜词表：高频常用子集，取自 acheng-director 的 132 条运镜目录（data/camera-moves.json 的 name_zh），
+ * 本地运镜词表：高频常用子集，
  * 只做下拉建议，不强改 shot.camera 里已有的自由文本（自由值会作为额外 option 保留）。
- * 选词原则：基础运动 + 高频叙事语法 + 常用视角，避免把 132 条全塞进下拉导致难以选择。
+ * 选词原则：基础运动 + 高频叙事语法 + 常用视角，避免词表过长导致难以选择。
  */
 const CAMERAS = [
     // 基础运动（camera-moves basic）
@@ -6974,7 +6974,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             readiness.outdated > 0 && t("studioLayout.finalOutdatedCount", { count: readiness.outdated }),
                             readiness.missing > 0 && t("studioLayout.finalMissingCount", { count: readiness.missing }),
                         ].filter(Boolean).join(" · ")}</div>}
-                        
+
                         {(inheritedCount > 0 || provenanceIssues.length > 0) && <div className="mt-1 text-muted-foreground" data-studio-final-provenance>
                             {inheritedCount > 0 && <div>{t("studioLayout.finalInheritedCount",{count:inheritedCount})}</div>}
                             {provenanceIssues.length > 0 && <div role="status" className="text-amber-600 dark:text-amber-300">

@@ -32,10 +32,6 @@
     "shared-identity:prepare": "node scripts/pnpm.mjs --filter @helishou/infinite-canvas-backend exec tsx src/maintenance/shared-identity-rehearsal.ts prepare",
     "shared-identity:apply": "node scripts/pnpm.mjs --filter @helishou/infinite-canvas-backend exec tsx src/maintenance/shared-identity-rehearsal.ts apply",
     "shared-identity:rollback": "node scripts/pnpm.mjs --filter @helishou/infinite-canvas-backend exec tsx src/maintenance/shared-identity-rehearsal.ts rollback",
-    "acheng:status": "node scripts/acheng-engine.mjs status",
-    "acheng:update": "node scripts/acheng-engine.mjs update",
-    "acheng:rollback": "node scripts/acheng-engine.mjs rollback",
-    "acheng:vendor": "node scripts/acheng-engine.mjs vendor",
     "rh": "node tools/rh-flow/rh-flow.mjs",
     "dev:engine": "node scripts/dev-engine.mjs",
     "build:engine": "node scripts/dev-engine.mjs --build"

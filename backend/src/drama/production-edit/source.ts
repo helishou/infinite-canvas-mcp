@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 
 import { directorModules, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
-import { bundledSourceValidatorIdentity } from "@basketikun/canvas-agent/skills/acheng";
+import { bundledSourceValidatorIdentity } from "@basketikun/canvas-agent/skills/production-runtime";
 
 import { directorHash, projectDirector } from "../director.js";
 import { importDemandScriptBlocks } from "../script-demand-import.js";

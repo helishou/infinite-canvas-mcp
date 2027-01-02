@@ -22,8 +22,6 @@ import { registerMcpObservabilityRoutes } from "./server/mcp-observability-route
 import { registerMcpExportRoutes, type McpSnapshotExports } from "./server/mcp-export-routes.js";
 import { safeOperationPath, watchHttpOperation } from "./engine-contract/slow-operation.js";
 import { withSlowDiagnostics } from "./engine-contract/slow-operation-diagnostics.js";
-import { registerCameraLibraryRoutes } from "./server/camera-library.js";
-import { registerAchengSkillsRoutes } from "./server/acheng-skills-routes.js";
 import { registerSkillMarketRoutes } from "./server/skill-market-routes.js";
 import { registerStyleProfileRoutes } from "./server/style-profile-routes.js";
 import { registerDraftSessionHttpRoutes } from "./server/draft-session-http-routes.js";
@@ -190,7 +188,6 @@ export function startServer(
       (req.method === "GET" || req.method === "HEAD") &&
       (url === "/media" ||
         url.startsWith("/media/") ||
-        url.startsWith("/camera-library/media/") ||
         url.startsWith("/runtime/media-file"))
     )
       return next();
@@ -275,8 +272,6 @@ export function startServer(
   const stopFolderProduction=folderProduction?.startWorker();
   registerFolderProjectRoutes(app, config, folderExecution, new FolderMigrationService(db),undefined,folderProduction,stores,deps.folderConcat);
   registerLocalModelProxyRoutes(app);
-  registerCameraLibraryRoutes(app);
-  registerAchengSkillsRoutes(app);
   registerSkillMarketRoutes(app);
   registerStyleProfileRoutes(app);
   registerDraftSessionHttpRoutes(app);

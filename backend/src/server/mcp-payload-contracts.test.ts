@@ -78,11 +78,9 @@ test("HTTP MCP defaults stay compact while historic source and model catalog rem
     assert.equal(staleRead.production.unchanged, undefined);
     assert.ok(staleRead.production.chunk.text.length > 0);
     const contractTool = tools.tools.find(tool => tool.name === "production_get_contract")!;
-    assert.match((contractTool.inputSchema.properties as any).runtimeId.description, /Deprecated/);
+    assert.match((contractTool.inputSchema.properties as any).runtimeId.description, /Deprecated|忽略|ignored/i);
     const contract = await call("production_get_contract", { runtimeId: "historical-runtime-no-longer-installed" });
-    assert.match(contract.contract.notice, /deprecated/);
-    const { resolveAchengEngine } = await import("@basketikun/canvas-agent/skills/acheng");
-    assert.equal(contract.contract.engine.runtimeId, resolveAchengEngine().runtimeId);
+    assert.equal(contract.contract.engine, null, "historical runtimeId no longer selects or resolves an external engine");
     assert.equal((tools.tools.find(tool => tool.name === "production_get_version")!.inputSchema.properties as any).view, undefined);
     const summary = await call("production_get_version", { kind: "episode", id: "ep", version: 1 });
     assert.ok(JSON.stringify(summary).length < 3000); assert.equal(summary.version.snapshot.draft.counts.scenes, 1);
@@ -104,12 +102,6 @@ test("HTTP MCP defaults stay compact while historic source and model catalog rem
 
 test("HTTP MCP discloses native episode operations without an installed director bundle", async t => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-contract-mcp-"));
-    const previous = process.env.INFINITE_CANVAS_ACHENG_HOME;
-    process.env.INFINITE_CANVAS_ACHENG_HOME = root;
-    t.after(() => {
-        if (previous === undefined) delete process.env.INFINITE_CANVAS_ACHENG_HOME;
-        else process.env.INFINITE_CANVAS_ACHENG_HOME = previous;
-    });
     const db = new BackendDatabase(path.join(root, "fixture.sqlite"));
     const api = express(); api.use(express.json());
     api.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));

@@ -7,7 +7,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { directorProductionSchema, readEpisodeStoryBeats } from "@basketikun/canvas-agent/drama/production-contract";
-import { bundledSourceValidatorIdentity } from "@basketikun/canvas-agent/skills/acheng";
+import { bundledSourceValidatorIdentity } from "@basketikun/canvas-agent/skills/production-runtime";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionRunner } from "../drama/production-runner.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
@@ -23,9 +23,8 @@ import { registerDramaProductionRoutes } from "./drama-production-routes.js";
 
 test("新建分集经实际 HTTP/MCP 初始化、拆镜、发布、H3 投影与连续性检查均不依赖外部导演包", async t => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "native-first-split-"));
-    const token = process.env.INFINITE_CANVAS_BACKEND_TOKEN, home = process.env.INFINITE_CANVAS_ACHENG_HOME;
+    const token = process.env.INFINITE_CANVAS_BACKEND_TOKEN;
     process.env.INFINITE_CANVAS_BACKEND_TOKEN = "fixture";
-    process.env.INFINITE_CANVAS_ACHENG_HOME = path.join(dir, "missing-legacy");
     const file = path.join(dir, "runtime.sqlite");
     const db = new BackendDatabase(file);
     db.upsertCanvasFolder({id:"drama",name:"楼梯",isDrama:true,createdAt:new Date().toISOString()});
@@ -73,7 +72,6 @@ test("新建分集经实际 HTTP/MCP 初始化、拆镜、发布、H3 投影与�
         await pipeline.stop(); pipelineStore.close(); db.close();
         await fs.rm(dir,{recursive:true,force:true});
         if(token === undefined) delete process.env.INFINITE_CANVAS_BACKEND_TOKEN; else process.env.INFINITE_CANVAS_BACKEND_TOKEN=token;
-        if(home === undefined) delete process.env.INFINITE_CANVAS_ACHENG_HOME; else process.env.INFINITE_CANVAS_ACHENG_HOME=home;
     });
     await client.connect(new StreamableHTTPClientTransport(new URL(config.url+"/mcp")));
     const req=async(method:string,route:string,body?:unknown)=>{
@@ -142,12 +140,9 @@ test("新建分集经实际 HTTP/MCP 初始化、拆镜、发布、H3 投影与�
 
 test("离线旧版本恢复保留实际编译器与已存 H3 回执，不能迁成无编译器的假稿", async t => {
     const dir=await fs.mkdtemp(path.join(os.tmpdir(),"legacy-source-restore-"));
-    const priorHome=process.env.INFINITE_CANVAS_ACHENG_HOME;
-    process.env.INFINITE_CANVAS_ACHENG_HOME=path.join(dir,"absent-runtime");
     const db=new BackendDatabase(path.join(dir,"db.sqlite"));
     t.after(async()=>{
         db.close(); await fs.rm(dir,{recursive:true,force:true});
-        if(priorHome === undefined) delete process.env.INFINITE_CANVAS_ACHENG_HOME; else process.env.INFINITE_CANVAS_ACHENG_HOME=priorHome;
     });
     db.upsertCanvasFolder({id:"d",name:"历史集",isDrama:true,createdAt:new Date().toISOString()});
     db.upsertDramaEpisode({id:"old",dramaId:"d",episodeNumber:1,title:"历史集",synopsis:""});
@@ -173,9 +168,8 @@ test("离线旧版本恢复保留实际编译器与已存 H3 回执，不能迁�
 
 test("原生无编译器稿可提交已具备真实画布正文的生成批次，冻结原 H3 输入而非伪造编译回执", async t=>{
     const dir=await fs.mkdtemp(path.join(os.tmpdir(),"native-h3-"));
-    const priorHome=process.env.INFINITE_CANVAS_ACHENG_HOME; process.env.INFINITE_CANVAS_ACHENG_HOME=path.join(dir,"absent-runtime");
     const db=new BackendDatabase(path.join(dir,"db.sqlite"));
-    t.after(async()=>{db.close();await fs.rm(dir,{recursive:true,force:true});if(priorHome===undefined)delete process.env.INFINITE_CANVAS_ACHENG_HOME;else process.env.INFINITE_CANVAS_ACHENG_HOME=priorHome;});
+    t.after(async()=>{db.close();await fs.rm(dir,{recursive:true,force:true});});
     db.upsertCanvasFolder({id:"d",name:"画布生成",isDrama:true,createdAt:new Date().toISOString()});
     db.upsertDramaEpisode({id:"ep",dramaId:"d",episodeNumber:1,title:"空屋",synopsis:"场景：空屋\n风吹动门。"});
     db.setSetting("plugin:minimax-h3:defaults:v1",{modelName:"mock-h3",selectedVideoModel:"mock-h3"});

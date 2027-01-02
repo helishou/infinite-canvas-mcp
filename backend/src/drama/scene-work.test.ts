@@ -11,7 +11,6 @@ import { mergeSceneSource, SceneWorkCoordinator } from "./scene-work.js";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "./production.js";
 import { promptHash } from "./director.js";
-import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { EpisodeProductionRunner } from "./production-runner.js";
 import { createStores } from "../stores/index.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
@@ -508,7 +507,6 @@ test("authorizing an unfinished work does not restart its running worker or unpa
 
 test("scene coordinator progresses independent source, direct H3 authoring and frozen canvas closeout without legacy review gates", async t => {
     const { service, db, root, director } = compilableFixture(t), stores = createStores(db);
-    director.engine = resolveAchengEngine();
     service.edit("ep", { operationId: "runtime", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director }, { type: "set_settings", patch: { storyboardImageMode: "skip", h3Model: "fake-h3", videoAspectRatio: "16:9", videoAspectRatioConfirmed: true, reviewPolicy: { mode: "mixed", shared: "manual", scene: "automatic" } } }] });
     let generated = 0;
     const generation = { start: async (command: any) => {
@@ -600,7 +598,6 @@ test("legacy compile cursor preserves archive receipts, manual Clip text and an 
 
 async function simulatePropScene(t: test.TestContext, editDuringGeneration = false) {
     const { service, db, root, director } = compilableFixture(t, "Ref2VA"), stores = createStores(db);
-    director.engine = resolveAchengEngine();
     const shots = director.source.shots as any[];
     shots[0].subject_usages = [{ subjectId:"LAMP", presentation:"visible", referencePurpose:["prop"], continuityFactIds:[], pictureBindingMode:"default" }];
     director.source.subject_registry = [{ id:"LAMP", kind:"prop", entityRef:{ ownerKind:"episode",ownerId:"ep",kind:"asset",id:"LAMP" }, pictureBindings:[] }];

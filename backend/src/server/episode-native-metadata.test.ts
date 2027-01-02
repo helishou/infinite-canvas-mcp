@@ -9,12 +9,8 @@ import { EpisodeProductionService } from "../drama/production.js";
 
 test("a real saved episode can preflight and persist isolated administrative edits offline without touching sources, receipts or canvas", async t => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "episode-admin-offline-"));
-    const previous = process.env.INFINITE_CANVAS_ACHENG_HOME;
-    process.env.INFINITE_CANVAS_ACHENG_HOME = path.join(dir, "absent-runtime");
     const db = new BackendDatabase(path.join(dir, "production.sqlite"));
     t.after(async () => {
-        if (previous === undefined) delete process.env.INFINITE_CANVAS_ACHENG_HOME;
-        else process.env.INFINITE_CANVAS_ACHENG_HOME = previous;
         db.close(); await fs.rm(dir, { recursive: true, force: true });
     });
     db.upsertCanvasFolder({ id: "drama", name: "历史剧", isDrama: true, createdAt: new Date().toISOString() });
@@ -76,8 +72,8 @@ test("a real saved episode can preflight and persist isolated administrative edi
     // V2 source edits now use the bundled validator without the old active package.
     // To prove the narrow metadata exception still cannot leak to source/generator
     // edits, make the bundled Python executable unavailable for these requests.
-    const previousPython = process.env.ACHENG_PYTHON;
-    process.env.ACHENG_PYTHON = path.join(dir, "unavailable-validator-python");
+    const previousPython = process.env.CANVAS_PYTHON;
+    process.env.CANVAS_PYTHON = path.join(dir, "unavailable-validator-python");
     try { for (const ops of [
         [sourceOp], [...request.ops, sourceOp],
         [{ type: "set_settings", patch: { parallelScenes: true, backgroundMusicEnabled: true } }],
@@ -87,11 +83,11 @@ test("a real saved episode can preflight and persist isolated administrative edi
         const request = { operationId: "still-check-source", ops };
         const result = await preflight(request);
         assert.equal(result.valid, false, JSON.stringify(ops));
-        assert.match(JSON.stringify(result.diagnostics), /ACHENG_PYTHON/);
-        await assert.rejects(async () => service.edit("ep", request), /ACHENG_PYTHON/);
+        assert.match(JSON.stringify(result.diagnostics), /CANVAS_PYTHON/);
+        await assert.rejects(async () => service.edit("ep", request), /CANVAS_PYTHON/);
     } } finally {
-        if (previousPython === undefined) delete process.env.ACHENG_PYTHON;
-        else process.env.ACHENG_PYTHON = previousPython;
+        if (previousPython === undefined) delete process.env.CANVAS_PYTHON;
+        else process.env.CANVAS_PYTHON = previousPython;
     }
     assert.equal((await preflight({ ...request, expectedRevision: 999 })).valid, false);
     assert.equal((await preflight({ ...request, ops: [{ type: "set_settings", patch: { reviewPolicy: { mode: "none", shared: "manual", scene: "none" } } }] })).valid, false);
