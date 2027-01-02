@@ -39,7 +39,7 @@ test("392 selected clips: repeated polling hashes and compiles changed sources o
     const app=express();app.use(express.json());
     // No execution or engine invocation; this enables only the actual
     // read-only input-outdated route's registration in the test server.
-    registerFolderProjectRoutes(app,{token:"fixture-token"},{} as any);
+    registerFolderProjectRoutes(app,{token:"fixture-token"},{queue:()=>[]} as any);
     const server=app.listen(0,"127.0.0.1");await once(server,"listening");
     t.after(()=>{server.closeAllConnections();server.close();});
     const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
@@ -71,9 +71,13 @@ test("392 selected clips: repeated polling hashes and compiles changed sources o
         const afterArchive=await poll();assert.equal(afterArchive.diagnostics.compiledClips,0);assert.deepEqual(afterArchive.outdated,{});
         // Keep the flags in later fixture edits.
         Object.assign(scene.clips[0],{archived:true});Object.assign(scene.clips[1],{archived:true});
-        const lock=await fetch(url+"/"+opened.sessionId+"/segment-input-lock",{method:"POST",headers,
-            body:JSON.stringify({episodeId:"ep",segmentIds:["clip-1","clip-2"],inputLocked:true,expected:{"clip-1":false,"clip-2":false}})});
+        const flags=(route:string,body:unknown)=>fetch(url+"/"+opened.sessionId+"/"+route,{method:"POST",headers,body:JSON.stringify(body)});
+        const unarchive=await flags("segment-archive",{episodeId:"ep",segmentIds:["clip-1","clip-2"],archived:false,expected:{"clip-1":true,"clip-2":true}});
+        assert.equal(unarchive.status,200,await unarchive.text());
+        const lock=await flags("segment-input-lock",{episodeId:"ep",segmentIds:["clip-1","clip-2"],inputLocked:true,expected:{"clip-1":false,"clip-2":false}});
         assert.equal(lock.status,200,await lock.text());
+        const rearchive=await flags("segment-archive",{episodeId:"ep",segmentIds:["clip-1","clip-2"],archived:true,expected:{"clip-1":false,"clip-2":false}});
+        assert.equal(rearchive.status,200,await rearchive.text());
         const afterLock=await poll();assert.equal(afterLock.diagnostics.compiledClips,0);assert.deepEqual(afterLock.outdated,{});
         Object.assign(scene.clips[0],{inputLocked:true});Object.assign(scene.clips[1],{inputLocked:true});
         // Same file size, restore old mtime. ctimeNs must invalidate.

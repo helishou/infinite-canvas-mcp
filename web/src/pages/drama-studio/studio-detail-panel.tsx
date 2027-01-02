@@ -53,6 +53,8 @@ import { StudioCutpointReview, type CutpointSelection } from "./studio-cutpoint-
 import type { CutpointReview } from "./studio-cutpoint";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { batchContinuityLabel, batchContinuityMode, batchContinuityOps, type BatchContinuityMode } from "./studio-batch-continuity";
+import { folderClipResolution, folderContinuityDraft, folderSizeChange } from "./folder-segment-settings";
+import { saveFolderSegmentSizes } from "@/services/folder-project-api";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, fetchStudioSubmissionReceipt, fetchDirectorPromptAudit, type DirectorPromptReport, type StudioSubmissionImage, type StudioSubmissionPreview, type StudioSubmissionReceipt } from "@/services/backend-api";
 import { StudioSubmissionDetail } from "./studio-submission-detail";
@@ -3058,11 +3060,8 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
             if (op.type !== "set_director_boundary") return;
             if (speechProject.kind === "folder") {
                 const folder = speechProject.folder;
-                const file = folder.snapshot?.files.find(row => row.file === `episodes/${ep.id}/episode.json`);
-                if (!file || folder.loading || folder.error || folder.conflict) throw new Error("文件工程尚未就绪");
-                const manifest = JSON.parse(file.text);
-                manifest.boundaries = [...rows(manifest.boundaries).filter(row => row.from !== boundary.from), op.boundary];
-                await folder.saveFile({ file: file.file, baseline: file.text, baselineHash: file.sha256, text: JSON.stringify(manifest, null, 2) + "\n" });
+                if (!folder.snapshot || folder.loading || folder.error || folder.conflict) throw new Error("文件工程尚未就绪");
+                await folder.saveFile(folderContinuityDraft(folder.snapshot,ep.id,[op]));
             } else {
                 const saved = await editEpisodeProduction(ep.id, production.revision, [op]);
                 if (!saved.ok) throw new Error("设置未保存");
@@ -3337,6 +3336,23 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
             message.error(t("director.studio.clipModel.saveError", { error: (error as Error).message }));
         } finally { setBatchModelBusy(false); }
     };
+    const folderBatchSizeLabel = (() => {
+        const snapshot=speechProject.folder.snapshot;
+        if(speechProject.kind!=="folder"||!snapshot||!selected.size)return "";
+        const sizes=new Set(cards.filter(c=>selected.has(c.id)).map(c=>folderClipResolution(snapshot,ep.id,c.id).explicit));
+        if(sizes.size!==1)return "各段已保存";
+        return [...sizes][0]??"跟随默认";
+    })();
+    const applyFolderBatchSize = async (tier:string) => {
+        const folder=speechProject.folder,snapshot=folder.snapshot;
+        if(!snapshot||folder.loading||folder.error||folder.conflict||batchModelBusy||!selected.size)return;
+        setBatchModelBusy(true);
+        try{
+            const result=await saveFolderSegmentSizes(snapshot.sessionId,folderSizeChange(snapshot,ep.id,[...selected],tier||null));
+            folder.acceptSnapshot(result);invalidateBatchApproval();message.success("已保存所选段分辨率");
+        }catch(e){message.error(e instanceof Error?e.message:String(e));}
+        finally{setBatchModelBusy(false);}
+    };
     const applyBatchContinuity = async (mode: string) => {
         if (!production || production.archivedAt || batchContinuityBusy || batchGenerating || batchModelBusy || Boolean(changingModel) || !selected.size) return;
         const boundaries = cards.filter(card => selected.has(card.id) && card.tailBoundary).map(card => card.tailBoundary!);
@@ -3346,8 +3362,14 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
         try {
             const ops = batchContinuityOps(boundaries, mode as Exclude<typeof batchContinuity, "">);
             if (!ops.length) return void message.warning("所选段没有可设置的上一段边界");
-            const saved = await editEpisodeProduction(ep.id, production.revision, ops);
-            if (!saved.ok) throw new Error("设置未保存");
+            if(speechProject.kind==="folder"){
+                const folder=speechProject.folder,snapshot=folder.snapshot;
+                if(!snapshot||folder.loading||folder.error||folder.conflict)throw Error("文件工程尚未就绪");
+                await folder.saveFile(folderContinuityDraft(snapshot,ep.id,ops));
+            }else{
+                const saved = await editEpisodeProduction(ep.id, production.revision, ops);
+                if (!saved.ok) throw new Error("设置未保存");
+            }
             await refreshPanelSnapshot();
         } catch (error) {
             message.error(error instanceof Error ? error.message : "保存承接方式失败");
@@ -4524,24 +4546,24 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                     <Sparkles className="size-3 shrink-0" /><span className="truncate">{batchVideoModel ? modelLabel(batchVideoModel) : "视频模型：各段已选"}</span>
                                 </button>
                             </Dropdown>
-                            {speechProject.kind !== "folder" && <>
-                            <Tooltip title="提交时保存到所选段的分辨率设置，并按模型要求对齐出片尺寸">
+                            <Tooltip title={speechProject.kind==="folder"?"立即保存所选段的分辨率":"提交时保存到所选段的分辨率设置，并按模型要求对齐出片尺寸"}>
                                 <Dropdown
                                     trigger={["click"]}
                                     menu={{
                                         selectedKeys: [batchVideoResolution],
                                         items: [
-                                            { key: "", label: "沿用各段已保存 / 模型默认" },
+                                            { key: "", label: speechProject.kind==="folder"?"清除本段覆盖 · 跟随默认":"沿用各段已保存 / 模型默认" },
                                             ...VIDEO_RESOLUTION_OPTIONS.filter(option => option.value).map(option => ({ key: option.value, label: option.label })),
                                         ],
                                         onClick: ({ key }) => {
+                                            if(speechProject.kind==="folder"){void applyFolderBatchSize(key);return;}
                                             if (key !== batchVideoResolution) invalidateBatchApproval();
                                             setBatchVideoResolution(key);
                                         },
                                     }}
                                 >
                                     <button type="button" className="flex h-7 min-w-0 max-w-[40vw] items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-segment-batch-resolution>
-                                        <Maximize2 className="size-3 shrink-0" /><span className="truncate">{batchVideoResolution ? `分辨率：${batchVideoResolution}` : "分辨率：各段已保存"}</span>
+                                        <Maximize2 className="size-3 shrink-0" /><span className="truncate">{speechProject.kind==="folder"?`分辨率：${folderBatchSizeLabel}`:batchVideoResolution ? `分辨率：${batchVideoResolution}` : "分辨率：各段已保存"}</span>
                                     </button>
                                 </Dropdown>
                             </Tooltip>
@@ -4559,9 +4581,10 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                             { key: "", label: "沿用各段已保存" },
                                             { key: "tail-frame", label: "尾帧参考" },
                                             { key: "video-continuation", label: "视频接续（Tela 原生 / 工作流续写）" },
+                                            { key: "motion-context", label: "潜空间续写" },
                                             { key: "off", label: "关闭段间接续" },
                                         ],
-                                        onClick: ({ key }) => { if (key !== batchContinuity) void applyBatchContinuity(key); },
+                                        onClick: ({ key }) => { if (key && key !== batchContinuity) void applyBatchContinuity(key); },
                                     }}>
                                     <button type="button" className="flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground disabled:opacity-50"
                                         data-studio-segment-batch-continuity>
@@ -4570,7 +4593,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                     </button>
                                 </Dropdown>
                             </Tooltip>
-                            <Dropdown trigger={["click"]} disabled={batchGenerating || batchModelBusy || Boolean(changingModel)}
+                            {speechProject.kind !== "folder" && <Dropdown trigger={["click"]} disabled={batchGenerating || batchModelBusy || Boolean(changingModel)}
                                 menu={{
                                     selectedKeys: [includeCompleted ? "all" : "missing"],
                                     items: [{ key: "missing", label: "只跳过参数一致的成片" }, { key: "all", label: "重新生成全部所选段" }],
@@ -4584,8 +4607,7 @@ function ShotsPanel({ ep, issues, production, reviewReadiness, inboxSegmentFocus
                                     {includeCompleted ? "包含已有成片" : "仅跳过同参数成片"}
                                     <ChevronRight aria-hidden className="size-3 rotate-90" />
                                 </button>
-                            </Dropdown>
-                            </>}
+                            </Dropdown>}
                             {speechProject.kind === "folder" ? speechProject.folder.snapshot && (
                                 <FolderBatchExecutionPanel key={JSON.stringify([speechProject.folder.snapshot.sessionId,ep.id,toGenerate.map(c=>c.id)])}
                                     snapshot={speechProject.folder.snapshot} episodeId={ep.id} selectedOnly

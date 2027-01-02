@@ -1,11 +1,46 @@
 import { useEffect, useState } from "react";
+import {useStudioProjectSource} from "./studio-project-source";
+import {folderClipResolution,folderSizeChange} from "./folder-segment-settings";
+import {saveFolderSegmentSizes} from "@/services/folder-project-api";
 import { fetchStudioClipVideoResolution, saveStudioClipVideoResolution, type StudioClipVideoResolution } from "@/services/backend-api";
 
 type Props = {
     backendUrl: string; episodeId: string; targetId: string; reloadKey: string; disabled?: boolean; onSaved: () => void;
 };
 
-export function StudioSegmentResolution({ backendUrl, episodeId, targetId, reloadKey, disabled, onSaved }: Props) {
+export function StudioSegmentResolution(props:Props){
+    const source=useStudioProjectSource();
+    return source.kind==="folder"?<FolderResolution {...props}/>:<DatabaseResolution {...props}/>;
+}
+
+function FolderResolution({episodeId,targetId,disabled,onSaved}:Props){
+    const {folder}=useStudioProjectSource();
+    const [pending,setPending]=useState(false),[error,setError]=useState("");
+    if(!folder.snapshot)return null;
+    const data=folderClipResolution(folder.snapshot,episodeId,targetId);
+    const current=data.options.find(o=>o.size===data.explicit)?.tier??(data.explicit?"custom":"");
+    const change=async(tier:string)=>{
+        const snapshot=folder.snapshot;
+        if(!snapshot||pending||disabled)return;
+        setPending(true);setError("");
+        try{folder.acceptSnapshot(await saveFolderSegmentSizes(snapshot.sessionId,folderSizeChange(snapshot,episodeId,[targetId],tier||null)));onSaved();}
+        catch(e){setError(e instanceof Error?e.message:String(e));}
+        finally{setPending(false);}
+    };
+    return <div className="inline-flex flex-wrap items-center gap-1.5" data-studio-seg-resolution aria-busy={pending}>
+        <label className="inline-flex h-8 items-center gap-1 rounded-[8px] border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground">
+            分辨率 <select aria-label="本段分辨率" value={current} disabled={disabled||pending||folder.loading||!!folder.error||!!folder.conflict}
+                className="max-w-[210px] bg-transparent outline-none disabled:opacity-60" onChange={e=>void change(e.target.value)}>
+                <option value="">{pending?"保存中…":data.inherited?"跟随默认 · "+data.inherited:"跟随模型默认"}</option>
+                {current==="custom"&&<option value="custom" disabled>自定义 · {data.explicit}</option>}
+                {data.options.map(o=><option key={o.tier} value={o.tier}>{o.tier} · {o.size}</option>)}
+            </select>
+        </label>
+        {error&&<span role="alert" className="text-[10px] text-rose-500">{error}</span>}
+    </div>;
+}
+
+function DatabaseResolution({ backendUrl, episodeId, targetId, reloadKey, disabled, onSaved }: Props) {
     const [state, setState] = useState<{ data?: StudioClipVideoResolution; error?: string; reloadKey: string }>();
     const [pending, setPending] = useState(false);
     const [reload, setReload] = useState(0);

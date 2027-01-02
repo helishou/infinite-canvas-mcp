@@ -15,7 +15,7 @@ import {emptyEpisodeProduction,dramaProductionPlanSchema} from "@basketikun/canv
 import {readFolderProject,hashFolderFile} from "@basketikun/canvas-agent/drama/folder-project";
 import {readFolderHistory,folderClipInput,folderExecutionHash} from "@basketikun/canvas-agent/drama/folder-execution";
 import {resolveFolderReferences,previewFolderLook} from "@basketikun/canvas-agent/drama/folder-references";
-import {applyFolderEditPlan} from "@basketikun/canvas-agent/drama/folder-transactions";
+import {applyFolderEditPlan,buildFolderEditPlan} from "@basketikun/canvas-agent/drama/folder-transactions";
 import {registerFolderProjectRoutes} from "./folder-project-routes.js";
 
 test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes without writing source, reject stale/bad/occupied copies and verify rollback",async t=>{
@@ -154,7 +154,16 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     const look=previewFolderLook(folder,{assetId:hero.id,lookId:nextLook,episodeId:epId});
     assert.equal(look.affected.length,23);assert.deepEqual(look.unchanged.map(c=>c.reason),["overridden","offscreen","unrelated"]);
     assert.equal(look.plan?.changes.length,1);
-    assert.equal(applyFolderEditPlan(destination,look.plan!).writes,1);
+    assert.throws(()=>applyFolderEditPlan(destination,look.plan!),/段已归档/);
+    const scenePath="episodes/"+epId+"/scenes/"+sceneId+".json",originalSceneBytes=fs.readFileSync(path.join(destination,scenePath));
+    const changeArchive=(archived:boolean)=>{
+        const live=readFolderProject(destination),scene=live.episodes[epId].sceneRecords[sceneId];
+        const clips=scene.clips.map(c=>{if(c.id!=="clip-01")return c;const next={...c,archived};if(archived)next.archivedAt=now;else delete next.archivedAt;return next;});
+        return applyFolderEditPlan(destination,buildFolderEditPlan(live.inputHashes,[{path:scenePath,after:JSON.stringify({...scene,clips},null,2)+"\n"}]));
+    };
+    assert.equal(changeArchive(false).writes,1);
+    const editableLook=previewFolderLook(readFolderProject(destination),{assetId:hero.id,lookId:nextLook,episodeId:epId});
+    assert.equal(applyFolderEditPlan(destination,editableLook.plan!).writes,1);
     const afterLook=readFolderProject(destination),rebound=resolveFolderReferences(afterLook);
     assert.equal(rebound.filter((r,i)=>i<23&&r.references[1].sha256===files["image:hero-night"].sha256).length,23);
     assert.equal(rebound[23].references[1].sha256,originalRefs[23].references[1].sha256);
@@ -163,10 +172,13 @@ test("migration HTTP and CLI duplicate the exact SQLite draft and archived takes
     assert.equal(afterLook.episodes[epId].prompts["clip-01"],ep.prompts["clip-01"]);
     assert.deepEqual(afterLook.episodes[epId].selections,ep.selections);
     assert.deepEqual(snapshot(),before);
-    assert.equal(applyFolderEditPlan(destination,look.plan!).writes,0);
+    assert.equal(applyFolderEditPlan(destination,editableLook.plan!).writes,0);
     // Return only this independent test copy to its original source basis for the existing verify tests.
     const reverse=previewFolderLook(afterLook,{assetId:hero.id,lookId:originalRefs[0].references[1].lookId,episodeId:epId});
     assert.equal(applyFolderEditPlan(destination,reverse.plan!).writes,1);
+    assert.equal(changeArchive(true).writes,1);
+    // Restore exact migrated source bytes after testing formal archive transitions.
+    fs.writeFileSync(path.join(destination,scenePath),originalSceneBytes);
     assert.equal(hashFolderFile(destination,ep.selections["clip-01"].file),files["video:current"].sha256);
     const historyBackup=JSON.parse(fs.readFileSync(path.join(destination,".canvas/migration/06-Episode/all-video-versions.json"),"utf8"));
     assert.ok(historyBackup.some((v:any)=>v.clip_id==="removed-target"&&v.sha256===files["video:older"].sha256));

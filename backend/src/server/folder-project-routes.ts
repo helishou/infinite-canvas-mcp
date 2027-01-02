@@ -568,6 +568,35 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
     };
     app.post(base+"/:sessionId/segment-archive",segmentFlag("archived","archivedAt"));
     app.post(base+"/:sessionId/segment-input-lock",segmentFlag("inputLocked","inputLockedAt"));
+    // Pixel dimensions are formal file settings, not database Canvas parameters.
+    app.post(base+"/:sessionId/segment-video-sizes",(req,res)=>{
+        try{
+            const size=z.string().regex(/^[1-9]\d*x[1-9]\d*$/).nullable();
+            const input=z.object({episodeId:folderIdSchema,values:z.record(folderIdSchema,size),expected:z.record(folderIdSchema,size)}).strict().parse(req.body);
+            const s=sessionOf(req),p=load(s,true),ep=p.episodes[input.episodeId];
+            if(!ep)throw Error("Unknown folder episode");
+            const ids=new Set(Object.keys(input.values)),changes=[];
+            if(!ids.size)throw Error("请选择需要设置分辨率的段");
+            for(const sceneId of ep.scenes){
+                const scene=ep.sceneRecords[sceneId];let changed=false;
+                const clips=scene.clips.map(c=>{
+                    if(!ids.delete(c.id))return c;
+                    const value=input.values[c.id],current=c.videoSize??null;
+                    if(!Object.hasOwn(input.expected,c.id))throw Error("Missing Clip size edit basis: "+c.id);
+                    if(current!==input.expected[c.id]&&current!==value)throw new FolderEditConflict(["Clip size: "+c.id]);
+                    if(current===value)return c;
+                    if(c.archived)throw Error("段已归档，只读；请先取消归档："+c.id);
+                    const next={...c};changed=true;
+                    if(value===null)delete next.videoSize;else next.videoSize=value;
+                    return next;
+                });
+                if(changed)changes.push({path:"episodes/"+ep.id+"/scenes/"+sceneId+".json",after:JSON.stringify({...scene,clips},null,2)+"\n"});
+            }
+            if(ids.size)throw Error("Unknown folder Clip: "+[...ids].join(", "));
+            const receipt=changes.length?applyFolderEditPlan(s.root,buildFolderEditPlan(p.inputHashes,changes,{readPaths:["episodes/"+ep.id+"/episode.json"]})):{writes:0};
+            res.json({ok:true,...snapshot(s,load(s)),receipt,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
     // Explicit production actions. The editor/poll/save paths never create a task.
     if(execution){
         app.get(base+"/:sessionId/models",(req,res)=>{

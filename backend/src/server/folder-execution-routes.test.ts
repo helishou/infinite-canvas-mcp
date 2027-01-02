@@ -112,6 +112,21 @@ test("folder public HTTP uses actual dispatcher, persistent exact receipts, arch
     assert.equal(requests.length,0);
 
     assert.equal((await action("segment-video-models?episodeId=ep")).data.models.other,model);
+    const sizeSet=(values:Record<string,string|null>,expected:Record<string,string|null>)=>action("segment-video-sizes",{episodeId:"ep",values,expected});
+    const savedSizes=await sizeSet({c:"1280x704",other:"480x864"},{c:"864x480",other:null});
+    assert.equal(savedSizes.status,200,JSON.stringify(savedSizes.data));
+    assert.equal(savedSizes.data.mediaSubmitted,false);
+    assert.equal((await action("preview",target)).data.input.size,"1280x704");
+    assert.equal((await action("batch-preview",{episodeId:"ep",clipIds:["c","other"]})).data.plan.requests[1].size,"480x864");
+    const staleSize=await sizeSet({c:"864x480",other:null},{c:"864x480",other:"480x864"});
+    assert.equal(staleSize.status,409);
+    assert.equal((await action("preview",target)).data.input.size,"1280x704");
+    assert.equal((await action("segment-archive",{episodeId:"ep",segmentIds:["c"],archived:true,expected:{c:false}})).status,200);
+    assert.equal((await sizeSet({c:"864x480",other:null},{c:"1280x704",other:"480x864"})).status,400);
+    assert.equal((await action("segment-archive",{episodeId:"ep",segmentIds:["c"],archived:false,expected:{c:true}})).status,200);
+    assert.equal((await sizeSet({c:"864x480",other:null},{c:"1280x704",other:"480x864"})).status,200);
+    assert.equal((await sizeSet({c:"864x480",other:null},{c:"1280x704",other:"480x864"})).data.receipt.writes,0);
+    assert.equal(requests.length,0);
     const inherited=await action("preview",target);
     assert.equal(inherited.data.input.size,"864x480");
     assert.equal(inherited.data.input.model,model);

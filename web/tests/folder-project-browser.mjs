@@ -102,6 +102,13 @@ try{
         await savedModel.selectOption("fixture::alternate");
         await page.waitForFunction(()=>document.querySelector("[data-studio-seg-model]")?.value==="fixture::alternate");
         assert.equal(JSON.parse(fs.readFileSync(path.join(root,file),"utf8")).clips[0].videoModel,"fixture::alternate");
+        const resolution=page.getByRole("combobox",{name:"本段分辨率",exact:true});
+        await resolution.selectOption("720p");
+        await page.waitForFunction(()=>document.querySelector('[aria-label="本段分辨率"]')?.value==="720p");
+        assert.equal(JSON.parse(fs.readFileSync(path.join(root,file),"utf8")).clips[0].videoSize,await resolution.locator('option[value="720p"]').textContent().then(s=>s.split(" · ")[1]));
+        await resolution.selectOption("");
+        await page.waitForFunction(()=>document.querySelector('[aria-label="本段分辨率"]')?.value==="");
+        assert.equal(JSON.parse(fs.readFileSync(path.join(root,file),"utf8")).clips[0].videoSize,undefined);
         await page.getByText("视频提示词",{exact:true}).last().click();
         await page.locator("[data-clip-speech] summary").click();
         await page.locator("[data-clip-speech] button").first().click();
