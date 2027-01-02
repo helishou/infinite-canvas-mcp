@@ -50,9 +50,15 @@ function telaPreviewMode(value: unknown): TelaPreviewMode | undefined {
     throw new Error("Tela 生成中预览模式无效");
 }
 
-export function telaRequestSettings(values: Record<string, unknown>, outputSize?: string, sourceSeconds?: string) {
-    const size = outputSize ?? "1280x704";
-    if (!/^[1-9]\d{1,3}x[1-9]\d{1,3}$/.test(size) || size.split("x").some(axis => Number(axis) % 32 !== 0)) {
+export type TelaFamily = "h3" | "magi2";
+
+export function telaRequestSettings(values: Record<string, unknown>, outputSize?: string, sourceSeconds?: string, family: TelaFamily = "h3") {
+    const size = outputSize ?? (family === "magi2" ? "608x352" : "1280x704");
+    if (family === "magi2") {
+        if (!/^[1-9]\d{1,3}x[1-9]\d{1,3}$/.test(size) || size.split("x").some(axis => Number(axis) > 4096)) {
+            throw new Error(`Tela MAGI-2 不支持 ${size}：宽、高必须在 1–4096 之间`);
+        }
+    } else if (!/^[1-9]\d{1,3}x[1-9]\d{1,3}$/.test(size) || size.split("x").some(axis => Number(axis) % 32 !== 0)) {
         throw new Error(`Tela H3 不支持 ${size}：宽、高都必须是 32 的倍数，请修改生成尺寸`);
     }
     const number = (value: unknown, name: string, min: number, max: number, integer = true) => {
@@ -65,10 +71,12 @@ export function telaRequestSettings(values: Record<string, unknown>, outputSize?
     };
     const seconds = number(sourceSeconds ?? values.seconds, "时长", 0.01, 120, false);
     const frames = seconds === undefined ? number(values.frames, "帧数", 5, 1024) : undefined;
-    const fps = number(values.fps, "帧率（仅支持 24 fps）", 24, 24);
+    const fps = family === "magi2"
+        ? number(values.fps, "帧率（1–120 fps）", 1, 120, false)
+        : number(values.fps, "帧率（仅支持 24 fps）", 24, 24);
     const audio = typeof values.audio === "string" ? values.audio : undefined;
-    if (audio !== undefined && !["generate", "forced", "none"].includes(audio)) throw new Error("Tela H3 不支持此音频模式");
-    return { size, seconds: seconds ?? (frames === undefined ? 6 : undefined), options: {
+    if (audio !== undefined && !["generate", "forced", "none"].includes(audio)) throw new Error(family === "magi2" ? "Tela MAGI-2 不支持此音频模式" : "Tela H3 不支持此音频模式");
+    return { size, seconds: seconds ?? (frames === undefined ? (family === "magi2" ? 1 : 6) : undefined), options: {
         frames, fps, audio, seed: number(values.seed, "种子", -1, 0xffffffff), steps: number(values.steps, "步数", 1, 100),
         negative_prompt: typeof values.negative_prompt === "string" ? values.negative_prompt : undefined,
         preview: telaPreviewMode(values.preview),

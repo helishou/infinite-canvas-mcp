@@ -135,6 +135,8 @@ async function buildVideoPrerunReport(
         const nodeId = text(node.id);
         const metadata = record(node.metadata);
         if (!(type === "minimax-h3:video" || (type.startsWith("minimax-h3:") && text(metadata.generationMode) === "video"))) continue;
+        // 归档节点（Clip 重组/分集拆分保留的原视频）保留历史媒体，不参与当前制作稿的生成体检。
+        if (metadata.productionArchiveLabel) continue;
         const clips = list(metadata.segments);
         for (const [index, raw] of clips.entries()) {
             const originalIndex = episodeIndex++;

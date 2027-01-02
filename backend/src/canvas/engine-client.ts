@@ -43,6 +43,8 @@ export type EngineModelInfo = {
     title?: string;
     capability?: string;
     driver?: string;
+    /** Tela 家族（h3 / magi2）；其他驱动缺省。 */
+    family?: string;
     dynamicRouting?: boolean;
     executionOnlyAllowed?: boolean;
     fixedLocalPromptQueue?: string;
@@ -240,7 +242,7 @@ export class CanvasEngineClient {
 
     async modelInfo(name: string, videoPlan?: { referenceCount: number; executionOnly?: boolean; image?: boolean }): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; capability?: string; model_type?: string; driver?: string; routing_mode?: string; workflow_capability_provisional?: boolean; execution_only?: {allowed?: boolean;textCalls?: number}; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
+            id: string; title?: string; capability?: string; model_type?: string; driver?: string; family?: string; routing_mode?: string; workflow_capability_provisional?: boolean; execution_only?: {allowed?: boolean;textCalls?: number}; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
             video_size?: unknown; run_target?: string; fixed_local_prompt_queue?:unknown; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
         }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?${videoPlan.image ? "" : "video_workflow_plan=1&"}reference_count=${videoPlan.referenceCount}${videoPlan.executionOnly ? "&executionOnly=1" : ""}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
@@ -259,6 +261,7 @@ export class CanvasEngineClient {
             fields: body.fields ?? [],
             ...(body.routing_mode === "llm" && body.workflow_capability_provisional === true ? { dynamicRouting: true } : {}),
             ...(typeof body.driver === "string" ? { driver: body.driver } : {}),
+            ...(typeof body.family === "string" && body.family.trim() ? { family: body.family.trim() } : {}),
             ...(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision) ? { workflowRevision: body.workflow_revision } : {}),
             standardParams: body.standard_params,
             videoSize: body.video_size,

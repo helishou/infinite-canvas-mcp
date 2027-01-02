@@ -16,9 +16,14 @@ export function createLogger(module: string) {
         format: winston.format.combine(
             winston.format.timestamp(),
             winston.format.colorize(),
-            winston.format.printf(({ timestamp, level, message }) =>
-                `${timestamp} ${level} [${module}] ${typeof message === "string" ? message : JSON.stringify(message)}`
-            ),
+            // 终端告警要能定位到端点与耗时：slow-operation-* 的 details 若被丢掉，
+            // 剩下的只有一句没有主语的消息，无法诊断。文件传输仍是完整 JSON。
+            winston.format.printf((info) => {
+                const { timestamp, level, message, ...details } = info as Record<string, unknown>;
+                let extra = "";
+                try { if (Object.keys(details).length) extra = " " + JSON.stringify(details); } catch { /* 循环引用等退化为只有消息 */ }
+                return `${timestamp} ${level} [${module}] ${typeof message === "string" ? message : JSON.stringify(message)}${extra}`;
+            }),
         ),
     });
     return winston.createLogger({

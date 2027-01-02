@@ -1330,6 +1330,37 @@ export class PipelineStore {
         return parseJson(job.payload_json, {}) as Record<string, unknown>;
     }
 
+    /**
+     * 段级队列行所依赖的数据库状态轻指纹（作业行、分集、制作稿、段状态、画布工程、
+     * 生成日志、任务与媒体）。DramaPipeline.segmentQueue 用它判断「什么都没变时能否
+     * 复用缓存行」，避免每次状态轮询都重读各集制作稿、画布与生成日志。
+     * 不存在的表贡献常量 "!"：表首次出现时指纹必然变化，触发重算。
+     */
+    segmentQueueFingerprint(dramaId: string): string {
+        const present = new Set((this.db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map(row => row.name));
+        const hasDramaProjects = present.has("drama_projects");
+        const episodeScope = "(SELECT id FROM drama_episodes WHERE drama_id=?)";
+        const canvasScope = hasDramaProjects
+            ? "(SELECT canvas_id FROM drama_episodes WHERE drama_id=? UNION SELECT shared_asset_canvas_id FROM drama_projects WHERE folder_id=?)"
+            : "(SELECT canvas_id FROM drama_episodes WHERE drama_id=?)";
+        const part = (required: string[], sql: string, values: string[]) =>
+            required.every(name => present.has(name))
+                ? String(this.db.prepare(sql).get(...values)?.fingerprint ?? "")
+                : "!";
+        const canvasValues = hasDramaProjects ? [dramaId, dramaId] : [dramaId];
+        const canvasRequires = hasDramaProjects ? ["drama_projects"] : [];
+        return [
+            part(["drama_pipeline_jobs"], "SELECT COUNT(*)||':'||COALESCE(MAX(updated_at),'') AS fingerprint FROM drama_pipeline_jobs WHERE drama_id=?", [dramaId]),
+            part(["drama_episodes"], "SELECT COUNT(*)||':'||COALESCE(MAX(updated_at),'') AS fingerprint FROM drama_episodes WHERE drama_id=?", [dramaId]),
+            part(["episode_productions", "drama_episodes"], `SELECT COUNT(*)||':'||COALESCE(MAX(revision),0)||':'||COALESCE(MAX(updated_at),'') AS fingerprint FROM episode_productions WHERE episode_id IN ${episodeScope}`, [dramaId]),
+            part(["episode_segment_prompt_states", "drama_episodes"], `SELECT COUNT(*)||':'||COALESCE(MAX(prompt_revision),0)||':'||COALESCE(MAX(updated_at),'') AS fingerprint FROM episode_segment_prompt_states WHERE episode_id IN ${episodeScope}`, [dramaId]),
+            part(["canvas_projects", "drama_episodes", ...canvasRequires], `SELECT COUNT(*)||':'||COALESCE(SUM(node_count),0)||':'||COALESCE(MAX(updated_at),'') AS fingerprint FROM canvas_projects WHERE id IN ${canvasScope}`, canvasValues),
+            part(["generation_logs", "drama_episodes", ...canvasRequires], `SELECT COUNT(*)||':'||COALESCE(MAX(updated_at),'') AS fingerprint FROM generation_logs WHERE project_id IN ${canvasScope}`, canvasValues),
+            part(["tasks", "drama_episodes", ...canvasRequires], `SELECT COUNT(*)||':'||COALESCE(MAX(updated_at),'') AS fingerprint FROM tasks WHERE project_id IN ${canvasScope}`, canvasValues),
+            part(["media_files"], "SELECT COUNT(*)||':'||COALESCE(MAX(created_at),'') AS fingerprint FROM media_files", []),
+        ].join("|");
+    }
+
     /** Under the current script claim transaction, after its generated result is durably retained. */
     awaitScriptProposalReview(id: string, operationId: string): void {
         const row = this.job(id);

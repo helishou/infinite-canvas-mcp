@@ -1,5 +1,5 @@
 import { H3_PLUGIN_VERSION } from "../../../../canvas-agent/src/plugins/minimax-h3/version";
-import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_GET_CLIP_PROMPT_TOOL, H3_GET_CLIP_REFERENCES_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL } from "../../../../canvas-agent/src/plugins/minimax-h3/batch-update-tool";
+import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_GET_CLIP_PROMPT_TOOL, H3_GET_CLIP_REFERENCES_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL, H3_SET_VIDEO_MODEL_TOOL, H3_EPISODE_PRERUN_TOOL, CANVAS_REGISTER_ENGINE_MODEL_TOOL } from "../../../../canvas-agent/src/plugins/minimax-h3/batch-update-tool";
 
 export const h3PluginManifest = {
     id: "minimax-h3",
@@ -11,6 +11,9 @@ export const h3PluginManifest = {
         version: H3_PLUGIN_VERSION,
         tools: [
             H3_UPDATE_CLIPS_TOOL,
+            H3_SET_VIDEO_MODEL_TOOL,
+            H3_EPISODE_PRERUN_TOOL,
+            CANVAS_REGISTER_ENGINE_MODEL_TOOL,
             H3_PREPARE_CLIP_UPDATES_TOOL,
             H3_DISCARD_CLIP_UPDATES_TOOL,
             H3_PREPARE_CLIP_TOOL,

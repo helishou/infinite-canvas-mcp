@@ -14,7 +14,8 @@ import { canvasReferenceAssetsPath, canvasReferenceAnalysisPath, referenceAnalys
 import { createHash, randomUUID } from "node:crypto";
 import { H3_RUNTIME_SEGMENT_FIELDS } from "../../canvas/runtime-fields.js";
 import { protectedClipFields, withFieldEntry } from "../../drama/field-authority.js";
-import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_GET_CLIP_PROMPT_TOOL, H3_GET_CLIP_REFERENCES_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL } from "./batch-update-tool.js";
+import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_GET_CLIP_PROMPT_TOOL, H3_GET_CLIP_REFERENCES_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL, H3_SET_VIDEO_MODEL_TOOL, H3_EPISODE_PRERUN_TOOL, CANVAS_REGISTER_ENGINE_MODEL_TOOL } from "./batch-update-tool.js";
+import { buildH3SetVideoModelUpdates } from "./model-switch.js";
 import { buildNarrativeEditPatch, H3_MAX_EDIT_PREVIEWS, projectNarrativeFields, type H3EditSummary } from "./narrative-edits.js";
 import { readPreparedSource, assertPreparedInvariants, selectCompactUpdate, addPreparedPatchPreviews, type PreparedH3Plan } from "./prepared-updates.js";
 import { readClipResult } from "./clip-result.js";
@@ -159,6 +160,9 @@ const h3ReferenceBindingSchema = {
 // 工具元信息(声明,供 Agent 动态注册)
 const TOOLS: PluginMcpToolWire[] = [
     H3_UPDATE_CLIPS_TOOL,
+    H3_SET_VIDEO_MODEL_TOOL,
+    H3_EPISODE_PRERUN_TOOL,
+    CANVAS_REGISTER_ENGINE_MODEL_TOOL,
     H3_PREPARE_CLIP_UPDATES_TOOL,
     H3_DISCARD_CLIP_UPDATES_TOOL,
     H3_PREPARE_CLIP_TOOL,
@@ -963,7 +967,7 @@ export const pluginMcp: PluginMcpModule = {
     version: H3_PLUGIN_VERSION,
     tools: TOOLS,
     createHandler(context: PluginMcpContext): Record<string, McpToolHandler> {
-        return {
+        const handlers: Record<string, McpToolHandler> = {
             h3_preview_run: async (input) => {
                 if (!context.backend.previewH3Generation) throw new Error('Backend 缺少 H3 执行预检能力');
                 const { view = 'summary', pageSize: rawPageSize, cursor, ...runInput } = input;
@@ -2009,6 +2013,49 @@ export const pluginMcp: PluginMcpModule = {
                 if (committed.command?.status === "committed") return { ...recordOf(committed.command.receipt), projectId, revision: committed.command.committedRevision, replayed: result.duplicated === true, ...(continuationBoundary ? { continuationBoundary } : {}) };
                 return { ...receiptPreview, ok: true, committed: true, operationId, replayed: result.duplicated === true, projectId, revision: result.revision, segmentIds: entries.map(entry => String(entry.segmentId)), ...(continuationBoundary ? { continuationBoundary } : {}) };
             },
+            h3_set_video_model: async (input, _context, request) => {
+                const projectId = String(input.projectId || "");
+                const nodeId = String(input.nodeId || "");
+                if (!projectId || !nodeId) throw new Error("projectId 和 nodeId 必填");
+                if (!context.backend.get) throw new Error("当前 Backend 未提供读取 ai.config 的入口");
+                const configResponse = await context.backend.get("/settings/ai-config", request?.signal) as { config?: unknown } | undefined;
+                const { node } = await getProjectNode(context, projectId, nodeId, undefined, request?.signal);
+                const built = buildH3SetVideoModelUpdates(segmentsOf(node), configResponse?.config, input);
+                return handlers.h3_update_clips({
+                    projectId, nodeId,
+                    operationId: input.operationId, expectedRevision: input.expectedRevision, dryRun: input.dryRun,
+                    updates: built.updates,
+                }, context, request);
+            },
+            h3_episode_prerun: async (input, _context, request) => {
+                const episodeId = String(input.episodeId || "").trim();
+                if (!episodeId) throw new Error("episodeId 必填");
+                const includeAll = input.includeAll === true;
+                const path = `/drama/episodes/${encodeURIComponent(episodeId)}/prerun${includeAll ? "?includeAll=1" : ""}`;
+                const hasBody = input.model !== undefined || input.targets !== undefined || input.execution !== undefined;
+                if (!hasBody) {
+                    if (!context.backend.get) throw new Error("当前 Backend 未提供 prerun 只读入口");
+                    return context.backend.get(path, request?.signal);
+                }
+                if (!context.backend.post) throw new Error("当前 Backend 未提供 prerun 提交入口");
+                if (input.execution !== undefined && input.targets === undefined) throw new Error("传入 execution 时必须同时提供 targets");
+                return context.backend.post(path, {
+                    ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
+                    ...(includeAll ? { includeAll: true } : {}),
+                    ...(input.targets !== undefined ? { targets: input.targets } : {}),
+                    ...(input.execution !== undefined ? { execution: input.execution } : {}),
+                }, request?.signal);
+            },
+            canvas_register_engine_model: async (input, _context, request) => {
+                const name = typeof input.name === "string" ? input.name.trim() : "";
+                if (!name) throw new Error("name 必填");
+                if (!context.backend.post) throw new Error("当前 Backend 未提供 ai.config 登记入口");
+                const body: Record<string, unknown> = { name };
+                for (const key of ["channelId", "engineModel", "capability", "videoResolutions", "videoRatios", "maxAudios", "generateAudio"]) {
+                    if (input[key] !== undefined) body[key] = input[key];
+                }
+                return context.backend.post("/settings/engine-models", body, request?.signal);
+            },
             h3_move_clip: async (input) => {
                 const projectId = String(input.projectId || "");
                 const nodeId = String(input.nodeId || "");
@@ -2085,5 +2132,6 @@ export const pluginMcp: PluginMcpModule = {
                 return { ...summarizeRuntimeTask(latest), wait: buildH3RunAllWait(latest, latestEvents, pendingReason) };
             },
         };
+        return handlers;
     },
 };

@@ -35,6 +35,22 @@ test("Tela source timing wins and unsupported dimensions fail before submission"
     assert.throws(() => telaRequestSettings({ fps: 25 }), /24 fps/);
 });
 
+test("Tela MAGI-2 accepts 1–120 fps and non-32-aligned sizes while H3 stays strict", () => {
+    const magi = (values: Record<string, unknown>, size?: string) => telaRequestSettings(values, size, undefined, "magi2");
+    assert.equal(magi({}, "864x480").size, "864x480");
+    assert.equal(magi({ fps: 25 }, "608x352").options.fps, 25);
+    assert.equal(magi({ fps: "12.5" }).options.fps, 12.5);
+    assert.equal(magi({}).seconds, 1);
+    assert.equal(magi({ fps: 24 }, "864x480").options.fps, 24);
+    assert.throws(() => magi({}, "4097x480"), /4096/);
+    assert.throws(() => magi({}, "864"), /不支持/);
+    assert.throws(() => magi({ fps: 0 }), /帧率/);
+    assert.throws(() => magi({ fps: 121 }), /帧率/);
+    // H3 keeps its existing protocol.
+    assert.throws(() => telaRequestSettings({ fps: 25 }, "864x480"), /24 fps|32 的倍数/);
+    assert.equal(telaRequestSettings({}, "864x480").size, "864x480");
+});
+
 test("Tela preview is explicit opt-in with native mode, never inherits the Comfy default", () => {
     assert.equal(telaRequestSettings({ realtimePreviewEnabled: true }).options.preview, undefined);
     assert.equal(telaRequestSettings({}).options.preview, undefined);

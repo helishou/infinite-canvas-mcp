@@ -158,3 +158,77 @@ export const H3_LIST_MODELS_TOOL = {
             allOf: [{ if: { properties: { view: { const: "entries" } }, required: ["view"] }, then: { required: ["categories", "pageSize"] },
                 else: { not: { anyOf: ["categories", "query", "pageSize", "cursor"].map(key => ({ required: [key] })) } } }] },
     };
+
+export const H3_SET_VIDEO_MODEL_TOOL = {
+    id: "h3_set_video_model",
+    version: "1.0.0",
+    name: "H3 整组切换视频模型",
+    description: "一次原子事务把一个 H3 节点上全部或指定 Clip 切换到某个已在画布设置(ai.config)登记的视频模型，并按档位写入分辨率：自动解析模型渠道与引擎工作流名，写 selectedVideoModel、selectedVideoModelFieldValues 和对应宽高/画幅/像素量，保留其他模型的历史字段。只改保存稿，不提交生成。dryRun=true 只预览；提交需稳定 operationId 与 expectedRevision，整笔拒绝不自动 rebase，响应未知时用相同参数恢复回执。",
+    inputJsonSchema: {
+        type: "object",
+        properties: {
+            projectId: { type: "string", minLength: 1, description: "目标画布的精确 ID" },
+            nodeId: { type: "string", minLength: 1, description: "目标 H3 节点的精确 ID" },
+            model: { type: "string", minLength: 1, description: "完整模型标识（渠道::模型名），如 engine-local::MAGI-2；必须已在画布 ai.config 登记" },
+            resolutionTier: { type: "string", enum: ["480p", "720p", "900p", "1080p", "default"], description: "短边档位；default 清除档位跟随模型默认；省略不改档位" },
+            aspectRatio: { type: "string", description: "画幅，如 16:9 / 9:16；省略沿用各 Clip 当前画幅（缺省 16:9）" },
+            megapixels: { type: "number", exclusiveMinimum: 0, description: "像素量（MP）；省略按档位换算" },
+            width: { type: "integer", minimum: 1, description: "工作流显式宽度；与 height 同时提供时覆盖档位换算" },
+            height: { type: "integer", minimum: 1, description: "工作流显式高度；与 width 同时提供时覆盖档位换算" },
+            segmentIds: { type: "array", items: { type: "string", minLength: 1 }, description: "限定 Clip ID；省略为节点全部 Clip" },
+            dryRun: { type: "boolean", description: "true 只预检和预览，不落盘" },
+            operationId: { type: "string", minLength: 1, description: "稳定幂等操作 ID；响应未知时原样重试恢复回执" },
+            expectedRevision: { type: "integer", minimum: 0, description: "读取时的画布 revision；变化则整批拒绝" },
+        },
+        required: ["projectId", "nodeId", "model", "operationId", "expectedRevision"],
+        additionalProperties: false,
+    },
+    annotations: { title: "H3 整组切换视频模型", readOnlyHint: false },
+} as const;
+
+export const H3_EPISODE_PRERUN_TOOL = {
+    id: "h3_episode_prerun",
+    version: "1.0.0",
+    name: "H3 整集生成体检",
+    description: "只读体检一集正式 Clip 的目标模型工作流、参考槽、分辨率档位、时长与续写提示；不创建任务、不扣费。不传 targets/execution 时等价于 GET prerun（可加 includeAll 检查全部 Clip）；传 targets 与 execution 时按正式提交前预检返回 planHash 和逐段问题。",
+    inputJsonSchema: {
+        type: "object",
+        properties: {
+            episodeId: { type: "string", minLength: 1, description: "分集 ID" },
+            includeAll: { type: "boolean", description: "包含已完成/未过期的 Clip，默认只查需要体检的 Clip" },
+            model: { type: "string", description: "覆盖本次体检使用的画布模型标识" },
+            targets: {
+                type: "array", minItems: 1,
+                items: { type: "object", properties: { nodeId: { type: "string", minLength: 1 }, segmentId: { type: "string", minLength: 1 } }, required: ["nodeId", "segmentId"], additionalProperties: false },
+                description: "精确的体检目标（画布节点 + Clip）",
+            },
+            execution: { type: "object", description: "正式提交前的执行参数：skipCompleted / forceRegenerate / executionOnly / manualSavedInput / params；传入时必须同时提供 targets", additionalProperties: true },
+        },
+        required: ["episodeId"],
+        additionalProperties: false,
+    },
+    annotations: { title: "H3 整集生成体检", readOnlyHint: true },
+} as const;
+
+export const CANVAS_REGISTER_ENGINE_MODEL_TOOL = {
+    id: "canvas_register_engine_model",
+    version: "1.0.0",
+    name: "登记画布引擎模型",
+    description: "在画布 ai.config 的指定渠道（默认 engine-local）登记或更新一个模型条目：设置 engineModel（引擎侧模型名/工作流，用于把画布模型路由到 Tela 预设等）、能力、视频分辨率档位与画幅。只合并该模型条目，不删除其他渠道或模型；保存后立即对生成与体检生效。",
+    inputJsonSchema: {
+        type: "object",
+        properties: {
+            channelId: { type: "string", description: "渠道 ID，默认 engine-local" },
+            name: { type: "string", minLength: 1, description: "画布模型显示名，如 MAGI-2" },
+            engineModel: { type: "string", minLength: 1, description: "引擎侧模型名/工作流名，如 magi2" },
+            capability: { type: "string", enum: ["video", "image", "text", "audio"], description: "模型能力，新建默认 video" },
+            videoResolutions: { type: "array", items: { type: "string", minLength: 1 }, description: "支持的视频分辨率档位，如 [\"480p\"]" },
+            videoRatios: { type: "array", items: { type: "string", minLength: 1 }, description: "支持的画幅，如 [\"16:9\"]" },
+            maxAudios: { type: "integer", minimum: 0, description: "最大音频参考数" },
+            generateAudio: { type: "boolean", description: "是否支持生成音频" },
+        },
+        required: ["name"],
+        additionalProperties: false,
+    },
+    annotations: { title: "登记画布引擎模型", readOnlyHint: false },
+} as const;

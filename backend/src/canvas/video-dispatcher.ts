@@ -930,6 +930,9 @@ export class CanvasVideoDispatcher {
             }
         };
         const tela = info.driver === "tela";
+        // Tela 原生视频续写（extend=<video>:39:tail、39 帧 AV 前缀裁剪、5+17k/24fps 帧栅格）是 H3 专用协议；
+        // MAGI-2 虽同为 Tela 家族，但没有这套续写语义，提交时忽略续接请求，按普通参考图独立生成。
+        const telaFamily = tela && info.family === "magi2" ? "magi2" as const : "h3" as const;
         const requiredFirstFrame=plan.input.folderExecution?.requiredFirstFrameSha256;
         if(requiredFirstFrame){
             const frameRefs=(plan.input.references??[]).filter(ref=>ref.usage==="first_frame");
@@ -958,8 +961,8 @@ export class CanvasVideoDispatcher {
                 videoCapabilitiesOf(this.stores.settings.get("ai.config"), plan.input.model).videoResolutions);
         const projection = tela ? projectTelaPictures(plan.input.references || [], plan.input.prompt,
             String(values.taskMode ?? values.mode ?? ""), mapH3PromptOutsideDialogue) : null;
-        const settings = tela ? telaRequestSettings(values, output.size, plan.input.sourceClipTiming ? plan.input.seconds : undefined) : null;
-        const continuation = plan.input.continuation;
+        const settings = tela ? telaRequestSettings(values, output.size, plan.input.sourceClipTiming ? plan.input.seconds : undefined, telaFamily) : null;
+        const continuation = tela && telaFamily === "magi2" ? undefined : plan.input.continuation;
         let engineContinuation: import("./engine-client.js").EngineVideoRequest["continuation"];
         let telaContinuationSourceSha256: string | undefined;
         let latentSourceSha256: string | undefined;
@@ -1040,6 +1043,10 @@ export class CanvasVideoDispatcher {
                     ...(latentMode?{source_sha256:latentSourceSha256}: {}) };
             }
             // Never send relative canvas media URLs or canvas-local task IDs as generic workflow fields.
+            for (const key of ["resume_prev", "prev_video", "latent_save", "latent_prev_task", "start_segment", "end_segment"]) delete values[key];
+        }
+        if (tela && telaFamily === "magi2" && plan.input.continuation) {
+            // MAGI-2 忽略 H3 续写时也要清理上一段的续接字段，避免被当作普通模型字段转发。
             for (const key of ["resume_prev", "prev_video", "latent_save", "latent_prev_task", "start_segment", "end_segment"]) delete values[key];
         }
         // latent_save 只给下一段导出潜变量，不是本段输入；只有上一段潜变量

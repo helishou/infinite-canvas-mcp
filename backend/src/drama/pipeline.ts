@@ -7176,6 +7176,8 @@ export class DramaPipeline {
         const BUSY = new Set(["queued", "running", "loading", "pending", "generating", "compiling", "applying", "awaiting_confirmation"]);
         const DONE = new Set(["ready", "success", "succeeded", "completed"]);
         const rows: Array<Record<string, unknown>> = [];
+        // 任一集读失败都算部分派生：本轮结果可以照常返回，但不得写入缓存钉住。
+        let failedEpisodes = 0;
         try {
             const reader = this.segmentQueueReader;
             const episodes = reader ? reader.listEpisodes(dramaId)
@@ -7207,7 +7209,7 @@ export class DramaPipeline {
                         segments = rowsOf(source.segments);
                         canvasOfEpisode ||= String(production?.draft?.canvasId || "");
                     }
-                } catch { continue; }
+                } catch { failedEpisodes++; continue; }
                 // Modern rows use the exact task receipt. Load the compact
                 // legacy summary only when a row predates stable task linkage.
                 let legacyLogs: Map<string, Array<Record<string, any>>> | undefined;
@@ -7446,7 +7448,9 @@ export class DramaPipeline {
             this.store.log(dramaId, `段级队列派生失败（不影响主队列）：${errText(error)}`, "warn");
         }
         const trimmed = rows.length > MAX_ROWS ? rows.slice(-MAX_ROWS) : rows;
-        this.segmentQueueCache.set(dramaId, { at: Date.now(), signature: signature ?? this.store.segmentQueueFingerprint(dramaId), rows: trimmed });
+        // 部分派生不写缓存：数据库完全静止时，指纹门控会让降级快照无限续命；
+        // 保留上一份完整行，下一轮按指纹重算补齐。
+        if (failedEpisodes === 0) this.segmentQueueCache.set(dramaId, { at: Date.now(), signature: signature ?? this.store.segmentQueueFingerprint(dramaId), rows: trimmed });
         return trimmed;
     }
 

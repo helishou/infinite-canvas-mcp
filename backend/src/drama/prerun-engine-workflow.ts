@@ -149,17 +149,19 @@ export async function checkPrerunEngineWorkflows(segments: PrerunSegment[], aiCo
                 const images = segment.references.filter(ref => ref.enabled !== false && (ref.mediaType || "image").toLowerCase() === "image");
                 // Runtime tail adds exactly one ordinary motion reference, not a pinned first/last frame.
                 for (let i = 0; i < (segment.runtimeImageCount || 0); i++) images.push({ label: "尾帧", storageKey: "" });
+                const telaFamily = info.family === "magi2" ? "magi2" : "h3";
                 projectTelaPictures(images, segment.prompt, String(values.taskMode ?? values.mode ?? segment.taskMode ?? ""), mapH3PromptOutsideDialogue);
-                telaRequestSettings(values, output.size, segment.sourceClipTiming ? duration : undefined);
+                telaRequestSettings(values, output.size, segment.sourceClipTiming ? duration : undefined, telaFamily);
                 // ComfyUI 专属的 latent / 上一段视频字段在 Tela 路线上不存在（dispatcher 对 tela 一律
                 // save_latent=false），仍判不通过。segment.videoContinuation 走的是另一条路：
-                // dispatch 用 /v1/videos/continuation 做 Tela 原生视频续写，种子取上一段选中成片，
-                // 缺种子时由 dispatcher 明确报错，这里不再折叠成「工作流不支持」。
+                // H3 用 /v1/videos/continuation 做 Tela 原生视频续写（39 帧/24fps AV 前缀，H3 专用）；
+                // MAGI-2 没有这套续写，提交时按普通参考图独立生成，这里如实提示而不是假装会续接。
                 if (values.latent_save === true || values.latent_prev_task || values.prev_video) {
                     throw new Error("Tela H3 不支持 ComfyUI latent 续接，请改用尾帧参考或 ComfyUI 路线");
                 }
                 if (segment.videoContinuation === true) {
-                    warn("本段用上一段选中成片做 Tela 原生视频续写；缺上一段成片时提交阶段会报错");
+                    if (telaFamily === "magi2") warn("本段开启了「视频续写到下一段」，但 MAGI-2 不支持 Tela H3 原生续写；将按普通参考图独立生成，不续接上一段成片");
+                    else warn("本段用上一段选中成片做 Tela 原生视频续写；缺上一段成片时提交阶段会报错");
                 }
                 return;
             }

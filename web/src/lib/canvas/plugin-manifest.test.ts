@@ -15,6 +15,9 @@ test("H3 宿主清单版本一致且完整暴露参考素材 MCP 工具", () => 
     assert.equal(pluginManifest.version, h3PluginManifest.version);
     assert.deepEqual(ids, [
         "h3_update_clips",
+        "h3_set_video_model",
+        "h3_episode_prerun",
+        "canvas_register_engine_model",
         "h3_prepare_clip_updates",
         "h3_discard_clip_updates",
         "h3_prepare_clip",
