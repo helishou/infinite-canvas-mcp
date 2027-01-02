@@ -249,7 +249,7 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
                 if(h.attempts.some(a=>a.pending||["queued","running","registered","awaiting_confirmation","admitted_missing"].includes(a.status)||a.status==="relocated"&&!h.takes.some(t=>t.attemptId===a.id)||a.status==="succeeded"&&!h.takes.some(t=>t.attemptId===a.id)))throw Error("This episode contains an unresolved portable task receipt");}
         }
     };
-    const splitRequest=z.object({episodeId:folderIdSchema,afterTargetIds:z.array(folderIdSchema).min(1),titles:z.array(z.string().trim().min(1)).optional()}).strict();
+    const splitRequest=z.object({episodeId:folderIdSchema,afterTargetIds:z.array(folderIdSchema).min(1),titles:z.array(z.string().trim().min(1)).optional(),expectedTargetOrder:z.array(folderIdSchema).min(2).optional()}).strict();
     app.post(base+"/:sessionId/episodes/split-preview",(req,res)=>{
         try{const s=sessionOf(req),input=splitRequest.parse(req.body);res.json({ok:true,...previewFolderEpisodeSplit(s.root,s.projectId,input,assertEpisodeIdle)});}
         catch(error){handle(res,error);}

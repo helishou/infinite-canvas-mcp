@@ -49,8 +49,9 @@ export type FolderPackEpisode={episodeId:string;title:string;fpsNum:number;fpsDe
     references:Array<Picture&{role:string}>;incomingBoundary?:{from:string;to:string;tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean};size?:string;
 }>};
 export const importFolderPack=(sessionId:string,input:Awaited<ReturnType<typeof import("@/lib/folder-director-pack").folderDirectorPackRequest>>)=>request<FolderSnapshot&{receipt:{clips:number;shots:number;uploaded:number;writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"director-pack-import"),input);
-export type FolderEpisodeSplitInput={episodeId:string;afterTargetIds:string[];titles?:string[]};
-export const previewFolderEpisodeSplit=(sessionId:string,input:FolderEpisodeSplitInput)=>request<import("./backend-api").EpisodeSplitPlan>("POST",route(sessionId,"episodes/split-preview"),input);
+export type FolderEpisodeSplitInput={episodeId:string;afterTargetIds:string[];titles?:string[];expectedTargetOrder?:string[]};
+export type FolderSplitBoundary={from:{id:string;no:number;scene:number;label:string};to:{id:string;no:number;scene:number;label:string}};
+export const previewFolderEpisodeSplit=(sessionId:string,input:FolderEpisodeSplitInput)=>request<import("./backend-api").EpisodeSplitPlan&{boundaries:FolderSplitBoundary[]}>("POST",route(sessionId,"episodes/split-preview"),input);
 export const applyFolderEpisodeSplit=(sessionId:string,input:FolderEpisodeSplitInput&{expectedPlanHash:string})=>request<FolderSnapshot&{receipt:{planId:string;writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"episodes/split-apply"),input);
 export const folderPackPreview=(sessionId:string,episodeIds:string[],prompts:boolean)=>request<{sessionId:string;projectId:string;revision:string;episodes:FolderPackEpisode[]}>("POST",route(sessionId,"director-pack-preview"),{episodeIds,prompts});
 export const setFolderSegmentInputLock=(sessionId:string,input:{episodeId:string;segmentIds:string[];inputLocked:boolean;expected:Record<string,boolean>})=>request<FolderSnapshot>("POST",route(sessionId,"segment-input-lock"),input);

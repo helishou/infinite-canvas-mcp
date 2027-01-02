@@ -502,7 +502,11 @@ test("file episode split preserves exact authored source, selections and origina
     const originalScene=fs.readFileSync(path.join(root,epBase,"scenes/s2.json"),"utf8");
     const broken=JSON.parse(originalScene);broken.shots[0].sourceQuote="无法定位";delete broken.shots[0].sourceAnchor;
     put(epBase+"/scenes/s2.json",broken);assert.equal((await post(preview,input)).status,400);put(epBase+"/scenes/s2.json",originalScene);
-    const planned=await post(preview,input);assert.equal(planned.status,200,JSON.stringify(planned.data));
+    const wrongOrder=await post(preview,{...input,expectedTargetOrder:["c2","c1"]});
+    assert.equal(wrongOrder.status,409);assert.equal(wrongOrder.data.code,"FOLDER_EDIT_CONFLICT");
+    const planned=await post(preview,{...input,expectedTargetOrder:["c1","c2"]});assert.equal(planned.status,200,JSON.stringify(planned.data));
+    assert.deepEqual(planned.data.boundaries,[{from:{id:"c1",no:1,scene:1,label:"甲进门。"},to:{id:"c2",no:2,scene:2,label:"乙离开。"}}]);
+    Object.assign(input,{expectedTargetOrder:["c1","c2"]});
     assert.deepEqual(planned.data.groups.map((g:any)=>g.selectedVideos),[0,1]);assert.equal(planned.data.predictedNewVideoGenerations,0);
     const next=planned.data.groups[1].episodeId;
     assert.equal(fs.existsSync(path.join(root,"episodes",next)),false);

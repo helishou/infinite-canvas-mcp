@@ -249,12 +249,12 @@ try{
  console.log("Studio director pack import: independent local source, exact prompt, empty selections passed");
  const splitRoot=path.join(path.dirname(root),"split-project");
  initFolderProject(splitRoot,{id:"split-show",title:"Split fixture"});
- createFolderEpisode(splitRoot,"split-show",{episodeId:"split-ep",title:"Split original",expectedManifestHash:hashFolderFile(splitRoot,"project.json"),sourceText:"甲进门。乙离开。",sourceFormat:"script"});
+ createFolderEpisode(splitRoot,"split-show",{episodeId:"split-ep",title:"Split original",expectedManifestHash:hashFolderFile(splitRoot,"project.json"),sourceText:"甲进门。乙离开。丙经过。",sourceFormat:"script"});
  const splitPut=(file:string,v:unknown)=>fs.writeFileSync(path.join(splitRoot,file),typeof v==="string"?v:JSON.stringify(v,null,2)+"\n");
  const splitEp="episodes/split-ep";
- splitPut(splitEp+"/episode.json",{id:"split-ep",title:"Split original",sourceText:"甲进门。乙离开。",sourceFormat:"script",scenes:["scene1","scene2"]});
- splitPut(splitEp+"/script.md","甲进门。乙离开。");
- for(const [i,quote] of ["甲进门。","乙离开。"].entries()){
+ splitPut(splitEp+"/episode.json",{id:"split-ep",title:"Split original",sourceText:"甲进门。乙离开。丙经过。",sourceFormat:"script",scenes:["scene1","scene2","scene3"]});
+ splitPut(splitEp+"/script.md","甲进门。乙离开。丙经过。");
+ for(const [i,quote] of ["甲进门。","乙离开。","丙经过。"].entries()){
     const n=i+1;
     splitPut(splitEp+"/scenes/scene"+n+".json",{id:"scene"+n,shots:[{id:"shot"+n,duration:4,characters:[],sourceQuote:quote}],clips:[{id:"clip"+n,shotIds:["shot"+n]}]});
     splitPut(splitEp+"/prompts/clip"+n+".md","Prompt "+n);
@@ -267,8 +267,33 @@ try{
  await page.getByText("拆分本集",{exact:true}).click();
  const splitDialog=page.getByRole("dialog",{name:/拆分第 1 集/});
  await splitDialog.getByLabel("拆分切点").fill("1");
+ const initialSplitManifest=fs.readFileSync(path.join(splitRoot,splitEp,"episode.json"),"utf8");
+ const firstSplit=JSON.parse(initialSplitManifest);
+ // Change the same session while the modal is still open. Both old and new
+ // identity cuts would be valid, so backend's old stable ID alone is unsafe.
+ splitPut(splitEp+"/episode.json",{...firstSplit,scenes:["scene2","scene1","scene3"],sourceText:"乙离开。甲进门。丙经过。"});
+ splitPut(splitEp+"/script.md","乙离开。甲进门。丙经过。");
+ await splitDialog.getByText("正式剧情段顺序已变化，请核对当前切点",{exact:true}).waitFor({timeout:20000});
+ assert.equal(await splitDialog.getByLabel("拆分切点").inputValue(),"1");
+ assert.equal(await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).isEnabled(),false);
+ assert.match(await splitDialog.locator("[data-studio-episode-split-boundaries]").innerText(),/第 1 段（场1 · 乙离开。） 与 第 2 段（场2 · 甲进门。）/);
+ await splitDialog.getByRole("button",{name:"使用当前段顺序",exact:true}).click();
+ const recheck=page.waitForResponse(r=>r.url().includes("/episodes/split-preview")&&r.request().method()==="POST");
+ await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).click();
+ const reviewResponse=await recheck;
+ assert.equal(reviewResponse.status(),200);
+ assert.deepEqual((await reviewResponse.json()).groups[0].targetIds,["clip2"]);
+ assert.deepEqual(reviewResponse.request().postDataJSON().expectedTargetOrder,["clip2","clip1","clip3"]);
+ await splitDialog.locator("[data-studio-episode-split-review]").waitFor();
+ // A fresh formal edit invalidates even an already displayed preview.
+ splitPut(splitEp+"/episode.json",initialSplitManifest);
+ splitPut(splitEp+"/script.md","甲进门。乙离开。丙经过。");
+ await splitDialog.getByText("正式剧情段顺序已变化，请核对当前切点",{exact:true}).waitFor({timeout:20000});
+ assert.equal(await splitDialog.locator("[data-studio-episode-split-review]").count(),0);
+ await splitDialog.getByRole("button",{name:"使用当前段顺序",exact:true}).click();
  await splitDialog.getByRole("button",{name:"预览拆分",exact:true}).click();
  await splitDialog.locator("[data-studio-episode-split-review]").waitFor();
+ assert.match(await splitDialog.locator("[data-studio-episode-split-boundary]").innerText(),/第 1 段（场1 · 甲进门。） 与 第 2 段（场2 · 乙离开。）/);
  const responseSplit=page.waitForResponse(r=>r.url().includes("/episodes/split-apply")&&r.request().method()==="POST");
  await splitDialog.getByRole("button",{name:"确认拆分",exact:true}).click();
  const splitResponse=await responseSplit,splitResult=await splitResponse.json();

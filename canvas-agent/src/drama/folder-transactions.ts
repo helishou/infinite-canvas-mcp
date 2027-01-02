@@ -1143,7 +1143,7 @@ export function importFolderDirectorPack(root:string,projectId:string,r:FolderPa
     });
 }
 
-export type FolderEpisodeSplitRequest={episodeId:string;afterTargetIds:string[];titles?:string[]};
+export type FolderEpisodeSplitRequest={episodeId:string;afterTargetIds:string[];titles?:string[];expectedTargetOrder?:string[]};
 type SplitGroup={episodeId:string;episodeNumber:number;title:string;targetIds:string[];selectedVideos:number};
 type SplitStage={episodeId:string;files:Record<string,string>};
 type FolderEpisodeSplitPlan={version:1;kind:"episode-split";id:string;projectId:string;request:FolderEpisodeSplitRequest;groups:SplitGroup[];inputs:Record<string,string>;postHashes?:Record<string,string>;changes:FolderStructuralChange[];stages:SplitStage[];historyPins:Record<string,string>};
@@ -1221,6 +1221,7 @@ function buildFolderEpisodeSplit(root:string,before:FolderProject,r:FolderEpisod
     if(Object.keys(source).some(file=>/^story\/chapters\/[0-9]+.*\.md$/.test(file))&&Object.values(before.episodes).some(row=>!row.legacyEpisodeId&&row.sourceText===undefined&&row.sourceChapterFiles===undefined))throw Error("其他分集仍依赖按位置关联原文，请先确认章节归属");
     if(Object.keys(ep).some(k=>["packImportOperationId","packImportReceipt"].includes(k)))throw Error("该集带有导演包导入回执，暂不拆分");
     const all=ep.scenes.flatMap(id=>ep.sceneRecords[id].clips.map(c=>({clip:c,sceneId:id})));
+    if(r.expectedTargetOrder&&canonicalProduction(r.expectedTargetOrder)!==canonicalProduction(all.map(row=>row.clip.id)))throw new FolderEditConflict(["正式剧情段顺序已变化，请重新核对切点"]);
     if(ep.scenes.some(id=>!ep.sceneRecords[id].clips.length))throw Error("分集存在空场次，先分配或确认其归属后再拆集");
     if(!r.afterTargetIds.length||new Set(r.afterTargetIds).size!==r.afterTargetIds.length)throw Error("请选择有效剧情段切点");
     const cuts=r.afterTargetIds.map(id=>all.findIndex(c=>c.clip.id===id)+1);
@@ -1303,7 +1304,20 @@ export function previewFolderEpisodeSplit(root:string,projectId:string,r:FolderE
     if(p.project.id!==projectId)throw Error("Project identity changed");
     assertIdle(p,r.episodeId);
     const plan=buildFolderEpisodeSplit(root,p,r);
-    return {sourceEpisodeId:r.episodeId,planHash:plan.id,groups:plan.groups,blockedIssues:[],predictedNewVideoGenerations:0 as const};
+    const ep=p.episodes[r.episodeId];
+    const rows=ep.scenes.flatMap((sceneId,sceneIndex)=>{
+        const scene=ep.sceneRecords[sceneId];
+        return scene.clips.map(clip=>{
+            const shot=scene.shots.find(row=>row.id===clip.shotIds[0]);
+            const label=[shot?.title,shot?.sourceQuote,shot?.visual].find(value=>typeof value==="string"&&value.trim());
+            return {id:clip.id,scene:sceneIndex+1,label:typeof label==="string"?label.trim().slice(0,80):""};
+        });
+    }).map((row,index)=>({...row,no:index+1}));
+    const boundaries=r.afterTargetIds.map(id=>{
+        const index=rows.findIndex(row=>row.id===id);
+        return {from:rows[index],to:rows[index+1]};
+    });
+    return {sourceEpisodeId:r.episodeId,planHash:plan.id,groups:plan.groups,boundaries,blockedIssues:[],predictedNewVideoGenerations:0 as const};
 }
 
 const splitPlanName=(id:string)=>"episode-split-"+id+".json";
