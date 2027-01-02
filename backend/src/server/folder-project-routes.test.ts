@@ -364,6 +364,13 @@ test("folder membership removes only the active manifest entry, restores stable 
     const request={episodeId:"a",expectedManifestHash:sceneBefore.sha256,action:"retire",confirmText:"第 1 集"};
     assert.equal((await post(route,request)).status,400);active=false;
     assert.equal((await post(route,{...request,confirmText:"第 2 集"})).status,400);
+    const epFile=opened.data.files.find((f:any)=>f.file==="episodes/a/episode.json");
+    const archived=await post(base+"/episodes/archive",{episodeId:"a",expectedHash:epFile.sha256,archived:true});assert.equal(archived.status,200);
+    assert.equal((await post(route,request)).status,400);
+    const unlocked=await post(base+"/episodes/archive",{episodeId:"a",expectedHash:archived.data.files.find((f:any)=>f.file==="episodes/a/episode.json").sha256,archived:false});assert.equal(unlocked.status,200);
+    // The explicit archive action records its own operation identity. Only
+    // compare membership effects from this new baseline.
+    preserved[0]=["episodes/a/episode.json",fs.readFileSync(path.join(root,"episodes/a/episode.json"),"utf8")];
     assert.equal((await post(base+"/save",{file:"project.json",baseline:sceneBefore.text,baselineHash:sceneBefore.sha256,text:JSON.stringify({...JSON.parse(sceneBefore.text),episodes:["b"]})})).status,400);
     const removed=await post(route,request);assert.equal(removed.status,200,JSON.stringify(removed.data));assert.deepEqual(removed.data.project.episodes,["b"]);assert.equal(removed.data.project.retiredEpisodes[0].id,"a");
     assert.equal((await post(route,request)).data.receipt.writes,0);
@@ -373,4 +380,76 @@ test("folder membership removes only the active manifest entry, restores stable 
     assert.equal((await post(route,restore)).data.receipt.writes,0);assert.equal((await post(route,request)).status,409);
     for(const [file,text] of preserved)assert.equal(fs.readFileSync(path.join(root,file),"utf8"),text,file);
     assert.equal(restored.data.episodes.a.selections.clip.file,"media/videos/video.mp4");
+});
+
+test("director pack imports into native empty episode without rewriting existing data, preserves ordered Pictures and exact frame timing, and replays safely",async t=>{
+    const tmp=fs.mkdtempSync(path.join(os.tmpdir(),"folder-pack-")),root=path.join(tmp,"show");t.after(()=>fs.rmSync(tmp,{recursive:true,force:true}));
+    initFolderProject(root,{id:"show",title:"Fixture"});
+    const put=(file:string,value:unknown)=>{const dest=path.join(root,file);fs.mkdirSync(path.dirname(dest),{recursive:true});fs.writeFileSync(dest,typeof value==="string"?value:JSON.stringify(value));};
+    put("project.json",{formatVersion:1,id:"show",title:"Fixture",episodes:["a","b","c"]});
+    for(const id of ["a","b","c"]){
+        put("episodes/"+id+"/episode.json",{id,title:id,scenes:[],sourceText:"原文 "+id,sourceFormat:"script"});
+        put("episodes/"+id+"/script.md","Original "+id);put("episodes/"+id+"/selections.json",{});
+    }
+    put("episodes/b/episode.json",{id:"b",title:"b",scenes:["sc"],sourceText:"旧原文",sourceFormat:"script"});
+    put("episodes/b/scenes/sc.json",{id:"sc",shots:[{id:"shot",duration:3,characters:[]}],clips:[{id:"old",shotIds:["shot"]}]});
+    put("episodes/b/prompts/old.md","Old prompt");put("episodes/b/selections.json",{old:{file:"media/videos/old.mp4"}});
+    put("media/videos/old.mp4","old media");put("assets/characters/existing/asset.json",{id:"existing",name:"Existing",kind:"character",defaultLook:"main",looks:{main:{}}});
+    const preserved=["episodes/b/episode.json","episodes/b/script.md","episodes/b/scenes/sc.json","episodes/b/prompts/old.md","episodes/b/selections.json","media/videos/old.mp4","assets/characters/existing/asset.json"].map(f=>[f,fs.readFileSync(path.join(root,f),"utf8")] as const);
+    const app=express();app.use(express.json());registerFolderProjectRoutes(app,{token:"test"});
+    const server=app.listen(0,"127.0.0.1");await once(server,"listening");t.after(()=>{server.closeAllConnections();server.close();});
+    const url="http://127.0.0.1:"+(server.address() as any).port+"/folder-projects";
+    const post=async(route:string,body:unknown,token="test")=>{const r=await fetch(url+route,{method:"POST",headers:{authorization:"Bearer "+token,"content-type":"application/json","connection":"close"},body:JSON.stringify(body)});return {status:r.status,data:await r.json()};};
+    const opened=await post("/open",{directory:root});assert.equal(opened.status,200);
+    const {createHash}=await import("node:crypto"),sharp=(await import("sharp")).default;
+    const pic=async(role:string,color:string)=>{
+        const bytes=await sharp({create:{width:4,height:4,channels:3,background:color}}).png().toBuffer();
+        return {role,extension:"png",sha256:createHash("sha256").update(bytes).digest("hex"),base64:bytes.toString("base64")};
+    };
+    const images=[await pic("prop","#123456"),await pic("scene","#654321"),await pic("character_identity","#334455")];
+    const shot=(frames:number,text:string)=>({frames,title:"shot",visual:text,action:"",camera:{framing:"MS"},dialogues:[{speaker:"讲师",text:"你好"}],imagePrompt:"",videoPrompt:""});
+    const segments=[{id:"first",prompt:"<Picture 1> and <Picture 2> and <Picture 3>",frames:48,sceneIndex:0,sceneName:"Village",shots:[shot(25,"one"),shot(23,"two")],tailFrame:false,motionContext:false,videoContinuation:false,pictures:images},
+        {id:"second",prompt:"Next",frames:72,sceneIndex:0,sceneName:"Village",shots:[shot(72,"three")],tailFrame:true,motionContext:false,videoContinuation:false,pictures:[]}];
+    const basis=(id:string)=>opened.data.files.find((f:any)=>f.file==="episodes/"+id+"/episode.json").sha256;
+    const endpoint="/"+opened.data.sessionId+"/director-pack-import",input={episodeId:"a",expectedHash:basis("a"),packName:"Director pack",prompts:true,fps:24,size:"864x480",segments};
+    assert.equal((await post(endpoint,input,"bad")).status,403);
+    assert.equal((await post(endpoint,{...input,episodeId:"b",expectedHash:basis("b")})).status,400);
+    assert.equal((await post(endpoint,{...input,segments:[{...segments[0],pictures:[{...images[0],base64:images[1].base64}]}]})).status,400);
+    assert.equal((await post(endpoint,{...input,segments:[{...segments[0],pictures:[{...images[0],role:"motion_reference"}]}]})).status,400);
+    assert.equal(Object.keys(fs.readdirSync(path.join(root,"assets/props"))).length,0);
+    const firstRefs=await post(endpoint,{...input,prompts:false});assert.equal(firstRefs.status,200,JSON.stringify(firstRefs.data));
+    assert.equal(firstRefs.data.receipt.uploaded,3);
+    // Fail exactly at the episode commit boundary after staging the sources.
+    // Node's filesystem mock observes the real request and writes, not a fake
+    // import service. The original episode still opens; retry publishes once.
+    const originalRename=fs.renameSync;let faulted=false;
+    t.mock.method(fs,"renameSync",((from:any,to:any)=>{
+        if(!faulted&&String(to)===path.join(root,"episodes/a/episode.json")){faulted=true;throw Object.assign(Error("fixture interrupted publication"),{code:"EPERM"});}
+        return originalRename(from,to);
+    }) as typeof fs.renameSync);
+    const interrupted=await post(endpoint,input);assert.equal(interrupted.status,400);assert.equal(faulted,true);
+    t.mock.restoreAll();
+    const staged=await post("/open",{directory:root});assert.equal(staged.status,200);assert.deepEqual(staged.data.episodes.a.scenes,[]);
+    const imported=await post(endpoint,input);assert.equal(imported.status,200,JSON.stringify(imported.data));
+    assert.equal(Object.keys(imported.data.assets).length,Object.keys(firstRefs.data.assets).length);
+    assert.deepEqual([imported.data.receipt.clips,imported.data.receipt.shots,imported.data.receipt.uploaded],[2,3,3]);assert.equal(imported.data.mediaSubmitted,false);
+    const ep=imported.data.episodes.a,scene=ep.sceneRecords[ep.scenes[0]],ids=scene.clips.map((c:any)=>c.id);
+    assert.equal(ep.sourceText,"原文 a");assert.equal(ep.script,"Original a");assert.deepEqual(ep.selections,{});
+    assert.equal(ep.prompts[ids[0]],segments[0].prompt);assert.deepEqual(scene.shots.map((s:any)=>s.duration),[25/24,23/24,3]);
+    assert.equal(scene.shots[0].dialogues[0].text,"你好");assert.equal(scene.clips[0].videoSize,"864x480");assert.equal(ep.boundaries[0].from,ids[0]);assert.equal(ep.boundaries[0].to,ids[1]);assert.equal(ep.boundaries[0].tailFrame,true);
+    const refs=imported.data.references.find((r:any)=>r.clipId===ids[0]);
+    assert.deepEqual(refs.references.map((r:any)=>[r.role,r.sha256]),images.map(p=>[p.role,p.sha256]));
+    assert.deepEqual(refs.issues,[]);
+    for(const [i,r] of refs.references.entries())assert.equal(fs.readFileSync(path.join(root,r.file)).toString("base64"),images[i].base64);
+    assert.equal((await post(endpoint,input)).data.receipt.writes,0);
+    const onlyRefs={...input,episodeId:"b",expectedHash:basis("b"),prompts:false};
+    const catalog=await post(endpoint,onlyRefs);assert.equal(catalog.status,200,JSON.stringify(catalog.data));assert.equal(catalog.data.receipt.clips,0);assert.equal(catalog.data.receipt.uploaded,3);
+    assert.equal((await post(endpoint,onlyRefs)).data.receipt.writes,0);
+    for(const [file,text] of preserved)assert.equal(fs.readFileSync(path.join(root,file),"utf8"),text,file);
+    const changedPrompt="episodes/a/prompts/"+ids[0]+".md";
+    put(changedPrompt,"Later authored edit");
+    assert.equal((await post(endpoint,input)).status,409);
+    assert.equal(fs.readFileSync(path.join(root,changedPrompt),"utf8"),"Later authored edit");
+    const draft=await post(endpoint,{...input,episodeId:"c",expectedHash:basis("c"),segments:segments.map(s=>({...s,pictures:[]}))});
+    assert.equal(draft.status,200,JSON.stringify(draft.data));assert.equal(draft.data.references.filter((r:any)=>r.episodeId==="c"&&r.issues.length).length,1);
 });

@@ -38,3 +38,16 @@ test("media only and prompt only do not fetch unrequested files or invent an inp
     const fractional=structuredClone(ep);fractional.clips[0].shots[0].duration=1.001;
     await assert.rejects(buildFolderDirectorPack(fractional,{media:false,prompts:true},async()=>png),/帧数/);
 });
+
+test("import preparation preserves original frames, order, bytes, and literal prompt without model calls",async()=>{
+    const {folderDirectorPackRequest}=await import("./folder-director-pack");
+    const pack=await buildFolderDirectorPack(ep,{media:true,prompts:true},async r=>r.file==="room"?png:jpg);
+    const options={media:true,prompts:true,packName:"Test",episodeId:"empty",expectedHash:"a".repeat(64)};
+    const wire=await folderDirectorPackRequest(zipToPack(packToZip(pack)),options);
+    assert.deepEqual(wire.segments[0].shots.map(s=>s.frames),[25,23]);
+    assert.equal(wire.segments[0].prompt,ep.clips[0].prompt);
+    assert.deepEqual(wire.segments[0].pictures.map(p=>[p.role,p.base64]),[["scene",Buffer.from(png).toString("base64")],["character_identity",Buffer.from(jpg).toString("base64")]]);
+    assert.equal(wire.segments[1].motionContext,true);
+    pack.timeline.segments[0].negativePrompt="Must not be lost";
+    await assert.rejects(folderDirectorPackRequest(pack,options),/负面提示词/);
+});

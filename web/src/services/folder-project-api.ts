@@ -48,6 +48,7 @@ export type FolderPackEpisode={episodeId:string;title:string;fpsNum:number;fpsDe
     clipId:string;sceneId:string;shots:Array<Record<string,unknown>&{duration:number}>;prompt:string;
     references:Array<Picture&{role:string}>;incomingBoundary?:{from:string;to:string;tailFrame:boolean;motionContext:boolean;videoContinuation?:boolean};size?:string;
 }>};
+export const importFolderPack=(sessionId:string,input:Awaited<ReturnType<typeof import("@/lib/folder-director-pack").folderDirectorPackRequest>>)=>request<FolderSnapshot&{receipt:{clips:number;shots:number;uploaded:number;writes:number;mediaSubmitted:false}}>("POST",route(sessionId,"director-pack-import"),input);
 export const folderPackPreview=(sessionId:string,episodeIds:string[],prompts:boolean)=>request<{sessionId:string;projectId:string;revision:string;episodes:FolderPackEpisode[]}>("POST",route(sessionId,"director-pack-preview"),{episodeIds,prompts});
 export const setFolderSegmentInputLock=(sessionId:string,input:{episodeId:string;segmentIds:string[];inputLocked:boolean;expected:Record<string,boolean>})=>request<FolderSnapshot>("POST",route(sessionId,"segment-input-lock"),input);
 export const setFolderSegmentArchive=(sessionId:string,input:{episodeId:string;segmentIds:string[];archived:boolean;expected:Record<string,boolean>})=>request<FolderSnapshot>("POST",route(sessionId,"segment-archive"),input);

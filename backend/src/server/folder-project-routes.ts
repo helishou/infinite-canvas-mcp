@@ -4,6 +4,7 @@ import type { Stores } from "../stores/index.js";
 import {resolveDirectingRules} from "@basketikun/canvas-agent/drama/directing-rules";
 import {auditFolderRhythm} from "@basketikun/canvas-agent/drama/folder-rhythm-audit";
 import fs from "node:fs";
+import sharp from "sharp";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Express, Request, Response } from "express";
@@ -11,7 +12,7 @@ import { z } from "zod";
 import { readFolderProject, initFolderProject, resolveFolderPath, hashFolderFile, folderProjectSchema, folderSavedVideoModel, folderIdSchema, folderIdPathRegExp, FolderValidationError, type FolderSourceText } from "@basketikun/canvas-agent/drama/folder-project";
 import {folderContinuity} from "@basketikun/canvas-agent/drama/folder-continuity";
 import { validateFolderReferences, resolveFolderReferences, previewFolderLook, previewFolderScene } from "@basketikun/canvas-agent/drama/folder-references";
-import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode, batchCreateFolderEpisodes, changeFolderEpisodeMembership, setFolderEpisodeArchived } from "@basketikun/canvas-agent/drama/folder-transactions";
+import { buildFolderEditPlan, applyFolderEditPlan, isEditableFolderSource, FolderEditConflict, checkpointFolderEditSnapshot, createFolderEpisode, batchCreateFolderEpisodes, changeFolderEpisodeMembership, setFolderEpisodeArchived, importFolderDirectorPack } from "@basketikun/canvas-agent/drama/folder-transactions";
 import {listFolderEditSnapshots,diffFolderEditSnapshot,previewFolderMissingRestore,applyFolderMissingRestore} from "@basketikun/canvas-agent/drama/folder-edit-history";
 import {listFolderQualityReviews,recordFolderQualityReview} from "@basketikun/canvas-agent/drama/folder-quality-review";
 import { mergeFolderSource } from "@basketikun/canvas-agent/drama/folder-source-merge";
@@ -465,6 +466,34 @@ export function registerFolderProjectRoutes(app:Express,config:{token:string;req
             // picture URLs; no file contents are returned in this JSON.
             const view=snapshot(s,p);
             res.json({ok:true,sessionId:s.token,projectId:p.project.id,revision:view.revision,episodes,mediaSubmitted:false});
+        }catch(error){handle(res,error);}
+    });
+    app.post(base+"/:sessionId/director-pack-import",async(req,res)=>{
+        try{
+            const s=sessionOf(req),digest=z.string().regex(/^[a-f0-9]{64}$/);
+            const picture=z.object({role:z.string(),sha256:digest,extension:z.enum(["png","jpg","webp"]),base64:z.string().min(1)}).strict();
+            const shot=z.object({frames:z.number().int().positive(),title:z.string(),visual:z.string(),action:z.string(),camera:z.unknown(),dialogues:z.array(z.object({speaker:z.string(),text:z.string()}).strict()),imagePrompt:z.string(),videoPrompt:z.string()}).strict();
+            const input=z.object({episodeId:folderIdSchema,expectedHash:digest,packName:z.string().trim().min(1),prompts:z.boolean(),fps:z.number().int().positive(),size:z.string().regex(/^[1-9]\d*x[1-9]\d*$/),segments:z.array(z.object({
+                id:z.string().min(1),prompt:z.string(),frames:z.number().int().nonnegative(),sceneIndex:z.number().int().nonnegative(),sceneName:z.string(),shots:z.array(shot),
+                tailFrame:z.boolean(),motionContext:z.boolean(),videoContinuation:z.boolean(),pictures:z.array(picture),
+            }).strict()).min(1)}).strict().parse(req.body);
+            // Decode and verify all media before any disk publication. Existing
+            // Backend JSON body limit also bounds the total encoded request.
+            const segments=[];
+            for(const segment of input.segments){
+                const pictures=[];
+                for(const {base64,...pic} of segment.pictures){
+                    const bytes=Buffer.from(base64,"base64");
+                    if(bytes.toString("base64")!==base64||createHash("sha256").update(bytes).digest("hex")!==pic.sha256)throw Error("Reference image digest mismatch");
+                    const image=sharp(bytes,{failOn:"warning"}),meta=await image.metadata();
+                    if(meta.format!==(pic.extension==="jpg"?"jpeg":pic.extension))throw Error("Reference image format mismatch");
+                    await image.stats();
+                    pictures.push({...pic,bytes});
+                }
+                segments.push({...segment,shots:segment.shots.map(shot=>({...shot,camera:shot.camera})),pictures});
+            }
+            const receipt=importFolderDirectorPack(s.root,s.projectId,{...input,segments},assertEpisodeIdle);
+            res.json({ok:true,...snapshot(s,load(s,true)),receipt});
         }catch(error){handle(res,error);}
     });
     // Both flags are persisted on the same formal Clip. Archive is only a

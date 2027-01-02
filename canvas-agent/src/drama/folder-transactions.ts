@@ -2,11 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import {createHash, randomUUID} from "node:crypto";
-import {folderAssetRelativePath,folderEpisodeSchema,folderProjectSchema,hashFolderFile, readFolderProject, resolveFolderPath, type FolderProject} from "./folder-project.js";
+import {folderAssetRelativePath,folderAssetSchema,folderSceneSchema,folderEpisodeSchema,folderProjectSchema,hashFolderFile, readFolderProject, resolveFolderPath, type FolderProject} from "./folder-project.js";
 import {folderIdPathRegExp,isFolderId} from "./folder-id.js";
 import {EPISODE_SOURCE_CHARS,MAX_CHAPTERS_PER_EPISODE,groupChaptersIntoEpisodes,episodeTitleForGroup} from "./chapter-episodes.js";
 import {recordFolderEditSnapshot,listFolderEditSnapshots} from "./folder-edit-history.js";
 import {canonicalProduction} from "./production-canonical.js";
+import {resolveFolderReferences,validateFolderReferences} from "./folder-references.js";
 import {assertFolderInputLocks,assertFolderEpisodeArchives} from "./folder-input-lock.js";
 
 export type FolderFileChange = {path:string;beforeSha256:string;after:string};
@@ -637,6 +638,7 @@ export function changeFolderEpisodeMembership(root:string,expectedProjectId:stri
         if(ambiguous)throw Error("Original chapter ownership is not explicit; bind chapter files before changing episode membership");
         if(action==="retire"){
             if(index<0||order.length<=1)throw Error("Cannot remove the last or unknown active episode");
+            if(before.episodes[episodeId].archivedAt)throw Error("分集已归档，请先取消归档再移出");
             if(String(request.confirmText??"").replace(/\s/g,"")!==`第${index+1}集`)throw Error("Episode confirmation does not match its current number");
             assertIdle(before,episodeId);
             retired.push({id:episodeId,title:before.episodes[episodeId].title,position:index,operationId,retiredAt:new Date().toISOString()});order.splice(index,1);
@@ -955,5 +957,182 @@ export function adoptFolderAssetImage(root:string,input:FolderAssetImageInput):F
         const result=applyLockedFolderEditPlan(root,plan,undefined,{...receipt,commit});
         if(result.status!=="applied")commit();
         return receipt;
+    });
+}
+
+/** MMX v1 has ordered Clip Pictures, but no shared entity IDs or per-Shot
+ * role bindings. Import as distinctly named, locally scoped Pictures; never
+ * merge a character by filename or invent original chapter text. Existing
+ * formal episodes cannot be overwritten. */
+export type FolderPackImportRequest={
+    episodeId:string;expectedHash:string;packName:string;prompts:boolean;
+    fps:number;size:string;
+    segments:Array<{id:string;prompt:string;frames:number;sceneIndex:number;sceneName:string;
+        shots:Array<{frames:number;title:string;visual:string;action:string;camera:unknown;dialogues:Array<{speaker:string;text:string}>;imagePrompt:string;videoPrompt:string}>;
+        tailFrame:boolean;motionContext:boolean;videoContinuation:boolean;
+        pictures:Array<{role:string;sha256:string;extension:"png"|"jpg"|"webp";bytes:Buffer}>}>;
+};
+export function importFolderDirectorPack(root:string,projectId:string,r:FolderPackImportRequest,assertIdle:(p:FolderProject,id:string)=>void){
+    const json=(x:unknown)=>JSON.stringify(x,null,2)+"\n";
+    if(!isFolderId(r.episodeId)||!hex(r.expectedHash)||!r.packName.trim()||!Number.isSafeInteger(r.fps)||r.fps<1||!/^[1-9]\d*x[1-9]\d*$/.test(r.size)||!r.segments.length)throw Error("Invalid director pack");
+    for(const s of r.segments)for(const pic of s.pictures)if(!Buffer.isBuffer(pic.bytes)||!hex(pic.sha256)||sha(pic.bytes)!==pic.sha256||!["png","jpg","webp"].includes(pic.extension))throw Error("Picture bytes mismatch");
+    const {expectedHash,...content}=r;
+    const op=sha(canonicalProduction([projectId,{...content,segments:r.segments.map(s=>({...s,pictures:s.pictures.map(({bytes,...pic})=>pic)}))}]));
+    const makeId=(...v:unknown[])=>"pack-"+sha(canonicalProduction([op,...v])).slice(0,32);
+    const base="episodes/"+r.episodeId,file=base+"/episode.json";
+    return withFolderLock(root,op,()=>{
+        if(pendingFolderJournals(root).length)throw Error("An unfinished folder transaction exists");
+        const before=readFolderProject(root,{includeSourceFiles:true}),ep=before.episodes[r.episodeId];
+        if(before.project.id!==projectId||!ep)throw Error("Unknown episode or changed project");
+        if(ep.archivedAt)throw Error("分集已归档，只读");
+        const snapshotHistory=listFolderEditSnapshots(root).filter(x=>x.operationId===op);
+        const completed=r.prompts&&ep.packImportOperationId===op;
+        if(completed){
+            const stored=ep.packImportReceipt as {files?:Record<string,string>}|undefined;
+            if(!stored?.files||Object.entries(stored.files).some(([name,digest])=>before.inputHashes[name]!==digest))throw new FolderEditConflict([file]);
+            if(!snapshotHistory.some(x=>x.kind==="after"))recordFolderEditSnapshot(root,before,{kind:"after",operationId:op});
+            return {clips:r.segments.length,shots:r.segments.reduce((n,s)=>n+s.shots.length,0),uploaded:r.segments.reduce((n,s)=>n+s.pictures.length,0),writes:0,mediaSubmitted:false as const};
+        }
+        if(before.inputHashes[file]!==expectedHash)throw new FolderEditConflict([file]);
+        if(r.prompts&&(ep.scenes.length||Object.keys(ep.selections).length||ep.boundaries?.length))throw Error("这一集已有制作内容，请新建空集导入；也可仅导入参考图");
+        if(r.prompts){
+            assertIdle(before,r.episodeId);
+            const history=path.join(root,".canvas","history",r.episodeId),historyEntry=fs.lstatSync(history,{throwIfNoEntry:false});
+            if(historyEntry&&(!historyEntry.isDirectory()||historyEntry.isSymbolicLink()||fs.readdirSync(history).length))throw Error("当前集存在历史制作记录，不能覆盖，请新建空集");
+        }
+        const assets:Array<{asset:ReturnType<typeof folderAssetSchema.parse>;picture:FolderPackImportRequest["segments"][number]["pictures"][number]}>=[],scenes:ReturnType<typeof folderSceneSchema.parse>[]=[];
+        const scenePaths:Record<string,string>={},promptPaths:Record<string,string>={},boundaries:NonNullable<typeof ep.boundaries>=[];
+        const ids=new Set<string>();
+        for(const [i,s] of r.segments.entries()){
+            if(!s.id.trim()||ids.has(s.id))throw Error("Duplicate or missing pack segment identity");ids.add(s.id);
+            if(r.prompts&&(!s.prompt.trim()||!Number.isSafeInteger(s.frames)||s.frames<=0||s.frames/r.fps>15||!s.shots.length||
+                s.shots.some(x=>!Number.isSafeInteger(x.frames)||x.frames<=0)||s.shots.reduce((n,x)=>n+x.frames,0)!==s.frames))throw Error("第 "+(i+1)+" 段镜头帧数或提示词无效");
+            if(r.prompts&&i===0&&(s.tailFrame||s.motionContext||s.videoContinuation))throw Error("首段不能引用包外前置视频");
+            const clipId=makeId("clip",s.id),shotIds=s.shots.map((_,n)=>makeId("shot",s.id,n));
+            const pictures=s.pictures.map((pic,j)=>{
+                // Unknown roles and standalone body/turnaround have no honest
+                // equivalent in the current file Picture contract. Ref-only
+                // import keeps them as unbound catalog pictures with source role.
+                if(r.prompts&&!["scene","character_identity","prop"].includes(pic.role))throw Error("第 "+(i+1)+" 段 Picture "+(j+1)+" 的角色不能无损映射；请仅导入参考图，后续明确归属");
+                const kind=pic.role==="scene"?"scene":pic.role==="character_identity"?"character":"prop",pictureIdentity=sha(canonicalProduction([projectId,r.episodeId,r.packName,s.id,j,pic.role,pic.sha256])),id="pack-picture-"+pictureIdentity.slice(0,32),name=r.packName+" · "+r.episodeId+" · 段"+(i+1)+" 图"+(j+1)+" "+pictureIdentity.slice(0,8);
+                const asset=folderAssetSchema.parse({id,name,kind,defaultLook:"main",looks:{main:{[kind==="character"?"portrait":"main"]:"picture."+pic.extension}},
+                    importedPicture:{segmentId:s.id,picture:j+1,role:pic.role,sha256:pic.sha256}});
+                assets.push({asset,picture:pic});
+                return {assetId:id,kind,purpose:kind==="character"?"identity":kind==="scene"?"environment":"prop",role:pic.role,sha256:pic.sha256};
+            });
+            if(!r.prompts)continue;
+            if(pictures.filter(p=>p.kind==="scene").length>1)throw Error("第 "+(i+1)+" 段含多张独立场景图，缺少逐镜绑定证据");
+            // A Clip-level Picture list is attached to its first Shot, the
+            // same migration convention used for unassigned old Pictures.
+            // No per-Shot character identity is inferred from prose.
+            const scene=scenes.at(-1)?.packSceneIndex===s.sceneIndex&&scenes.at(-1)?.scene_name===s.sceneName?scenes.at(-1)!:folderSceneSchema.parse({id:makeId("scene",i),packSceneIndex:s.sceneIndex,scene_name:s.sceneName,shots:[],clips:[]});
+            if(scenes.at(-1)!==scene)scenes.push(scene);
+            const shots=s.shots.map((x,n)=>({id:shotIds[n],duration:x.frames/r.fps,title:x.title,visual:x.visual,action:x.action,camera:x.camera,dialogues:x.dialogues,imagePrompt:x.imagePrompt,videoPrompt:x.videoPrompt,
+                characters:n===0?pictures.filter(p=>p.kind==="character").map(p=>({assetId:p.assetId,presentation:"visible"})):[],
+                ...(n===0&&pictures.some(p=>p.kind==="scene")?{scene:{assetId:pictures.find(p=>p.kind==="scene")!.assetId}}:{}),
+                props:n===0?pictures.filter(p=>p.kind==="prop").map(p=>({assetId:p.assetId})):[]}));
+            const clip={id:clipId,shotIds,videoSize:r.size,packSegmentId:s.id,...(pictures.length?{pictureOrder:pictures.map(p=>({assetId:p.assetId,purpose:p.purpose,shotIds:[shotIds[0]]}))}:{})};
+            const next=folderSceneSchema.parse({...scene,shots:[...scene.shots,...shots],clips:[...scene.clips,clip]});scenes[scenes.length-1]=next;
+            if(i>0)boundaries.push({from:makeId("clip",r.segments[i-1].id),to:clipId,tailFrame:s.tailFrame,motionContext:s.motionContext,videoContinuation:s.videoContinuation,reason:"导演包原承接设置"});
+            promptPaths[base+"/prompts/"+clipId+".md"]=s.prompt;
+        }
+        if(!r.prompts&&!assets.length)throw Error("资产包没有可导入的参考图");
+        for(const scene of scenes)scenePaths[base+"/scenes/"+scene.id+".json"]=json(scene);
+        const importedFiles=Object.fromEntries([...Object.entries({...scenePaths,...promptPaths}).map(([name,text])=>[name,sha(text)]),
+            ...assets.flatMap(({asset,picture})=>[[folderAssetRelativePath(asset)+"/asset.json",sha(json(asset))],[folderAssetRelativePath(asset)+"/picture."+picture.extension,picture.sha256]])]);
+        const nextEpisode=json(folderEpisodeSchema.parse({...JSON.parse(before.sourceFiles![file]),scenes:scenes.map(s=>s.id),boundaries,fps_num:r.fps,fps_den:1,packImportOperationId:op,packImportReceipt:{files:importedFiles}}));
+        // Prevalidate the entire intended formal graph in memory before writing
+        // any new file, including exact Picture ordering and roles.
+        const after:FolderProject={...before,project:{...before.project,formatVersion:2},assets:{...before.assets},episodes:{...before.episodes},inputHashes:{...before.inputHashes}};
+        for(const {asset,picture} of assets){
+            const imageFile=folderAssetRelativePath(asset)+"/picture."+picture.extension;
+            const existing=after.assets[asset.id];
+            if(existing&&(canonicalProduction(existing)!==canonicalProduction(asset)||after.inputHashes[imageFile]!==picture.sha256))throw new FolderEditConflict([asset.id]);
+            after.assets[asset.id]=asset;after.inputHashes[imageFile]=picture.sha256;
+        }
+        const assetNames=new Map<string,string>();
+        for(const asset of Object.values(after.assets)){
+            const name=asset.kind+"/"+asset.name.normalize("NFKC").trim().replace(/\s+/g," ").toLowerCase();
+            if(assetNames.has(name)&&assetNames.get(name)!==asset.id)throw Error("导入素材名称与现有资产冲突："+asset.name);
+            assetNames.set(name,asset.id);
+        }
+        const prompts=Object.fromEntries(Object.entries(promptPaths).map(([f,text])=>[path.basename(f,".md"),text]));
+        if(r.prompts){
+            after.episodes[r.episodeId]={...ep,...JSON.parse(nextEpisode),sceneRecords:Object.fromEntries(scenes.map(s=>[s.id,s])),prompts};
+            const rows=resolveFolderReferences(after).filter(x=>x.episodeId===r.episodeId);
+            for(const [i,row] of rows.entries()){
+                const want=r.segments[i].pictures.map(p=>[p.role,p.sha256]);
+                if(row.issues.length||canonicalProduction(row.references.map(p=>[p.role,p.sha256]))!==canonicalProduction(want))throw Error("导入参考图顺序无法核验：第 "+(i+1)+" 段");
+            }
+            if(rows.length!==r.segments.length)throw Error("导入分段数量不一致");
+            const checked=validateFolderReferences(after).filter(x=>x.episodeId===r.episodeId);
+            for(const [i,row] of checked.entries())if(r.segments[i].pictures.length&&row.issues.length)throw Error(row.issues.map(x=>x.message).join("; "));
+        }
+        for(const [relative,text] of Object.entries({...scenePaths,...promptPaths})){
+            const existing=fs.lstatSync(path.join(root,relative),{throwIfNoEntry:false});
+            if(existing&&(!existing.isFile()||existing.isSymbolicLink()||existing.nlink!==1||hashFolderFile(root,relative)!==sha(text)))throw new FolderEditConflict([relative]);
+        }
+        // All new assets are individually complete before publication and
+        // never replace existing content. A replay reuses exact assets/files.
+        // New scenes/prompts stay invisible until the episode manifest commits.
+        const beforeSnapshot=snapshotHistory.find(x=>x.kind==="before");
+        if(!beforeSnapshot)recordFolderEditSnapshot(root,before,{kind:"before",operationId:op});
+        let writes=0;
+        const ensureDir=(rel:string)=>{
+            let dir=path.resolve(root);
+            for(const part of rel.split("/")){
+                dir=path.join(dir,part);
+                const st=fs.lstatSync(dir,{throwIfNoEntry:false});
+                if(!st)fs.mkdirSync(dir);
+                else if(!st.isDirectory()||st.isSymbolicLink())throw Error("Unsafe import directory");
+            }
+            return dir;
+        };
+        const writeNew=(relative:string,bytes:Buffer)=>{
+            const dir=ensureDir(path.posix.dirname(relative)),dest=path.join(dir,path.basename(relative));
+            const existing=fs.lstatSync(dest,{throwIfNoEntry:false});
+            if(existing){if(!existing.isFile()||existing.isSymbolicLink()||existing.nlink!==1||hashFolderFile(root,relative)!==sha(bytes))throw new FolderEditConflict([relative]);return;}
+            const temp=path.join(dir,"."+randomUUID()+".tmp"),fd=fs.openSync(temp,"wx",0o600);
+            try{try{fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}fs.linkSync(temp,dest);fsyncDirectory(dir);writes++;}
+            finally{fs.unlinkSync(temp);}
+        };
+        for(const {asset,picture} of assets){
+            const relative=folderAssetRelativePath(asset),parent=ensureDir(path.posix.dirname(relative)),dest=path.join(root,relative);
+            if(fs.lstatSync(dest,{throwIfNoEntry:false})){
+                if(hashFolderFile(root,relative+"/asset.json")!==sha(json(asset))||hashFolderFile(root,relative+"/picture."+picture.extension)!==picture.sha256)throw new FolderEditConflict([relative]);
+                continue;
+            }
+            // Stage outside the enumerated asset root (readFolderProject reads
+            // every child directory there). Rename a complete new asset only.
+            const stage=fs.mkdtempSync(path.join(ensureDir(".canvas/cache"),"pack-asset-"));
+            for(const [name,bytes] of [["asset.json",Buffer.from(json(asset))],["picture."+picture.extension,picture.bytes]] as const){
+                const fd=fs.openSync(path.join(stage,name),"wx",0o600);try{fs.writeFileSync(fd,bytes);fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
+            }
+            fsyncDirectory(stage);
+            if(fs.readdirSync(parent).some(n=>n.toLowerCase()===asset.id.toLowerCase()))throw new FolderEditConflict([relative]);
+            fs.renameSync(stage,dest);fsyncDirectory(parent);writes++;
+        }
+        if(r.prompts){
+            for(const [relative,text] of Object.entries({...scenePaths,...promptPaths}))writeNew(relative,Buffer.from(text));
+            // Format 2 is required by an explicit Picture order; no authored
+            // old source bytes change except this documented format upgrade.
+            if(before.project.formatVersion===1&&assets.length){
+                const manifest=json(folderProjectSchema.parse({...before.project,formatVersion:2}));
+                replaceFolderSource(root,{path:"project.json",beforeSha256:before.inputHashes["project.json"],after:manifest});writes++;
+            }
+            const prospective=readFolderProject(root,{includeSourceFiles:true,textOverrides:{[file]:nextEpisode}});
+            assertFolderEpisodeArchives(before,prospective);assertFolderInputLocks(before,prospective);
+            const checked=validateFolderReferences(prospective).filter(x=>x.episodeId===r.episodeId);
+            for(const [i,row] of checked.entries()){
+                if(canonicalProduction(row.references.map(p=>[p.role,p.sha256]))!==canonicalProduction(r.segments[i].pictures.map(p=>[p.role,p.sha256])))throw Error("Imported Picture verification failed");
+                // Prompt-only packs may name absent Pictures. Retain their
+                // authoritative source as a draft; the existing preflight rejects it.
+                if(r.segments[i].pictures.length&&row.issues.length)throw Error(row.issues.map(x=>x.message).join("; "));
+            }
+            replaceFolderSource(root,{path:file,beforeSha256:expectedHash,after:nextEpisode});writes++;
+        }
+        const final=readFolderProject(root,{includeSourceFiles:true});
+        if(writes||!snapshotHistory.some(x=>x.kind==="after"))recordFolderEditSnapshot(root,final,{kind:"after",operationId:op});
+        return {clips:r.prompts?r.segments.length:0,shots:r.prompts?r.segments.reduce((n,s)=>n+s.shots.length,0):0,uploaded:assets.length,writes,mediaSubmitted:false as const};
     });
 }

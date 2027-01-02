@@ -45,3 +45,30 @@ export async function buildFolderDirectorPack(ep:FolderPackEpisode,options:{medi
     if(options.media)orderedPackGroups(pack);
     return pack;
 }
+
+/** v1 carries ordered Clip-level media, not a shared subject registry.
+ * Never infer identity from prose or filename. The local Backend checks
+ * the actual bytes again before publishing anything. */
+export async function folderDirectorPackRequest(pack:import("./director-pack").DirectorPack,options:{media:boolean;prompts:boolean;packName:string;episodeId:string;expectedHash:string}){
+    const {media,prompts,packName,episodeId,expectedHash}=options;
+    const {global,segments,output}=pack.timeline;
+    if(global.commonEnabled&&global.prompt.trim()||global.refs.length||global.refAudios.length||global.refVideos.length||segments.some(s=>s.refAudios.length||s.refVideos.length||s.negativePrompt.trim()))throw Error("此包含共享提示词、负面提示词或音视频参考，当前文件工程不能无损表达");
+    const shots=prompts?packStoryboard(pack.timeline):[],groups=media?orderedPackGroups(pack):[];
+    if(!prompts&&!groups.some(g=>g.images.length))throw Error("没有参考图可导入");
+    const rows=[];
+    for(const [i,segment] of segments.entries()){
+        const shotRows=shots.filter(s=>s.segmentId===segment.id);
+        if(prompts&&new Set(shotRows.map(s=>s.sceneIndex)).size!==1)throw Error("第 "+(i+1)+" 段跨场次，无法无损导入");
+        const pictures=[];
+        for(const picture of groups[i]?.images??[]){
+            const {extension}=packImageType(picture.bytes),sha=await crypto.subtle.digest("SHA-256",new Uint8Array(picture.bytes)),sha256=Array.from(new Uint8Array(sha),b=>b.toString(16).padStart(2,"0")).join("");
+            let binary="";
+            for(let offset=0;offset<picture.bytes.length;offset+=32768)binary+=String.fromCharCode(...picture.bytes.subarray(offset,offset+32768));
+            pictures.push({role:normalizeReferenceRole(picture.role),extension:extension==="jpeg"?"jpg":extension,sha256,base64:btoa(binary)});
+        }
+        rows.push({id:segment.id,prompt:segment.prompt,frames:segment.frameCount,sceneIndex:shotRows[0]?.sceneIndex??i,sceneName:shotRows[0]?.sceneName??"",
+            shots:shotRows.map(({durationFrames,title,visual,action,camera,dialogues,imagePrompt,videoPrompt})=>({frames:durationFrames,title,visual,action,camera,dialogues,imagePrompt,videoPrompt})),
+            tailFrame:segment.continuityFromPrev,motionContext:segment.motionContextFromPrev===true,videoContinuation:segment.videoContinuationFromPrev===true,pictures});
+    }
+    return {episodeId,expectedHash,packName,prompts,fps:output.fps,size:output.width+"x"+output.height,segments:rows};
+}

@@ -5,13 +5,15 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- File Studio MMX pack import uses the existing menu. Import Pictures into the local catalog or import the storyboard into an empty episode. Preserve exact image bytes/order/roles, shot frames, original source and historical videos. Clip-level Pictures have independent imported identities rather than guessed shared entities. Unsupported roles, standalone body Pictures, multiple scene Pictures, shared inputs or audio/video references are reported rather than silently converted. No generation is submitted; missing Pictures need review before execution.
+
 - Folder Studio episode archive is a separate reversible action. Verify completed/read-only status without altering selections or historical media, continuous review/export remains available, formal edits and new execution are blocked, including shared changes affecting the archived episode. Unresolved execution must be reconciled first. Explicit unarchive restores editing; the cooperative guard cannot prevent direct OS writes.
 
 - Folder Studio input locks protect the formal prompt, shot structure, resolved reference bytes and saved parameters across ordinary/structural edit plans, including shared look changes. Verify a blocked batch writes no formal input, unrelated edits and selection remain available, and explicit prompt save unlocks atomically. Direct OS file edits remain detectable rather than physically prohibited; locking does not validate historical media or suppress outdated evidence.
 
 - Continuous review: two Clips sharing the same selected media must play from their own beginning, including a manual return to a finished Clip; a newly loaded deck must preserve the chosen volume, mute state and rate.
 
-- File Studio asset-pack export uses the selected episodes, exact compiled prompts and digest-verified ordered Pictures in the existing MMX director-pack format. No source modification or model calls. Unsupported fractional FPS, mixed output sizes or non-frame-aligned shot timings are reported rather than silently converted; folder pack import is not yet supported.
+- File Studio asset-pack export uses the selected episodes, exact compiled prompts and digest-verified ordered Pictures in the existing MMX director-pack format. No source modification or model calls. Unsupported fractional FPS, mixed output sizes or non-frame-aligned shot timings are reported rather than silently converted; the original Studio can import packs into empty file episodes.
 
 - Folder Studio segment archive and restore use the formal file project, including batch actions. Archived Clips are hidden from the normal list, remain in the episode and preview, and do not invalidate selected video inputs.
 

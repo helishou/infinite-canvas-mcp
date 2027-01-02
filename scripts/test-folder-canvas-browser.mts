@@ -216,6 +216,34 @@ try{
  assert.equal(timeline.segments[0].prompt,initialPrompt);
  assert.deepEqual(Buffer.from(packed["asset_groups/01/Picture1.png"]),fs.readFileSync(path.join(root,"assets/scenes/room/ref.png")));
  await assetPack.waitFor({state:"hidden"});
+ // The same existing import menu is used in a fresh independent project.
+ // Keep its file scope separate from all original canvas assertions.
+ const importedRoot=path.join(path.dirname(root),"pack-import-project");
+ const {initFolderProject}=await import("@basketikun/canvas-agent/drama/folder-project");
+ initFolderProject(importedRoot,{id:"pack-import",title:"Pack import fixture"});
+ const {createFolderEpisode}=await import("@basketikun/canvas-agent/drama/folder-transactions");
+ const {hashFolderFile}=await import("@basketikun/canvas-agent/drama/folder-project");
+ createFolderEpisode(importedRoot,"pack-import",{episodeId:"empty",title:"Import empty episode",expectedManifestHash:hashFolderFile(importedRoot,"project.json"),sourceText:"Original source retained",sourceFormat:"script"});
+ await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(importedRoot)+"&episodeId=empty&workspace=shots",{waitUntil:"domcontentloaded"});
+ await page.getByRole("heading",{name:"Import empty episode",exact:true}).waitFor({timeout:30000});
+ await page.getByRole("button",{name:"资产包",exact:true}).click();
+ const picker=page.waitForEvent("filechooser");
+ await page.getByText("导入资产包",{exact:true}).click();
+ await (await picker).setFiles({name:packDownload.suggestedFilename(),mimeType:"application/zip",buffer:fs.readFileSync(packFile)});
+ const importDialog=page.getByRole("dialog",{name:"导入资产包",exact:true});
+ await importDialog.waitFor();
+ await importDialog.getByRole("button",{name:"确认导入",exact:true}).click();
+ await importDialog.waitFor({state:"hidden",timeout:30000});
+ await page.locator("[data-studio-segment-generate]").first().waitFor();
+ const importedEpisode=JSON.parse(fs.readFileSync(path.join(importedRoot,"episodes/empty/episode.json"),"utf8"));
+ assert.equal(importedEpisode.sourceText,"Original source retained");
+ const importedClips=importedEpisode.scenes.flatMap((sceneId:string)=>JSON.parse(fs.readFileSync(path.join(importedRoot,"episodes/empty/scenes",sceneId+".json"),"utf8")).clips);
+ assert.equal(importedClips.length,2);
+ assert.equal(fs.readFileSync(path.join(importedRoot,"episodes/empty/prompts",importedClips[0].id+".md"),"utf8"),initialPrompt);
+ assert.equal(Object.keys(JSON.parse(fs.readFileSync(path.join(importedRoot,"episodes/empty/selections.json"),"utf8"))).length,0);
+ assert.equal(fs.readFileSync(path.join(root,"episodes/ep/selections.json"),"utf8"),initialSelection);
+ console.log("Studio director pack import: independent local source, exact prompt, empty selections passed");
+ await page.goto(web+"/drama-studio?source=folder&dir="+encodeURIComponent(root)+"&episodeId=ep&workspace=shots",{waitUntil:"domcontentloaded"});
  await page.getByRole("button",{name:"项目资产",exact:true}).click();
  await page.locator("[data-folder-extract-assets]").click();
  await authorDialog.waitFor();assert.match(await taskText(),/不生成图片/);await closeTask();

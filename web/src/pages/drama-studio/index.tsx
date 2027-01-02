@@ -86,7 +86,7 @@ import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
 import { normalizeDraftRoot } from "@/lib/jianying-draft";
 import { StudioJianyingDelivery } from "./studio-jianying-delivery";
 import { buildPackFromProduction, importDirectorPackIntoEpisode } from "@/pages/drama/director-pack-bar";
-import { buildFolderDirectorPack } from "@/lib/folder-director-pack";
+import { buildFolderDirectorPack, folderDirectorPackRequest } from "@/lib/folder-director-pack";
 import { packToZip, zipToPack } from "@/lib/director-pack-io";
 import type { DirectorPack } from "@/lib/director-pack";
 import { strFromU8, strToU8, zipSync } from "fflate";
@@ -115,7 +115,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { FolderCanvasView } from "./folder-canvas-view";
 import { StudioProjectProvider, useStudioProjectSource, recentFolderProjects, type RecentFolderProject } from "./studio-project-source";
-import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, setFolderEpisodeArchived, folderPackPreview, folderMedia, type FolderCatalogEntry } from "@/services/folder-project-api";
+import { folderQueue, fetchFolderCatalog, openFolder as openFolderApi, previewFolderDelivery, exportFolderDelivery, changeFolderEpisodeMembership, setFolderEpisodeArchived, folderPackPreview, importFolderPack, folderMedia, type FolderCatalogEntry } from "@/services/folder-project-api";
 import { defaultStudioSelection, studioWorkspaceSelection, useStudioQueryNavigation } from "./studio-query-navigation";
 
 import { StudioInboxTab } from "./studio-inbox-tab";
@@ -1025,6 +1025,7 @@ function DramaStudioInner() {
     // #6 导入资产包：先预览 plan 再确认写入。
     const [importModalOpen, setImportModalOpen] = useState(false);
     const [importPack, setImportPack] = useState<DirectorPack | null>(null);
+    const folderImportTarget = useRef<{ sessionId:string; episodeId:string; expectedHash:string } | null>(null);
     const [importFileName, setImportFileName] = useState("");
     const [importRefs, setImportRefs] = useState(true);
     const [importPrompts, setImportPrompts] = useState(true);
@@ -1959,11 +1960,16 @@ function DramaStudioInner() {
         try {
             const bytes = new Uint8Array(await file.arrayBuffer());
             const pack = zipToPack(bytes);
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot,target=snapshot?.files.find(row=>row.file===`episodes/${current.id}/episode.json`);
+                if(!snapshot||!target||source.folder.error||source.folder.conflict||snapshot.episodes[current.id]?.archivedAt)throw Error("请先核对当前未归档文件工程分集");
+                folderImportTarget.current={sessionId:snapshot.sessionId,episodeId:current.id,expectedHash:target.sha256};
+            }else folderImportTarget.current=null;
             setImportPack(pack);
             setImportFileName(file.name);
             setImportModalOpen(true);
             setImportRefs(pack.groups.some(group => group.images.length > 0));
-            setImportPrompts(pack.timeline.segments.every(segment => segment.prompt.trim()));
+            setImportPrompts((source.kind!=="folder"||!current.segmentCount)&&pack.timeline.segments.every(segment => segment.prompt.trim()));
         } catch (error) {
             message.error(`无法读取资产包：${(error as Error).message}`);
         } finally {
@@ -1972,15 +1978,25 @@ function DramaStudioInner() {
     };
     /** #6 确认后按选项写入：参考图入库 + 段提示词/分镜写回制作稿并上画布。 */
     const confirmImportPack = async () => {
-        if (folderBlock()) return;
         if (!importPack || !current) return;
+        if(folderImportTarget.current&&source.kind!=="folder")return void message.warning("导入目标已切换，请重新选择资产包");
         const rawEp = rawEpisodes.find((ep) => ep.id === current.id);
-        if (!rawEp) return void message.warning("找不到本集的原始数据");
+        if (source.kind!=="folder"&&!rawEp) return void message.warning("找不到本集的原始数据");
         if (!importRefs && !importPrompts) return void message.warning("请至少选择一项导入内容");
         setBusy("import-pack");
         try {
             const packName = importFileName.replace(/\.mmxpack\.zip$/i, "").replace(/\.zip$/i, "");
-            const result = await importDirectorPackIntoEpisode(rawEp, importPack, { packName, refs: importRefs, prompts: importPrompts });
+            if(source.kind==="folder"){
+                const snapshot=source.folder.snapshot,target=folderImportTarget.current;
+                if(!snapshot||!target||snapshot.sessionId!==target.sessionId||current.id!==target.episodeId||source.folder.conflict||source.folder.error)throw Error("导入目标已切换，请重新选择资产包");
+                const input=await folderDirectorPackRequest(importPack,{media:importRefs,prompts:importPrompts,packName,episodeId:target.episodeId,expectedHash:target.expectedHash});
+                const result=await importFolderPack(target.sessionId,input);
+                source.folder.acceptSnapshot(result);
+                message.success(`资产包已导入（${result.receipt.clips} 段 · ${result.receipt.shots} 镜 · ${result.receipt.uploaded} 张参考图）`);
+                setImportModalOpen(false);setImportPack(null);
+                return;
+            }
+            const result = await importDirectorPackIntoEpisode(rawEp!, importPack, { packName, refs: importRefs, prompts: importPrompts });
             message.success(`资产包已导入（${result.clips} 段 · ${result.shots} 镜 · ${result.uploaded} 张参考图）`);
             if (result.drafts) message.warning(`${result.drafts} 段为草稿，已保留原文，需补齐参考图或六段式 H3 提示词`);
             setImportModalOpen(false);
@@ -2842,7 +2858,7 @@ function DramaStudioInner() {
             { type: "divider" },
             { key: "split", label: "拆分本集", disabled: Boolean(busy || ep.archived || ep.segmentCount < 2), onClick: () => { if (!folderBlock()) setEpisodeSplitDraft(ep); } },
             { key: "archive", label: ep.archived ? "取消归档（恢复制作）" : "归档本集（视为已完成）", disabled: Boolean(busy), onClick: () => void handleToggleArchive(ep) },
-            { key: "delete", label: source.kind === "folder" ? "移出本集（可恢复）" : "删除本集", danger: true, disabled: episodes.length <= 1, onClick: () => void handleRemoveEpisode(ep) },
+            { key: "delete", label: source.kind === "folder" ? "移出本集（可恢复）" : "删除本集", danger: true, disabled: episodes.length <= 1 || (source.kind === "folder" && ep.archived), onClick: () => void handleRemoveEpisode(ep) },
         ],
     });
 
@@ -2850,7 +2866,7 @@ function DramaStudioInner() {
     const assetPackMenu: MenuProps = {
         items: [
             { key: "pack", label: "一键打包全部资产", onClick: () => setPackModalOpen(true) },
-            { key: "import", label: "导入资产包", onClick: () => {if(!folderBlock())packFileRef.current?.click();} },
+            { key: "import", label: "导入资产包", onClick: () => {packFileRef.current?.click();} },
             { type: "divider" },
             { key: "delivery", label: "导出导演资料包（创作稿）", onClick: () => void exportJianying("delivery") },
             { key: "jianying", label: <span title="检查可用剧情段、缺段与旧版本后，导出剪映草稿">导出剪映草稿</span>, onClick: () => openJianyingModal() },
@@ -4310,7 +4326,7 @@ function DramaStudioInner() {
                         <Checkbox checked={packMedia} onChange={(e) => setPackMedia(e.target.checked)}>媒体文件：段参考图（按{source.kind==="folder"?"正式文件工程":"画布 H3 段"} &lt;Picture N&gt; 顺序下载）与段级引用</Checkbox>
                         <Checkbox checked={packPrompts} onChange={(e) => setPackPrompts(e.target.checked)}>提示词：{source.kind==="folder"?"正式编译后的段视频提示词":"段视频提示词（画布 H3 优先，缺则取编译产物/镜头拼稿）"}与分镜画面结构（timeline.json）</Checkbox>
                     </div>
-                    <p className="text-[11px] text-muted-foreground">{source.kind==="folder"?"包内 timeline.json / pack.json 记录真实分镜与提示词。可在普通剧目中导入；文件工程导入尚未接通。视频另从审片与交付下载。":"包内 timeline.json / pack.json 记录真实分镜结构与提示词，可在其他作品里用「导入资产包」套用；导出不消耗积分。当前导演包不含角色声音样本、剧情段视频与成片文件，也不单独生成设定参考图 MD / 镜头运动 MD——这些请用顶栏「导出交付包（成片+SRT+提示词）」或剪映草稿导出。"}</p>
+                    <p className="text-[11px] text-muted-foreground">{source.kind==="folder"?"包内 timeline.json / pack.json 记录真实分镜与提示词。可导入普通剧目或空白文件工程分集；不包含原文和逐镜主体身份。视频另从审片与交付下载。":"包内 timeline.json / pack.json 记录真实分镜结构与提示词，可在其他作品里用「导入资产包」套用；导出不消耗积分。当前导演包不含角色声音样本、剧情段视频与成片文件，也不单独生成设定参考图 MD / 镜头运动 MD——这些请用顶栏「导出交付包（成片+SRT+提示词）」或剪映草稿导出。"}</p>
                 </div>
             </Modal>
 
@@ -4338,11 +4354,12 @@ function DramaStudioInner() {
                     </div>
                     <div className="space-y-1.5">
                         <Checkbox checked={importRefs} disabled={Boolean(busy)} onChange={(e) => setImportRefs(e.target.checked)}>参考图：按段入库；同时导入分镜时，按图片序号绑定到对应 Clip</Checkbox>
-                        <Checkbox checked={importPrompts} disabled={Boolean(busy)} onChange={(e) => setImportPrompts(e.target.checked)}>剧情段提示词与分镜：写入当前集「{current?.title || "—"}」的制作稿并上画布</Checkbox>
+                        <Checkbox checked={importPrompts} disabled={Boolean(busy)||(source.kind==="folder"&&!!current?.segmentCount)} onChange={(e) => setImportPrompts(e.target.checked)}>剧情段提示词与分镜：写入当前集「{current?.title || "—"}」的制作稿并上画布</Checkbox>
                     </div>
                     <div className="rounded border border-border bg-muted/30 p-2" role="status">
                         <strong>将导入：参考图 {importRefs ? importPlan?.imageCount ?? 0 : 0} 张 · 段提示词 {importPrompts ? importPlan?.withPrompt ?? 0 : 0} 段</strong>
-                        <p className="mt-1 text-[11px] text-muted-foreground">{importPlan?.skipped ? `${importPlan.skipped} 段缺少提示词，请只导入参考图。` : "分镜仅能导入空集。缺图或非六段式提示词按草稿保留。"}不迁移工作流、主体注册表或逐镜主体绑定，不提交生成。</p>
+                        <p className="mt-1 text-[11px] text-muted-foreground">{importPlan?.skipped ? `${importPlan.skipped} 段缺少提示词，请只导入参考图。` : source.kind==="folder"?"分镜仅能导入空集。保留包内正文，生成前请核对引用及提示词。":"分镜仅能导入空集。缺图或非六段式提示词按草稿保留。"}不迁移工作流、主体注册表或逐镜主体绑定，不提交生成。</p>
+                        {source.kind==="folder"&&<p className="mt-1 text-[11px] text-muted-foreground">文件工程：按段保存原图和图号，不自动推断角色身份。无法无损表达的角色或多场景参考请仅导入素材；分镜须导入空集，缺失参考图需要补齐后才可生成。保留原文和所有已有选片。</p>}
                     </div>
                 </div>
             </Modal>
